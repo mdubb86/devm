@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/mdubb86/devm/internal/daemonlog"
 )
 
 const (
@@ -49,13 +51,10 @@ type SyncResult struct {
 	Downloaded bool   // true if a new DB was fetched
 }
 
-// Sync runs the cache refresh. lazy=true means:
-//   - Skip the remote check if the lastcheck timestamp is < 24h old.
-//   - Silently swallow network errors (returns SyncResult{Downloaded:false}, nil).
-//
-// lazy=false ("explicit", e.g., `devm recipes sync`):
-//   - Always hit the remote.
-//   - Propagate network/HTTP errors.
+// Sync runs the cache refresh and returns any failure. lazy=true skips
+// the remote check when the lastcheck timestamp is < 24h old, and gives
+// the remote a shorter timeout; lazy=false ("explicit", e.g., `devm
+// recipes sync`) always hits the remote.
 func (s *Syncer) Sync(ctx context.Context, lazy bool) (SyncResult, error) {
 	if err := os.MkdirAll(s.cacheDir, 0o755); err != nil {
 		return SyncResult{}, fmt.Errorf("recipes sync: mkdir %s: %w", s.cacheDir, err)
@@ -63,8 +62,13 @@ func (s *Syncer) Sync(ctx context.Context, lazy bool) (SyncResult, error) {
 
 	if lazy {
 		fresh, err := s.cacheFresh()
-		if err == nil && fresh {
+		switch {
+		case err == nil && fresh:
 			return SyncResult{Downloaded: false}, nil
+		case err != nil && !errors.Is(err, os.ErrNotExist):
+			// A cache never checked has no check time; any other
+			// failure only costs a remote check, done below.
+			daemonlog.Errorf(ctx, "recipes: read the last check time: %v (continuing)", err)
 		}
 	}
 
@@ -77,25 +81,19 @@ func (s *Syncer) Sync(ctx context.Context, lazy bool) (SyncResult, error) {
 
 	latestTag, assetURL, err := s.fetchLatestReleaseInfo(ctx)
 	if err != nil {
-		if lazy {
-			return SyncResult{Downloaded: false}, nil
-		}
 		return SyncResult{}, err
 	}
 
 	// If cache version already equals latestTag, just touch the timestamp.
 	if existing := s.cachedVersion(); existing == latestTag {
-		_ = s.touchLastcheck()
+		s.touchLastcheck()
 		return SyncResult{Version: latestTag, Downloaded: false}, nil
 	}
 
 	if err := s.downloadAndReplace(ctx, assetURL); err != nil {
-		if lazy {
-			return SyncResult{Downloaded: false}, nil
-		}
 		return SyncResult{}, err
 	}
-	_ = s.touchLastcheck()
+	s.touchLastcheck()
 	return SyncResult{Version: latestTag, Downloaded: true}, nil
 }
 
@@ -111,9 +109,15 @@ func (s *Syncer) cacheFresh() (bool, error) {
 	return time.Since(t) < lazyMaxAge, nil
 }
 
-func (s *Syncer) touchLastcheck() error {
-	return os.WriteFile(filepath.Join(s.cacheDir, "recipes.lastcheck"),
+// touchLastcheck records now as the last check time. A failure leaves
+// the cache as it is; the next lazy sync checks the remote again, so it
+// is logged, not returned.
+func (s *Syncer) touchLastcheck() {
+	err := os.WriteFile(filepath.Join(s.cacheDir, "recipes.lastcheck"),
 		[]byte(time.Now().Format(time.RFC3339)), 0o644)
+	if err != nil {
+		daemonlog.Errorf(context.Background(), "recipes: record the check time: %v (continuing)", err)
+	}
 }
 
 func (s *Syncer) cachedVersion() string {
@@ -244,22 +248,6 @@ func (s *Syncer) downloadAndReplace(ctx context.Context, url string) error {
 		return err
 	}
 	return nil
-}
-
-// CacheDir returns the on-disk cache directory location, honoring the
-// DEVM_RECIPES_CACHE_DIR env override if set. Used by the cobra command
-// to construct a Syncer pointing at the right place.
-func CacheDir() string {
-	if v := os.Getenv("DEVM_RECIPES_CACHE_DIR"); v != "" {
-		return v
-	}
-	if v := os.Getenv("XDG_CACHE_HOME"); v != "" {
-		return filepath.Join(v, "devm")
-	}
-	if home, err := os.UserHomeDir(); err == nil {
-		return filepath.Join(home, ".cache", "devm")
-	}
-	return ".cache/devm"
 }
 
 // ReleasesURL returns the configured releases endpoint, honoring the

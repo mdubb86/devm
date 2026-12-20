@@ -1,50 +1,28 @@
-"""65+66: install:/startup: internal ordering, plus the install->startup
-boundary, in one boot.
+"""65+66: install() runs to completion before any service, and service
+`after:` ordering holds, in one boot.
 
-Merges two independent-subsystem ordering probes that each cold-started
-their own VM:
-  - test_65: install: runs sequentially with completion ordering — step
-    N+1 starts only after step N has FINISHED (the composed
-    provisioning script runs each install: command as its own `bash
-    -eo pipefail -c` line, one after another — see
-    internal/render.RenderProvisionScript's install stage).
+  - test_65: devm.sh's install() runs its commands in order and fails
+    fast (`set -eo pipefail`): its second command checks the first's
+    side effect, so a start that ran them out of order, or ran on after
+    a failure, fails.
   - test_66: a systemd service with `after: [dep]` starts only after
-    `dep` has completed (the `after:` field rendering to a systemd
-    After= dependency).
+    `dep` has completed (the `after:` field renders to a systemd After=
+    dependency).
 
-These are genuinely independent subsystems (composed-script sequencing
-vs. systemd unit ordering), but both run during the same cold-start, so one
-devm.yaml declaring both an ordered install: list and an ordered
-services: pair — plus a third service that depends only on an install:
-side effect — proves all three ordering invariants in a single boot.
-
-The third service (`install_boundary`) closes a gap neither original
-test covered: nothing pinned that ALL install: steps finish before
-ANY startup: service runs (only that install:'s own steps are ordered,
-and that step2/dep ordering *within* services holds). If install: and
-startup: ever started concurrently, `install_boundary`'s check would
-race the install: steps and could fail.
+A third service (`install_boundary`) checks install()'s side effect, so
+install() and the services starting concurrently would fail it: every
+install() command finishes before any service starts.
 
 Setup:
-  - install step 1: touch /tmp/from-step-1
-  - install step 2: test -f /tmp/from-step-1 (fails if step 1 didn't
-    finish first — install-internal ordering)
+  - install(): touch /tmp/from-step-1; test -f /tmp/from-step-1
   - service "step1": touch /tmp/s1-ran; restart: no
   - service "step2": test -f /tmp/s1-ran && touch /tmp/s2-saw-s1;
-    restart: no; after: [step1] (systemd After= ordering)
+    restart: no; after: [step1]
   - service "install_boundary": test -f /tmp/from-step-1 && touch
-    /tmp/startup-saw-install; restart: no (install: -> startup: boundary
-    ordering — no `after:` on install:, since install: isn't a service;
-    the boundary is enforced by cold-start sequencing itself)
-
-Devm dependencies:
-  - install: is ordered + fail-fast; users may write step N+1 to depend
-    on step N's side effects. If devm ever parallelizes install, the
-    install-internal check fires.
-  - The `after:` field in devm.yaml must render to a systemd After=
-    dependency so users can express ordered startup.
-  - ALL install: steps must complete before ANY startup: service starts.
+    /tmp/startup-saw-install; restart: no (no `after:`: the boundary is
+    the cold start's own sequencing)
 """
+
 from __future__ import annotations
 
 import subprocess
@@ -88,8 +66,9 @@ def test_install_and_startup_ordering(workspace, devm, sandbox_name):
         "}\n"
     )
 
-    # First devm shell IS the cold-start; rc=0 means install steps ran in
-    # order (a failing install: step exits devm shell non-zero).
+    # The start is the cold start; rc=0 means install()'s commands ran in
+    # order (a failing command fails the start).
+    devm.approve()
     p = subprocess.run(
         [devm.path, "start"],
         capture_output=True, cwd=str(workspace.path), timeout=180,
@@ -105,7 +84,7 @@ def test_install_and_startup_ordering(workspace, devm, sandbox_name):
         f"expected VM running after cold-start; got {current!r}"
     )
 
-    # ---- install: internal ordering (65). ----
+    # ---- install() ordering (65). ----
     # Belt-and-suspenders: confirm the marker is still on disk in the VM.
     r = sandbox.exec_shell("test -f /tmp/from-step-1 && echo present")
     assert r.ok and "present" in r.stdout, (
@@ -113,7 +92,7 @@ def test_install_and_startup_ordering(workspace, devm, sandbox_name):
         f"completion semantics changed. stdout={r.stdout!r} stderr={r.stderr!r}"
     )
 
-    # ---- startup: internal ordering via systemd After= (66). ----
+    # ---- service ordering via systemd After= (66). ----
     r = sandbox.exec_shell("test -f /tmp/s1-ran && echo present")
     assert r.ok and "present" in r.stdout, (
         f"/tmp/s1-ran missing — step1 service didn't run or write marker. "
@@ -126,11 +105,11 @@ def test_install_and_startup_ordering(workspace, devm, sandbox_name):
         f"systemd After= dependency. stdout={r.stdout!r} stderr={r.stderr!r}"
     )
 
-    # ---- install: -> startup: boundary ordering (new). ----
+    # ---- install() -> services boundary. ----
     r = sandbox.exec_shell("test -f /tmp/startup-saw-install && echo present")
     assert r.ok and "present" in r.stdout, (
         f"/tmp/startup-saw-install absent — the install_boundary service ran "
-        f"before install: finished (or didn't see its effects), meaning "
-        f"startup: services are not reliably gated on ALL install: steps "
-        f"completing. stdout={r.stdout!r} stderr={r.stderr!r}"
+        f"before install() finished (or didn't see its effects), meaning "
+        f"services are not reliably gated on install() completing. "
+        f"stdout={r.stdout!r} stderr={r.stderr!r}"
     )

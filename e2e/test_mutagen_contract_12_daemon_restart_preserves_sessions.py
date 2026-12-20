@@ -1,7 +1,7 @@
 """Pin: sessions persist across `mutagen daemon stop` + `mutagen daemon
 start`. Same identifier, same name.
 
-devm's AdoptMutagenDaemon (internal/serviceapi/mutagen.go) stops and
+devm's AdoptMutagenDaemon (internal/host/mutagen.go) stops and
 respawns the mutagen daemon on every devm-daemon start so the fresh
 mutagen inherits the current build's env (HOME, MUTAGEN_DATA_DIRECTORY).
 That model only works if mutagen persists its sessions in the DataDir

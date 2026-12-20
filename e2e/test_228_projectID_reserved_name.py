@@ -6,9 +6,9 @@ directory names (`bin`, `state`, `iron-proxy`, `mutagen`, `volumes`).
 A project using one of these names would shadow devm's own storage
 layout under the daemon's Application Support root.
 
-Validation-only: `devm reconcile` fails at `config.Load`, before the
-CLI ever talks to the VM or the daemon's reconcile endpoint, so no
-sandbox is created. The passing half (an unrelated project.name) does
+Validation-only: `devm reconcile` refuses the name when the CLI reads
+project.name, before it talks to the daemon, so no approval is needed
+and no sandbox is created. The passing half (an unrelated project.name) does
 go on to talk to the e2e daemon, same as any other `devm reconcile` on
 a project that's never been started.
 
@@ -50,15 +50,19 @@ def test_projectid_reserved_name_rejected_then_resolved(devm, workspace):
     # vm_name (already guaranteed unrelated to any reserved word).
     workspace.write_devmyaml(no_repo=True)
 
+    devm.approve()
     r = subprocess.run(
         [devm.path, "reconcile"], cwd=str(workspace.path),
         capture_output=True, timeout=30,
     )
-    # rc=0: no changes; rc=2: pending changes need confirmation — both
-    # are validation-passed (validation-failed is rc=1 with a schema
-    # error on stderr).
-    assert r.returncode in (0, 2), (
+    # The project was never started, so it has no VM: reconcile applies
+    # nothing, offers no recreate, and exits 0 (internal/skills/
+    # lifecycle.md, "devm reconcile"). Validation failing would be rc=1
+    # with a schema error on stderr.
+    out = r.stdout.decode()
+    assert r.returncode == 0, (
         "reconcile should accept a project.name that isn't reserved: "
-        f"rc={r.returncode} stdout={r.stdout.decode()!r} "
-        f"stderr={r.stderr.decode()!r}"
+        f"rc={r.returncode} stdout={out!r} stderr={r.stderr.decode()!r}"
     )
+    assert "Sandbox stopped; config changes will apply on next `devm start`." in out, out
+    assert "recreate" not in out, out

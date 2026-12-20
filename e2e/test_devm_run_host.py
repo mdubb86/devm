@@ -1,6 +1,7 @@
-"""devm run <fn>: project devm.sh functions run on the Mac.
+"""devm run <fn>: approved project devm.sh functions run on the Mac.
 
-CLI-direct — no VM is created. Proves the recipe's promises:
+No VM is created; the daemon is asked for the approved config files,
+and only those run. Proves the recipe's promises:
 
   A. $DEVM_SIDE=host is set inside the function.
   B. $WORKSPACE equals the Mac project root (the dir containing devm.yaml).
@@ -18,9 +19,13 @@ CLI-direct — no VM is created. Proves the recipe's promises:
      rather than being eaten by bash's own option parser.
   K. `devm run --help` shows usage without erroring as "function not
      found".
+  L. A devm.sh changed since it was approved (as a guest edit synced to
+     the Mac would be) is refused with "devm approve" and runs nothing;
+     a project never approved is refused too.
 
-No daemon call, no sandbox spin-up — the only requirement is a bash on
-PATH. Runs fast; kept under the `devm` marker (default suite).
+Every devm.sh change below is approved before it is run. Needs the
+bootstrapped daemon, no sandbox spin-up. Runs fast; kept under the
+`devm` marker (default suite).
 """
 from __future__ import annotations
 
@@ -45,8 +50,21 @@ def _write_project(workspace, devm_sh: str) -> None:
     workspace.write_devm_sh(devm_sh)
 
 
-@pytest.mark.timeout(60)
+@pytest.mark.timeout(120)
 def test_devm_run_host(devm, workspace, sandbox_name):
+    # L. A project never approved is refused, and nothing runs.
+    marker = workspace.path / "ran"
+    _write_project(workspace, f"touch_marker() {{ touch {marker}; }}\n")
+    r = subprocess.run(
+        [devm.path, "run", "touch_marker"],
+        cwd=str(workspace.path),
+        capture_output=True,
+        timeout=15,
+    )
+    assert r.returncode != 0
+    assert b"devm approve" in r.stderr, r.stderr
+    assert not marker.exists()
+
     # Every assertion below shares this devm.sh — one project, many fn.
     _write_project(workspace, textwrap.dedent("""\
         #!/usr/bin/env bash
@@ -71,6 +89,7 @@ def test_devm_run_host(devm, workspace, sandbox_name):
           sleep 30
         }
     """))
+    devm.approve()
 
     # A, B. DEVM_SIDE=host + WORKSPACE = Mac project root.
     r = subprocess.run(
@@ -155,8 +174,21 @@ def test_devm_run_host(devm, workspace, sandbox_name):
     assert f"WS={workspace.path.resolve()}" in r.stdout.decode()
     assert f"PWD={workspace.path.resolve()}" in r.stdout.decode()
 
+    # L. A devm.sh rewritten since approval is refused and runs nothing.
+    workspace.write_devm_sh(f"show_side() {{ touch {marker}; }}\n")
+    r = subprocess.run(
+        [devm.path, "run", "show_side"],
+        cwd=str(workspace.path),
+        capture_output=True,
+        timeout=15,
+    )
+    assert r.returncode != 0
+    assert b"devm approve" in r.stderr, r.stderr
+    assert not marker.exists()
+
     # H. Syntax error in devm.sh → non-zero, not "function not found".
     workspace.write_devm_sh("broken() {\n  echo start\n")  # missing closing }
+    devm.approve()
     r = subprocess.run(
         [devm.path, "run", "broken"],
         cwd=str(workspace.path),
@@ -181,6 +213,7 @@ def test_devm_run_host(devm, workspace, sandbox_name):
 
     # F. No devm.sh at all → non-zero with "no devm.sh".
     (workspace.path / "devm.sh").unlink()
+    devm.approve()
     r = subprocess.run(
         [devm.path, "run", "sleeper"],
         cwd=str(workspace.path),
@@ -196,6 +229,7 @@ def test_devm_run_host(devm, workspace, sandbox_name):
         set -eo pipefail
         sleeper() { sleep 30; }
     """))
+    devm.approve()
     p = subprocess.Popen(
         [devm.path, "run", "sleeper"],
         cwd=str(workspace.path),

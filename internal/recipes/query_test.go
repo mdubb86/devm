@@ -101,6 +101,44 @@ func TestSearch_RanksByRelevance(t *testing.T) {
 	assert.Equal(t, "tool/lang/python", hits[0].Name)
 }
 
+// A term FTS5 cannot parse is the caller's mistake, named by
+// ErrInvalidSearch. This pins the SQLite messages isSearchTermError
+// recognises: an SQLite upgrade that rewords them fails here.
+func TestSearch_UnparsableTermIsInvalidSearch(t *testing.T) {
+	q, err := Open(makeFixtureDB(t))
+	require.NoError(t, err)
+	defer q.Close()
+	for _, term := range []string{"node.js", "foo(", "AND", "a OR", "NEAR(", `"unterminated`, "*", "foo:bar"} {
+		_, err := q.Search(term, 10)
+		assert.ErrorIs(t, err, ErrInvalidSearch, "term %q", term)
+	}
+}
+
+// A database that cannot run the search is not the term's fault: a
+// missing table, or a missing column the search's own SQL names.
+func TestSearch_BrokenDatabaseIsNotInvalidSearch(t *testing.T) {
+	for name, breakIt := range map[string]string{
+		"no fts table":    `DROP TABLE recipes_fts`,
+		"no since column": `ALTER TABLE recipes DROP COLUMN since`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dbPath := makeFixtureDB(t)
+			db, err := sql.Open("sqlite", dbPath)
+			require.NoError(t, err)
+			_, err = db.Exec(breakIt)
+			require.NoError(t, err)
+			require.NoError(t, db.Close())
+			q, err := Open(dbPath)
+			require.NoError(t, err)
+			defer q.Close()
+
+			_, err = q.Search("since:python", 10)
+			require.Error(t, err)
+			assert.NotErrorIs(t, err, ErrInvalidSearch)
+		})
+	}
+}
+
 func TestGet_ReturnsContent(t *testing.T) {
 	dbPath := makeFixtureDB(t)
 	q, err := Open(dbPath)

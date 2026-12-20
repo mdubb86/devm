@@ -1,8 +1,11 @@
 package recipes
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +17,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mdubb86/devm/internal/daemonlog"
 )
 
 // buildTinyDB writes a minimal valid recipes DB to dstPath. Returns
@@ -82,6 +87,31 @@ func TestSync_FreshDownloadsDB(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// A check time that cannot be recorded does not fail the sync, which
+// did its job, but is logged as the failure it is.
+func TestSync_UnrecordedCheckTimeIsLogged(t *testing.T) {
+	prev, out, flags := slog.Default(), log.Writer(), log.Flags()
+	t.Cleanup(func() {
+		slog.SetDefault(prev)
+		log.SetOutput(out)
+		log.SetFlags(flags)
+	})
+	var logged bytes.Buffer
+	daemonlog.SetOutput(&logged)
+	cacheDir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(cacheDir, "recipes.lastcheck"), 0o755))
+	srcDB := filepath.Join(t.TempDir(), "remote-recipes.db")
+	buildTinyDB(t, srcDB, "recipes-v2.0.0")
+	srv := fakeReleasesServer(t, "recipes-v2.0.0", srcDB)
+	defer srv.Close()
+
+	res, err := NewSyncer(cacheDir, srv.URL+"/releases").Sync(context.Background(), true /*lazy*/)
+	require.NoError(t, err)
+	assert.True(t, res.Downloaded)
+	assert.Contains(t, logged.String(), "recipes: read the last check time")
+	assert.Contains(t, logged.String(), "recipes: record the check time")
+}
+
 func TestSync_LazySkipsWhenCacheFresh(t *testing.T) {
 	cacheDir := t.TempDir()
 	srcDB := filepath.Join(t.TempDir(), "remote-recipes.db")
@@ -118,13 +148,14 @@ func TestSync_ExplicitForcesRemoteCheck(t *testing.T) {
 	assert.True(t, res.Downloaded)
 }
 
-func TestSync_LazyNetworkFailureIsSilent(t *testing.T) {
+// A lazy sync that is due returns its failure, as an explicit one
+// does: the caller decides whether to go on with the cache it has.
+func TestSync_LazyNetworkFailureIsReturned(t *testing.T) {
 	cacheDir := t.TempDir()
 	// No cache file at all → lazy must still try (cache missing forces sync).
 	s := NewSyncer(cacheDir, "http://127.0.0.1:1/releases")
 	res, err := s.Sync(context.Background(), true /*lazy*/)
-	// Lazy syncs swallow network errors; sync returns ok with Downloaded=false.
-	require.NoError(t, err)
+	require.Error(t, err)
 	assert.False(t, res.Downloaded)
 }
 

@@ -48,8 +48,8 @@ func TestEffectiveAllowlist_DockerTrue_NoDuplicate(t *testing.T) {
 		Docker: &schema.DockerConfig{Enabled: true},
 		Network: schema.Network{
 			Allow: []schema.AllowEntry{
-				{Host: "registry-1.docker.io"},   // user already listed it
-				{Host: "download.docker.com"},    // user already listed the apt source too
+				{Host: "registry-1.docker.io"}, // user already listed it
+				{Host: "download.docker.com"},  // user already listed the apt source too
 				{Host: "example.com"},
 			},
 		},

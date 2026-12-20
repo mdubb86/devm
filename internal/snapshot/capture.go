@@ -15,6 +15,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/mdubb86/devm/internal/identity"
+	"github.com/mdubb86/devm/internal/wire"
 )
 
 // defaultZstdLevel is the compression level the spec starts at. It
@@ -41,7 +42,7 @@ type CaptureConfig struct {
 	Ident       identity.Config
 	ProjectID   string
 	EntryName   string
-	Source      Source
+	Source      wire.SnapshotSource
 	PreTimeout  time.Duration
 	StepTimeout time.Duration
 	PostTimeout time.Duration
@@ -51,6 +52,10 @@ type CaptureConfig struct {
 	HookRunner  HookRunner
 	TarRunner   TarRunner
 	Now         func() time.Time
+	// NoWait fails with ErrEntryBusy, instead of waiting, when the
+	// entry is being captured or restored: set for a request the guest
+	// sends, which must not queue (see TryLock).
+	NoWait bool
 }
 
 // Capture runs one backup hook against the guest, streams its stdout
@@ -81,12 +86,15 @@ func Capture(ctx context.Context, cfg CaptureConfig) (Meta, error) {
 		now = time.Now
 	}
 
-	dir := EntryDir(cfg.Ident, cfg.ProjectID, cfg.EntryName)
+	dir, err := EntryDir(cfg.Ident, cfg.ProjectID, cfg.EntryName)
+	if err != nil {
+		return Meta{}, err
+	}
 	if err := EnsureEntryDir(cfg.Ident, cfg.ProjectID, cfg.EntryName); err != nil {
 		return Meta{}, err
 	}
 
-	unlock, err := acquireLock(ctx, dir)
+	unlock, err := acquireLock(ctx, dir, cfg.NoWait)
 	if err != nil {
 		return Meta{}, err
 	}
@@ -112,7 +120,7 @@ func Capture(ctx context.Context, cfg CaptureConfig) (Meta, error) {
 	}
 
 	var (
-		mode         Mode
+		mode         wire.SnapshotMode
 		capturedPath string
 		isDir        bool
 		exitCode     int
@@ -122,12 +130,12 @@ func Capture(ctx context.Context, cfg CaptureConfig) (Meta, error) {
 	)
 	start := now()
 	if cfg.Path == nil {
-		mode = ModeStream
+		mode = wire.SnapshotModeStream
 		stepCtx, cancel := phaseCtx(ctx, cfg.StepTimeout)
 		exitCode, runErr = cfg.HookRunner.RunBackup(stepCtx, cfg.EntryName, zw)
 		cancel()
 	} else {
-		mode = ModePath
+		mode = wire.SnapshotModePath
 		presence, capturedPath, isDir, exitCode, preExit, runErr = runPathMode(ctx, cfg, zw)
 	}
 	duration := now().Sub(start)
@@ -196,9 +204,9 @@ func Capture(ctx context.Context, cfg CaptureConfig) (Meta, error) {
 		DurationMs:  duration.Milliseconds(),
 		SizeBytes:   info.Size(),
 		Mode:        mode,
-		Status:      StatusOk,
+		Status:      wire.SnapshotStatusOk,
 	}
-	if mode == ModePath {
+	if mode == wire.SnapshotModePath {
 		m.CapturedPath = capturedPath
 		m.IsDir = isDir
 	}
@@ -258,7 +266,7 @@ func Capture(ctx context.Context, cfg CaptureConfig) (Meta, error) {
 			} else {
 				finalErr = fmt.Errorf("post_backup_%s exit %d", cfg.EntryName, postCode)
 			}
-			m.Status = StatusPostFailed
+			m.Status = wire.SnapshotStatusPostFailed
 			if werr := WriteMeta(dir, ts, m); werr != nil {
 				// A re-write failure here is rare (we just wrote this
 				// sidecar) but recoverable: the archive is intact and
@@ -342,8 +350,12 @@ func phaseCtx(parent context.Context, d time.Duration) (context.Context, context
 // acquireLock waits for Lock(dir) but returns early on ctx
 // cancellation. Lock itself blocks indefinitely, so we race it
 // against ctx.Done() in a goroutine and hand the orphan the job of
-// releasing the lock when it eventually arrives.
-func acquireLock(ctx context.Context, dir string) (func(), error) {
+// releasing the lock when it eventually arrives. With noWait it takes
+// TryLock instead and does not wait at all.
+func acquireLock(ctx context.Context, dir string, noWait bool) (func(), error) {
+	if noWait {
+		return TryLock(dir)
+	}
 	type result struct {
 		unlock func()
 		err    error
@@ -473,12 +485,12 @@ func parsePreBackupOverride(entry, raw string) (string, error) {
 // recordFailure appends one JSON line to failures.log. Errors
 // writing the failure log are swallowed — we are already in the
 // failure path and surfacing a second error would mask the first.
-func recordFailure(dir string, at time.Time, source Source, exitCode int, cause error) {
+func recordFailure(dir string, at time.Time, source wire.SnapshotSource, exitCode int, cause error) {
 	line, err := json.Marshal(struct {
-		TS       string `json:"ts"`
-		Source   Source `json:"source"`
-		ExitCode int    `json:"exit_code"`
-		Reason   string `json:"reason"`
+		TS       string              `json:"ts"`
+		Source   wire.SnapshotSource `json:"source"`
+		ExitCode int                 `json:"exit_code"`
+		Reason   string              `json:"reason"`
 	}{
 		TS:       NewTimestamp(at),
 		Source:   source,

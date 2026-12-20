@@ -19,6 +19,12 @@ import "errors"
 // account doesn't exist in the store.
 var ErrNotFound = errors.New("secret not found")
 
+// InvalidAccountError is an account name the store will not use: it
+// would escape the store's root or collide with its scratch files.
+type InvalidAccountError struct{ Reason string }
+
+func (e *InvalidAccountError) Error() string { return "secret: " + e.Reason }
+
 // Backend is the interface satisfied by the file store and the
 // in-memory fake.
 type Backend interface {

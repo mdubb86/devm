@@ -38,7 +38,7 @@ supabase recipe's browser-facing promises hold end-to-end.
 Runtime is ~15-25 min the first time (base image + docker install +
 supabase CLI install + ~10 container pulls + pip install playwright
 + chromium browser download). Subsequent runs against a warm cache
-are faster. Run via `just e2e test_202_supabase_recipe`.
+are faster. Run via `just e2e-recipe test_202_supabase_recipe`.
 """
 from __future__ import annotations
 
@@ -47,8 +47,10 @@ import re
 import subprocess
 import textwrap
 import time
+from pathlib import Path
 
 import pytest
+
 
 pytestmark = pytest.mark.recipe
 
@@ -119,7 +121,7 @@ HTTPServer(("0.0.0.0", 5173), Handler).serve_forever()
 # --- Playwright probe: launch chromium in the VM, navigate the
 # --- emailed link, print status + title + final URL so the outer
 # --- assertions can key off them. No ignoreHTTPSErrors — the whole
-# --- point is to prove the devm CA is trusted by NSS. If Chromium
+# --- point is to prove the guest CA is trusted by NSS. If Chromium
 # --- rejects the cert, the test fails and we've learned something.
 PLAYWRIGHT_PROBE = '''
 import sys
@@ -156,6 +158,20 @@ def _shell(devm, workspace, script: str, timeout: float, check: bool = True) -> 
     return r
 
 
+def _cp(devm, workspace, src: Path, dst: str) -> None:
+    """Copy a Mac file or directory into the guest with devm cp, which
+    keeps its modes: the containers that read these files run as other
+    users and need them world-readable."""
+    r = subprocess.run(
+        [devm.path, "cp", str(src), ":" + dst],
+        cwd=str(workspace.path), capture_output=True, timeout=60,
+    )
+    assert r.returncode == 0, (
+        f"devm cp {src} :{dst} failed (rc={r.returncode}):\n"
+        f"  stderr: {r.stderr.decode(errors='replace')}"
+    )
+
+
 def _mac_curl(url: str, extra: list[str] | None = None, timeout: float = 15) -> tuple[int, str]:
     """Run curl on the Mac (not in the VM). Returns (http_code, body)."""
     cmd = [
@@ -174,8 +190,13 @@ def _mac_curl(url: str, extra: list[str] | None = None, timeout: float = 15) -> 
 
 
 @pytest.mark.timeout(1800)
-def test_supabase_recipe(devm, workspace, sandbox_name):
+def test_supabase_recipe(devm, workspace, sandbox_name, tmp_path):
     proj = workspace.vm_name
+    # The primary repo's checkout in the guest; the test's files are
+    # staged on the Mac and copied into it with devm cp.
+    guest_repo = f"/home/devm/{workspace.bare_repo_label()}"
+    stage = tmp_path / "stage"
+    stage.mkdir()
     site_url = f"https://{proj}.e2e.test"
     api_ext = f"https://api.{proj}.e2e.test/auth/v1"
 
@@ -184,9 +205,10 @@ def test_supabase_recipe(devm, workspace, sandbox_name):
     workspace.devm_yaml_path.write_text(textwrap.dedent(f"""\
         project:
           name: {proj}
-        repo:
-          url: {workspace.bare_repo_url()}
-          secret: e2e_default
+        repos:
+          main:
+            url: {workspace.bare_repo_url()}
+            primary: true
         docker:
           enabled: true
         env:
@@ -195,25 +217,19 @@ def test_supabase_recipe(devm, workspace, sandbox_name):
           PUBLIC_SITE_URL: {site_url}
           PUBLIC_SUPABASE_AUTH_EXTERNAL_URL: {api_ext}
         packages:
+          - git                          # the guest's cold-start clone of repos.main
           - postgresql-client
           - chromium                     # Playwright runtime libs (per playwright recipe)
           - python3-venv                 # Playwright install into an isolated venv
-        scripts:
-          install-supabase:
-            - TAG=$(curl -sIL -o /dev/null -w '%{{url_effective}}' https://github.com/supabase/cli/releases/latest | xargs basename)
-            - curl -fsSL -o /tmp/supabase.deb "https://github.com/supabase/cli/releases/download/${{TAG}}/supabase_${{TAG#v}}_linux_arm64.deb"
-            - sudo dpkg -i /tmp/supabase.deb
-            - rm /tmp/supabase.deb
-        install:
-          - ">install-supabase"
         services:
           # App: a tiny http.server serving /auth/confirm on 5173. Bound
           # to 0.0.0.0 — a loopback bind returns 502 through the proxy
-          # (recipe Notes).
+          # (recipe Notes). The handler is written after the first start
+          # (into the cloned repo), so the service waits for it.
           app:
             port: 5173
             hostname: {proj}.e2e.test
-            exec: ["python3", "{workspace.path}/confirm_handler.py"]
+            exec: ["bash", "-c", "until [ -f {guest_repo}/confirm_handler.py ]; do sleep 1; done; exec python3 {guest_repo}/confirm_handler.py"]
             restart: always
           supabase-api:
             port: 54321
@@ -242,20 +258,24 @@ def test_supabase_recipe(devm, workspace, sandbox_name):
           # Playwright CDN + mirror (recipes/tool/playwright.md).
           - cdn.playwright.dev
           - playwright.download.prss.microsoft.com
+          - storage.googleapis.com/chrome-for-testing-public/*
           # pip install playwright (PyPI + wheels).
           - pypi.org
           - files.pythonhosted.org
     """))
 
-    # Handler script — served via the app service above. Written into the
-    # primary volume's Mac-side storage (workspace.path is just the Mac
-    # cwd holding devm.yaml, not shared with the guest) so the guest sees
-    # it at $WORKSPACE via the live virtiofs share.
-    workspace.volume_path().mkdir(parents=True, exist_ok=True)
-    (workspace.volume_path() / "confirm_handler.py").write_text(CONFIRM_HANDLER)
-    (workspace.volume_path() / "pw_probe.py").write_text(PLAYWRIGHT_PROBE)
+    # The recipe's devm.sh install(), verbatim.
+    workspace.write_devm_sh(textwrap.dedent("""\
+        install() {
+          TAG=$(curl -sIL -o /dev/null -w '%{url_effective}' https://github.com/supabase/cli/releases/latest | xargs basename)
+          curl -fsSL -o /tmp/supabase.deb "https://github.com/supabase/cli/releases/download/${TAG}/supabase_${TAG#v}_linux_arm64.deb"
+          sudo dpkg -i /tmp/supabase.deb
+          rm /tmp/supabase.deb
+        }
+    """))
 
     # Cold-start.
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=600,
@@ -265,6 +285,13 @@ def test_supabase_recipe(devm, workspace, sandbox_name):
         f"stdout:\n{r.stdout.decode(errors='replace')}\n"
         f"stderr:\n{r.stderr.decode(errors='replace')}"
     )
+
+    # Handler and probe scripts, copied into the guest repo
+    # flushed so the guest has them: the app service starts its handler
+    # once the file lands.
+    for name, body in (("confirm_handler.py", CONFIRM_HANDLER), ("pw_probe.py", PLAYWRIGHT_PROBE)):
+        (stage / name).write_text(body)
+        _cp(devm, workspace, stage / name, f"{guest_repo}/{name}")
 
     # ------------------------------------------------------------------
     # Phase A — install proof.
@@ -278,9 +305,8 @@ def test_supabase_recipe(devm, workspace, sandbox_name):
     # Phase B — write config + templates, then start.
     # ------------------------------------------------------------------
     # Skipping `supabase init` — it's interactive and we're writing
-    # every file it would create anyway. Written into the primary
-    # volume's Mac-side storage — see confirm_handler.py note above.
-    supabase_dir = workspace.volume_path() / "supabase"
+    # every file it would create anyway, then copying them into the guest.
+    supabase_dir = stage / "supabase"
     supabase_dir.mkdir(exist_ok=True)
     (supabase_dir / "templates").mkdir(exist_ok=True)
 
@@ -344,10 +370,12 @@ def test_supabase_recipe(devm, workspace, sandbox_name):
         content_path = "./supabase/templates/email_change.html"
     """))
 
+    _cp(devm, workspace, supabase_dir, f"{guest_repo}/supabase")
+
     # supabase start.
     r = _shell(
         devm, workspace,
-        "cd $WORKSPACE && supabase start 2>&1",
+        f"cd {guest_repo} && supabase start 2>&1",
         timeout=1200,
         check=False,
     )
@@ -364,7 +392,7 @@ def test_supabase_recipe(devm, workspace, sandbox_name):
     time.sleep(15)
 
     # Fetch anon key from supabase status.
-    r = _shell(devm, workspace, "cd $WORKSPACE && supabase status -o env", timeout=30)
+    r = _shell(devm, workspace, f"cd {guest_repo} && supabase status -o env", timeout=30)
     status_env = r.stdout.decode()
     m = re.search(r'^ANON_KEY="?([^"\n]+)"?', status_env, re.MULTILINE)
     assert m, f"couldn't find ANON_KEY in supabase status output:\n{status_env}"
@@ -626,11 +654,11 @@ def test_supabase_recipe(devm, workspace, sandbox_name):
         timeout=600,
     )
 
-    # Run the probe. No --ignoreHTTPSErrors: this proves the devm CA
+    # Run the probe. No --ignoreHTTPSErrors: this proves the guest CA
     # is trusted by NSS (v0.15.1 seeded $HOME/.pki/nssdb via install.sh).
     r = _shell(
         devm, workspace,
-        f"$HOME/pw-venv/bin/python {workspace.path}/pw_probe.py '{pw_confirm_url}'",
+        f"$HOME/pw-venv/bin/python {guest_repo}/pw_probe.py '{pw_confirm_url}'",
         timeout=60,
     )
     probe_out = r.stdout.decode()

@@ -142,6 +142,7 @@ def test_templates_cold_start_ordering_sudo_and_live_reconcile(
 
     # Owns cold-start: `devm start` runs with the yaml already in place, so
     # the provisioner's install-templates step sees all four templates.
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=180,

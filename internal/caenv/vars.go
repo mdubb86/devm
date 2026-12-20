@@ -5,7 +5,7 @@
 package caenv
 
 // bundlePath is the merged system trust store — Mozilla's set plus
-// devm's CA, produced by update-ca-certificates. Every CA-file env
+// devm's guest CA, produced by update-ca-certificates. Every CA-file env
 // var points here so the same value works both in the guest and
 // inside containers (where devm-runc-shim bind-mounts the same
 // bundle at the same path).

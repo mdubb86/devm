@@ -29,6 +29,7 @@ def test_install_runs_once_across_restart(workspace, devm, sandbox_name):
         "}\n"
     )
 
+    devm.approve()
     shell = subprocess.run([devm.path, "start"],
                            cwd=str(workspace.path), capture_output=True, timeout=480)
     assert shell.returncode == 0, f"cold start failed: {shell.stderr.decode()!r}"

@@ -1,8 +1,8 @@
 """214: `devm teardown` permanently terminates every mutagen session
 belonging to the project.
 
-TeardownPhase (internal/serviceapi/mutagen_sessions.go) calls
-`SyncTerminate` on every session under the project's name prefix --
+TeardownPhase (internal/host/mutagen_sessions.go) calls
+`SyncTerminate` on every session labelled with the project --
 unlike StopPhase's pause, this is not resumable.
 """
 from __future__ import annotations
@@ -10,7 +10,8 @@ import subprocess
 
 import pytest
 
-from helpers.mutagen_e2e import session_prefix, sync_list
+from helpers.mutagen_e2e import entity_sessions, project_sessions
+from helpers.slot import RUNTIME_DIR
 
 pytestmark = pytest.mark.devm
 
@@ -18,16 +19,17 @@ pytestmark = pytest.mark.devm
 @pytest.mark.timeout(180)
 def test_session_terminated_on_teardown(devm, workspace):
     workspace.write_devmyaml()  # default repos.main only
-    prefix = session_prefix(workspace.vm_name)
+    label = workspace.bare_repo_label()
 
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"], cwd=str(workspace.path),
         capture_output=True, timeout=180,
     )
     assert r.returncode == 0, f"devm start failed:\n{r.stderr.decode()}"
 
-    sessions = sync_list(prefix)
-    assert len(sessions) == 1, f"expected exactly one session before teardown, got {sessions}"
+    sessions = entity_sessions(workspace.vm_name, label)
+    assert len(sessions) == 1, f"expected exactly one session for {label!r} before teardown, got {sessions}"
 
     r = subprocess.run(
         [devm.path, "teardown", "--yes"], cwd=str(workspace.path),
@@ -35,9 +37,9 @@ def test_session_terminated_on_teardown(devm, workspace):
     )
     assert r.returncode == 0, f"devm teardown failed:\n{r.stderr.decode()}"
 
-    sessions = sync_list(prefix)
+    sessions = project_sessions(workspace.vm_name)
     assert sessions == [], (
-        f"expected no sessions with prefix {prefix!r} after teardown, got {sessions}"
+        f"expected no sessions for {workspace.vm_name!r} after teardown, got {sessions}"
     )
 
 
@@ -53,7 +55,6 @@ def test_on_teardown_captures_snapshot_before_teardown(workspace, devm, sandbox_
     """on_teardown:true runs the backup hook as part of `devm teardown`
     and one archive lands on the Mac side before the VM is destroyed."""
     import glob
-    from pathlib import Path
 
     workspace.write_devmyaml(
         no_repo=True,
@@ -63,6 +64,7 @@ def test_on_teardown_captures_snapshot_before_teardown(workspace, devm, sandbox_
     )
     workspace.write_devm_sh(_ON_TEARDOWN_DEVM_SH)
 
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"], cwd=str(workspace.path),
         capture_output=True, timeout=600,
@@ -72,8 +74,7 @@ def test_on_teardown_captures_snapshot_before_teardown(workspace, devm, sandbox_
     devm.teardown(yes=True, timeout=120)
 
     archive_dir = (
-        Path.home()
-        / "Library" / "Application Support" / "devm-e2e"
+        RUNTIME_DIR
         / workspace.vm_name / "snapshots" / "appstate"
     )
     matches = glob.glob(str(archive_dir / "*.zst"))

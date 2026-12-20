@@ -13,7 +13,6 @@ import contextlib
 import secrets
 import shutil
 import subprocess
-import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,10 +22,12 @@ import yaml
 
 from . import registry
 from .devm import Devm
+from . import project_teardown
+from .project_teardown import register_project, teardown_project
+from . import slot
 from .tart import TartSandbox
 from .workspace import Workspace
 
-_DEVM_E2E_BIN = "/usr/local/bin/devm-e2e"
 
 
 @dataclass
@@ -47,11 +48,12 @@ class Project:
         self._path = Path(tempfile.mkdtemp(prefix=f"devm-e2e-{name}-")).resolve()
         registry.append("workspace", str(self._path))
         registry.append("sandbox", name)
+        register_project(name)
         self._workspace = Workspace(self._path, slug=name, vm_name=name)
         # Default: minimal config with no fixture repo. Tests patch in
         # the ssh: list (and anything else) before start().
         self._workspace.write_devmyaml(no_repo=True)
-        self._devm = Devm(_DEVM_E2E_BIN, cwd=str(self._path))
+        self._devm = Devm(str(slot.DEVM_E2E_BIN), cwd=str(self._path))
         self._tart = TartSandbox(name=name)
 
     @property
@@ -70,6 +72,7 @@ class Project:
 
     def start(self, timeout: float = 480.0) -> None:
         """Cold-start the project VM via `devm start`. Raises on non-zero."""
+        self._devm.approve()
         r = subprocess.run(
             [self._devm.path, "start"],
             cwd=str(self._path), capture_output=True, timeout=timeout,
@@ -122,39 +125,29 @@ class Project:
         )
 
     def teardown(self) -> None:
-        """Stop the VM, remove its state, and drop registry entries.
-        Best-effort — if the daemon is down or the sandbox is already
-        absent, teardown noops. Exceptions are logged to stderr (not
-        swallowed silently) so a wedged teardown surfaces in the test
-        output."""
+        """Tear down the project (helpers/project_teardown.py) and drop
+        its workspace dir and registry entries. A non-zero `devm
+        teardown` raises with its output, after the local cleanup has
+        run."""
         try:
-            subprocess.run(
-                [self._devm.path, "teardown", "--yes"],
-                cwd=str(self._path), capture_output=True, timeout=120,
+            r = teardown_project(
+                self._devm.path, self._path, self.vm_name, timeout=project_teardown.E2E_PROJECT_TEARDOWN_TIMEOUT,
             )
-        except Exception as e:
-            print(
-                f"ssh_mac_jump teardown: devm teardown {self.vm_name} "
-                f"failed: {e!r}",
-                file=sys.stderr,
+        finally:
+            shutil.rmtree(self._path, ignore_errors=True)
+            registry.remove("sandbox", self.vm_name)
+            registry.remove("workspace", str(self._path))
+        if r.returncode != 0:
+            raise RuntimeError(
+                f"devm teardown {self.vm_name} exited {r.returncode}:\n"
+                f"stdout:\n{r.stdout}\nstderr:\n{r.stderr}"
             )
-        try:
-            self._workspace.teardown()
-        except Exception as e:
-            print(
-                f"ssh_mac_jump teardown: workspace.teardown "
-                f"{self.vm_name} failed: {e!r}",
-                file=sys.stderr,
-            )
-        shutil.rmtree(self._path, ignore_errors=True)
-        registry.remove("sandbox", self.vm_name)
-        registry.remove("workspace", str(self._path))
 
 
 @contextlib.contextmanager
 def e2e_project(label: str) -> Iterator[Project]:
     """Context-managed Project: register for cleanup, yield handle,
-    guarantee teardown. The deny test uses two of these concurrently."""
+    guarantee teardown."""
     p = Project(label)
     try:
         yield p
@@ -171,13 +164,9 @@ def clear_daemon_ssh_auth_sock() -> None:
     """
     import http.client as _http
     import json as _json
-    import os as _os
     import socket as _socket
 
-    sock_path = _os.path.join(
-        _os.path.expanduser("~/Library/Application Support/devm-e2e"),
-        "devm.sock",
-    )
+    sock_path = str(slot.DAEMON_SOCKET)
 
     class _UnixHTTP(_http.HTTPConnection):
         def __init__(self, p: str):
@@ -196,7 +185,7 @@ def clear_daemon_ssh_auth_sock() -> None:
     )
     resp = conn.getresponse()
     body = resp.read()
-    if resp.status != 204:
+    if resp.status != 200:
         raise AssertionError(
             f"clear_daemon_ssh_auth_sock: POST /env/ssh-auth-sock "
             f"returned {resp.status}: {body!r}"

@@ -10,7 +10,8 @@ Flow:
   3. Rewrite devm.yaml so `snapshots.blob` declares `path:
      /home/devm/blob-dir`, and strip the backup_blob / restore_blob
      hooks from devm.sh so validateSnapshots doesn't reject the new
-     yaml as ambiguous (path + hook on the same entry).
+     yaml as ambiguous (path + hook on the same entry). Approve, stop
+     and start, so the new entry is the applied config.
   4. `devm snapshot restore blob` — expect non-zero exit with stderr
      naming the mode-drift refusal and pointing at `devm snapshot
      clear blob`.
@@ -37,6 +38,7 @@ from pathlib import Path
 import pytest
 
 from helpers.tart import TartSandbox
+from helpers.slot import RUNTIME_DIR
 
 pytestmark = pytest.mark.devm
 
@@ -55,8 +57,7 @@ set -eo pipefail
 def _snapshot_dir(workspace, entry: str) -> Path:
     """Mac-side archive directory for one snapshot entry under the
     devm-e2e identity's RuntimeDir."""
-    runtime_dir = Path.home() / "Library" / "Application Support" / "devm-e2e"
-    return runtime_dir / workspace.vm_name / "snapshots" / entry
+    return RUNTIME_DIR / workspace.vm_name / "snapshots" / entry
 
 
 @pytest.mark.slow
@@ -73,6 +74,7 @@ def test_snapshot_drift_refusal(workspace, devm, sandbox_name):
 
     sandbox = TartSandbox(name=sandbox_name)
 
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=600,
@@ -98,6 +100,16 @@ def test_snapshot_drift_refusal(workspace, devm, sandbox_name):
         },
     )
     workspace.write_devm_sh(_DEVM_SH_PATH)
+
+    # Snapshot commands use the config applied by the last start, so
+    # the path-mode entry takes effect only after approve and a restart.
+    devm.approve()
+    devm.stop()
+    r = subprocess.run(
+        [devm.path, "start"],
+        cwd=str(workspace.path), capture_output=True, timeout=600,
+    )
+    assert r.returncode == 0, f"restart failed:\n{r.stderr.decode()}"
 
     # Step 4: restore refuses — archive is stream-mode but yaml now
     # declares path, and the error names `devm snapshot clear blob`.

@@ -50,6 +50,7 @@ def test_daemon_softnet_egress(workspace, devm, sandbox_name):
 
     # --- 1: cold-start through the daemon; `devm shell`/`tart exec`
     # --- control path survives the softnet cutover. ---
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path),

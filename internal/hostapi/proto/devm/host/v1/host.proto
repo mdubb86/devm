@@ -1,0 +1,1027 @@
+syntax = "proto3";
+
+package devm.host.v1;
+
+option go_package = "github.com/mdubb86/devm/internal/hostapi/hostv1;hostv1";
+
+import "google/protobuf/timestamp.proto";
+
+service HostService {
+  rpc StartProject(StartProjectRequest) returns (stream StartEvent);
+  rpc CancelStart(CancelStartRequest) returns (CancelStartResponse);
+  // The projects whose start or stop the daemon is running now.
+  rpc ProjectsBusy(ProjectsBusyRequest) returns (ProjectsBusyResponse);
+  rpc ResolveProject(ResolveProjectRequest) returns (ResolveProjectResponse);
+  // Whether the project can be attached to (`devm shell`, `exec`, `cp`):
+  // refused unless it is fully started.
+  rpc AttachProject(AttachProjectRequest) returns (AttachProjectResponse);
+  rpc StopPreview(StopPreviewRequest) returns (StopPreviewResponse);
+  rpc StopProject(StopProjectRequest) returns (stream StopEvent);
+  rpc CancelStop(CancelStopRequest) returns (CancelStopResponse);
+  rpc ReconcileProject(ReconcileProjectRequest) returns (ReconcileProjectResponse);
+  rpc ProjectStatus(ProjectStatusRequest) returns (ProjectStatusResponse);
+  rpc SecretSet(SecretSetRequest) returns (SecretSetResponse);
+  rpc SecretGet(SecretGetRequest) returns (SecretGetResponse);
+  rpc SecretList(SecretListRequest) returns (SecretListResponse);
+  rpc SecretDelete(SecretDeleteRequest) returns (SecretDeleteResponse);
+  // VolumeList and RunFunction wait for the project's lock, saying so
+  // first when another command holds it, and end with their result.
+  rpc VolumeList(VolumeListRequest) returns (stream VolumeListEvent);
+  rpc PurgePlan(PurgePlanRequest) returns (PurgePlanResponse);
+  rpc Purge(PurgeRequest) returns (PurgeResponse);
+  // The host's recipes cache. List, search, get and the asset calls
+  // first refresh a cache over a day old, quietly on failure.
+  rpc RecipesList(RecipesListRequest) returns (RecipesListResponse);
+  rpc RecipesSearch(RecipesSearchRequest) returns (RecipesSearchResponse);
+  rpc RecipesGet(RecipesGetRequest) returns (RecipesGetResponse);
+  rpc RecipesAssetList(RecipesAssetListRequest) returns (RecipesAssetListResponse);
+  rpc RecipesAssetGet(RecipesAssetGetRequest) returns (RecipesAssetGetResponse);
+  rpc RecipesSync(RecipesSyncRequest) returns (RecipesSyncResponse);
+  rpc RecipesStatus(RecipesStatusRequest) returns (RecipesStatusResponse);
+  rpc ValidateProject(ValidateProjectRequest) returns (ValidateProjectResponse);
+  // What `devm run` runs on the Mac: one function of the project's
+  // approved devm.sh / devm.me.sh. Refused unless the files in mac_cwd
+  // match the approval; NotFound when no approved script defines it.
+  rpc RunFunction(RunFunctionRequest) returns (stream RunFunctionEvent);
+  // The project's egress passthrough window: while it is open the
+  // allow-list is not enforced. Opening, approving and denying wait for
+  // the project's lock; closing never does.
+  rpc PassthroughOpen(PassthroughOpenRequest) returns (PassthroughOpenResponse);
+  // The guest's pending passthrough request, as the user reviews it.
+  rpc PassthroughPending(PassthroughPendingRequest) returns (PassthroughPendingResponse);
+  // Opens the window for the pending request the user reviewed, and
+  // consumes it. Refused when the pending request is no longer that one.
+  rpc PassthroughApprove(PassthroughApproveRequest) returns (PassthroughApproveResponse);
+  // Clears the pending request without opening a window.
+  rpc PassthroughDeny(PassthroughDenyRequest) returns (PassthroughDenyResponse);
+  rpc PassthroughClose(PassthroughCloseRequest) returns (PassthroughCloseResponse);
+  rpc EgressStatus(EgressStatusRequest) returns (EgressStatusResponse);
+  // The requests the project's allow-list rejected, most rejected first.
+  rpc Denials(DenialsRequest) returns (DenialsResponse);
+  // The review `devm approve` shows of the project's config files in
+  // mac_cwd against their approval. FailedPrecondition when the folder
+  // belongs to another project, the project to another folder, or a
+  // config file is one devm will not read.
+  rpc ApproveReview(ApproveReviewRequest) returns (ApproveReviewResponse);
+  // Approves the config files in mac_cwd as the user reviewed them.
+  // FailedPrecondition for ApproveReview's refusals, and when a file or
+  // the git origin changed since the review.
+  rpc Approve(ApproveRequest) returns (ApproveResponse);
+  // Records, as the Mac's proposal for `devm approve`, the config files
+  // in the project's folder that differ from its approval. The folder is
+  // the one the project started from, else mac_cwd. FailedPrecondition
+  // when devm will not read a config file or devm.yaml does not
+  // validate.
+  rpc Propose(ProposeRequest) returns (ProposeResponse);
+  // Whether the project's VM exists, runs and finished provisioning.
+  rpc VMStatus(VMStatusRequest) returns (VMStatusResponse);
+  // Sets the Mac's SSH_AUTH_SOCK, which the agent bridge dials for the
+  // guest's ssh-agent connections; empty clears it. A start sets it
+  // from its own request; e2e tests set it here.
+  rpc SetSSHAuthSock(SetSSHAuthSockRequest) returns (SetSSHAuthSockResponse);
+  // The project's snapshot archives, of the entries its applied config
+  // declares. FailedPrecondition when the project has no applied config
+  // or the entry is not declared. A capture or restore waits for another
+  // one of the entry to finish.
+  rpc SnapshotCreate(SnapshotCreateRequest) returns (SnapshotCreateResponse);
+  // Also FailedPrecondition while a start of the project runs.
+  rpc SnapshotRestore(SnapshotRestoreRequest) returns (SnapshotRestoreResponse);
+  rpc SnapshotList(SnapshotListRequest) returns (SnapshotListResponse);
+  rpc SnapshotPrune(SnapshotPruneRequest) returns (SnapshotPruneResponse);
+  // NotFound when the entry has no archive.
+  rpc SnapshotShow(SnapshotShowRequest) returns (SnapshotShowResponse);
+  // Clears an entry the applied config no longer declares too.
+  rpc SnapshotClear(SnapshotClearRequest) returns (SnapshotClearResponse);
+  // Every project the host knows of: one per status-cache row and per
+  // start that has no row yet, sorted by name, then the orphaned VMs.
+  rpc StatusAll(StatusAllRequest) returns (StatusAllResponse);
+  // The host's record of every project it holds, then synced, then one
+  // event per change. A watcher that falls behind is dropped with
+  // ResourceExhausted; it gets the full state again when it reopens.
+  rpc Watch(WatchRequest) returns (stream WatchEvent);
+  // Takes in what the previous daemon left running, giving each project
+  // the address addresses names. Runs once per host: a second call is
+  // FailedPrecondition. InvalidArgument when an entry names a bad
+  // project or no address.
+  rpc AdoptProjects(AdoptProjectsRequest) returns (AdoptProjectsResponse);
+  // Moves a running project to project_ip, off the address it holds if
+  // it holds one. FailedPrecondition when the project is not running or
+  // has no applied config. A move that fails is undone: the project
+  // holds no address.
+  rpc SetProjectAddress(SetProjectAddressRequest) returns (SetProjectAddressResponse);
+  // Answers the pop request id the host sent on Watch: error is why the
+  // open failed, unset when it succeeded. NotFound when the host no
+  // longer waits on id: another answer came first, or the host gave up
+  // on it.
+  rpc PopResult(PopResultRequest) returns (PopResultResponse);
+}
+
+message StartProjectRequest {
+  string project = 1;
+  string mac_cwd = 2;
+  optional string ssh_auth_sock = 3; // the CLI's SSH_AUTH_SOCK
+  optional int32 install_step_timeout_seconds = 4; // DEVM_INSTALL_STEP_TIMEOUT_S
+  string project_ip = 5; // the project's pool address, which the operator allocates
+}
+
+message StartEvent {
+  oneof event {
+    Step step = 1;
+    OutputLine line = 2;
+    Warning warning = 3;
+    StartResult result = 4;
+    RelayFailure failure = 5;
+  }
+}
+
+// RelayFailure ends a relayed stream that failed after its first event
+// went out. The daemon's relay sends it, never the host. http_status is
+// the status the relay answers for such a failure before any event
+// (409 refusal, 400, 404, 500), and text is its message exactly.
+message RelayFailure {
+  int32 http_status = 1;
+  string text = 2;
+}
+
+message Step {
+  string label = 1;
+}
+
+message OutputLine {
+  string text = 1; // one guest/stage line, raw (not yet termsafe'd)
+}
+
+message Warning {
+  string text = 1;
+}
+
+enum StartState {
+  START_STATE_UNSPECIFIED = 0;
+  START_STATE_SUCCEEDED = 1;
+  START_STATE_FAILED = 2;
+  START_STATE_CANCELLED = 3;
+}
+
+message StartResult {
+  StartState state = 1;
+  optional string stage = 2;
+  optional string error = 3;
+  // The host's watch revision once everything this start wrote is
+  // published: a watcher that has seen this revision holds the state
+  // the start left.
+  uint64 settled_revision = 4;
+}
+
+message CancelStartRequest {
+  string project = 1;
+}
+
+message CancelStartResponse {}
+
+message ProjectsBusyRequest {}
+
+message ProjectsBusyResponse {
+  repeated string starting = 1; // sorted
+  repeated string stopping = 2; // sorted; a stop or a teardown
+}
+
+message ResolveProjectRequest {
+  string mac_cwd = 1; // the project folder, found from the CLI's cwd
+  string project = 2; // project.name from the folder's devm.yaml
+}
+
+message ResolveProjectResponse {
+  string project = 1; // the project the folder belongs to
+}
+
+message AttachProjectRequest {
+  string project = 1;
+}
+
+message AttachProjectResponse {
+  // The host's watch revision when the attach was answered: once the
+  // operator's view holds it, the view shows the project as running.
+  uint64 settled_revision = 1;
+}
+
+message StopPreviewRequest {
+  string project = 1;
+  bool destroy = 2; // teardown: the VM's disk is deleted
+  bool skip_snapshot = 3;
+}
+
+message StopPreviewResponse {
+  optional string refusal = 1; // set: the stop would be refused, and why
+}
+
+message StopProjectRequest {
+  string project = 1;
+  bool destroy = 2; // teardown: the VM's disk is deleted
+  bool drop_routes = 3; // drop the project's reserved routes too; a stop always drops its user routes
+  bool skip_snapshot = 4;
+}
+
+message StopEvent {
+  oneof event {
+    Step step = 1;
+    OutputLine line = 2;
+    Warning warning = 3;
+    StopResult result = 4;
+    RelayFailure failure = 5;
+  }
+}
+
+enum StopState {
+  STOP_STATE_UNSPECIFIED = 0;
+  STOP_STATE_SUCCEEDED = 1;
+  STOP_STATE_FAILED = 2;
+  STOP_STATE_INTERRUPTED = 3; // cancelled between two steps
+  STOP_STATE_REFUSED = 4; // error is the refusal; no step ran
+}
+
+message StopResult {
+  StopState state = 1;
+  repeated string steps_done = 2; // in the order they ran
+  optional string error = 3;
+}
+
+message CancelStopRequest {
+  string project = 1;
+}
+
+message CancelStopResponse {}
+
+message ReconcileProjectRequest {
+  string project = 1;
+  string mac_cwd = 2;
+  string project_ip = 3; // the project's pool address, which the operator allocates
+}
+
+// SandboxState is the state of the project's VM.
+enum SandboxState {
+  SANDBOX_STATE_UNSPECIFIED = 0;
+  SANDBOX_STATE_RUNNING = 1;
+  SANDBOX_STATE_STOPPED = 2;
+  SANDBOX_STATE_ABSENT = 3; // no VM: the next start creates it
+}
+
+// RecreateReason is why only a recreate applies the rest of the
+// approved config.
+enum RecreateReason {
+  RECREATE_REASON_UNSPECIFIED = 0;
+  RECREATE_REASON_RESTART = 1; // a stop and a start apply it; the disk stays
+  RECREATE_REASON_TEARDOWN = 2; // only a new VM applies it
+}
+
+// ReconcileChange is one difference between the applied and the
+// approved config.
+message ReconcileChange {
+  string kind = 1; // its kind in `devm reconcile --json`, e.g. "port_add"
+  optional string service = 2;
+  optional string key = 3;
+  optional string old = 4;
+  optional string new = 5;
+  string summary = 6; // its line in `devm reconcile`'s report
+}
+
+// GuestSession is an interactive terminal session in the guest.
+message GuestSession {
+  int32 pid = 1;
+  string comm = 2;
+  string tty = 3; // e.g. "pts/1"
+  string user = 4;
+}
+
+// SoftnetDrift is the project's softnet speaking an older contract
+// than the daemon's.
+message SoftnetDrift {
+  string local_sha = 1;
+  optional string remote_sha = 2; // unset: softnet did not answer
+  string message = 3;
+}
+
+message ReconcileProjectResponse {
+  SandboxState sandbox_state = 1;
+  repeated ReconcileChange applied = 2; // applied to the running VM
+  repeated ReconcileChange applied_iron_proxy = 3; // applied by respawning iron-proxy
+  bool iron_proxy_revived = 4; // iron-proxy was not running before the respawn
+  repeated ReconcileChange pending = 5; // the stopped VM's next start applies them
+  repeated ReconcileChange restart_required = 6;
+  repeated ReconcileChange recreate_required = 7;
+  optional RecreateReason recreate_reason = 8; // set: only a recreate applies the required changes
+  repeated GuestSession sessions = 9; // what a recreate would hang up
+  repeated string warnings = 10;
+  optional SoftnetDrift softnet_drift = 11;
+  // The host's watch revision once everything this reconcile wrote is
+  // published. A failed reconcile carries it as a SettledRevision
+  // status detail.
+  uint64 settled_revision = 12;
+  // Set: the project's address is answered by a foreign sshd, so the
+  // operator moves the project to a new one. The reconcile did not.
+  optional string cross_wired_address = 13;
+}
+
+// SettledRevision is the host's watch revision once everything a failed
+// or refused start, reconcile or address move wrote is published,
+// attached to its status.
+message SettledRevision {
+  uint64 revision = 1;
+}
+
+message ProjectStatusRequest {
+  string project = 1;
+}
+
+// SnapshotMeta is what a snapshot run recorded of an archive.
+message SnapshotMeta {
+  int32 exit_code = 1;
+  int64 duration_ms = 2;
+  int64 size_bytes = 3; // the compressed archive's size
+  string ts = 4; // the archive's stamp; empty on an orphan row devm did not read
+  string hook_name = 5;
+  string archive_name = 6;
+  string source = 7; // what triggered the run; "unknown" when its record is lost
+  optional string mode = 8; // "stream" or "path"; unset: recorded before modes, a stream archive
+  optional string captured_path = 9; // the guest path a path-mode run captured
+  optional bool is_dir = 10; // whether captured_path was a directory; set with it
+  optional string status = 11; // "ok" or "post_failed"; unset when the run's record is lost or unread
+  // A row of a snapshot directory no declared entry names; archive_name
+  // is the directory's name.
+  bool orphan = 12;
+  // An orphan whose name devm cannot build a path from: it is reported
+  // unread, for removal by hand.
+  bool invalid_name = 13;
+}
+
+// SnapshotEntryStatus is a snapshot entry of the applied config and
+// its latest run.
+message SnapshotEntryStatus {
+  string name = 1;
+  optional string error = 2; // its latest run could not be found
+  optional string latest_ts = 3; // its latest run's stamp; unset with no error: never run
+  optional string meta_error = 4; // the latest run's meta could not be read
+  optional SnapshotMeta meta = 5;
+  // The failures in the last 24 hours, read with the meta.
+  optional int32 recent_failures = 6;
+  optional string recent_failures_error = 7;
+}
+
+// ProjectStatusResponse is what the host knows of a project for
+// `devm status`.
+message ProjectStatusResponse {
+  SandboxState sandbox_state = 1; // unspecified when sandbox_state_error is set
+  repeated GuestSession sessions = 2; // a running VM's terminal sessions
+  repeated SnapshotEntryStatus snapshots = 3; // in the applied config's order
+  repeated string snapshot_warnings = 4; // one per snapshot directory no entry names
+  optional string sandbox_state_error = 5; // the VMs could not be listed
+  optional string sessions_error = 6; // a running VM's sessions could not be listed
+}
+
+// Secret values are bytes so any byte sequence survives protojson
+// (which base64s them).
+message SecretSetRequest {
+  string project = 1;
+  string name = 2;
+  bytes value = 3;
+}
+
+message SecretSetResponse {}
+
+message SecretGetRequest {
+  string project = 1;
+  string name = 2;
+}
+
+message SecretGetResponse {
+  bytes value = 1;
+}
+
+message SecretListRequest {
+  string project = 1;
+}
+
+message SecretListResponse {
+  repeated string names = 1;
+}
+
+message SecretDeleteRequest {
+  string project = 1;
+  string name = 2;
+}
+
+message SecretDeleteResponse {}
+
+// The approved config at mac_cwd names the volumes; mac_cwd also names
+// a primary repo that declares no URL.
+message VolumeListRequest {
+  string project = 1;
+  string mac_cwd = 2;
+}
+
+message VolumeListResponse {
+  repeated Volume volumes = 1;
+}
+
+message VolumeListEvent {
+  oneof event {
+    Waiting waiting = 1;
+    VolumeListResponse result = 2;
+    RelayFailure failure = 3;
+  }
+}
+
+// Waiting is a call waiting for its project's lock, which another
+// command holds; text says what that is.
+message Waiting {
+  string text = 1;
+}
+
+enum VolumeKind {
+  VOLUME_KIND_UNSPECIFIED = 0;
+  VOLUME_KIND_REPO = 1;
+  VOLUME_KIND_VOLUME = 2;
+}
+
+// One of a project's repos or volumes, repos first.
+message Volume {
+  string name = 1;
+  string label = 2;
+  VolumeKind kind = 3;
+  string guest_path = 4;
+  // The host's mirror of it, unset for a repo that is not mirrored, and
+  // the mirror's size, or why its size is unknown.
+  optional string mac_path = 5;
+  optional int64 bytes = 6;
+  optional string size_error = 7;
+}
+
+message PurgePlanRequest {}
+
+// Every project directory on the host, sorted by project.
+message PurgePlanResponse {
+  repeated PurgeItem items = 1;
+}
+
+// A project directory: one to purge (reason unset, with its size or
+// why its size is unknown) or one kept (reason says why, no size).
+message PurgeItem {
+  string project = 1;
+  optional int64 bytes = 2;
+  optional string reason = 3;
+  optional string size_error = 4;
+}
+
+message PurgeRequest {
+  repeated string projects = 1;
+}
+
+message PurgeResponse {
+  repeated string purged = 1;
+}
+
+message RecipesListRequest {
+  optional string category = 1; // unset lists every category
+}
+
+message RecipesListResponse {
+  repeated Recipe recipes = 1; // by name
+}
+
+// A recipe without its body.
+message Recipe {
+  string name = 1;
+  string category = 2;
+  string display_name = 3;
+  string description = 4;
+  string keywords = 5;
+  string since = 6;
+}
+
+message RecipesSearchRequest {
+  string term = 1;
+  optional int64 limit = 2; // unset means 20; must be positive
+}
+
+message RecipesSearchResponse {
+  repeated Recipe recipes = 1; // best match first
+}
+
+message RecipesGetRequest {
+  string name = 1;
+}
+
+message RecipesGetResponse {
+  string content = 1; // the recipe's markdown body
+}
+
+message RecipesAssetListRequest {
+  string name = 1;
+}
+
+message RecipesAssetListResponse {
+  repeated RecipeAsset assets = 1; // by path
+}
+
+message RecipeAsset {
+  string path = 1;
+  int64 size = 2;
+  uint32 mode = 3;
+}
+
+message RecipesAssetGetRequest {
+  string name = 1;
+  string path = 2;
+}
+
+message RecipesAssetGetResponse {
+  bytes content = 1;
+}
+
+message RecipesSyncRequest {}
+
+// The latest release's version, and whether it was downloaded (false
+// when the cache already held it).
+message RecipesSyncResponse {
+  string version = 1;
+  bool downloaded = 2;
+}
+
+message RecipesStatusRequest {}
+
+// Where the cache lives, whether it holds a recipes database, and that
+// database's version, or why it cannot be read.
+message RecipesStatusResponse {
+  string cache_dir = 1;
+  bool cached = 2;
+  optional string version = 3;
+  optional string error = 4;
+}
+
+// The working copy of the project's config files in mac_cwd, validated
+// as a start would parse it.
+message ValidateProjectRequest {
+  string mac_cwd = 1;
+}
+
+// errors is why the files are not valid, empty when they are; services
+// is how many services they configure, set when they are valid.
+message ValidateProjectResponse {
+  repeated string errors = 1;
+  optional int32 services = 2;
+}
+
+// The function to run from the approved config of project, whose
+// folder is mac_cwd.
+message RunFunctionRequest {
+  string project = 1;
+  string function = 2;
+  string mac_cwd = 3;
+}
+
+// script is the bash script that runs the function with the approved
+// env. Its first argument is the directory the CLI wrote files into,
+// and the rest are the function's arguments.
+message RunFunctionResponse {
+  bytes script = 1;
+  repeated ApprovedFile files = 2;
+}
+
+// An approved script: name is a plain file name.
+message ApprovedFile {
+  string name = 1;
+  bytes content = 2;
+}
+
+message RunFunctionEvent {
+  oneof event {
+    Waiting waiting = 1;
+    RunFunctionResponse result = 2;
+    RelayFailure failure = 3;
+  }
+}
+
+message PassthroughOpenRequest {
+  string project = 1;
+  int32 duration_seconds = 2; // must be positive; there is no default
+}
+
+message PassthroughOpenResponse {
+  bool was_open = 1; // a window was already open: this renewed it
+  int32 expires_seconds = 2; // how long the window is open for
+}
+
+message PassthroughPendingRequest {
+  string project = 1;
+}
+
+// The guest's pending passthrough request. Reason, cwd and branch are
+// the guest's text.
+message PassthroughPendingResponse {
+  string request_id = 1; // what PassthroughApprove sends back
+  string reason = 2;
+  int32 duration_seconds = 3;
+  optional string cwd = 4;
+  optional string branch = 5;
+  google.protobuf.Timestamp timestamp = 6; // when the daemon recorded it
+}
+
+message PassthroughApproveRequest {
+  string project = 1;
+  string request_id = 2; // the pending request the user reviewed
+}
+
+message PassthroughApproveResponse {
+  bool was_open = 1; // a window was already open: this renewed it
+  int32 expires_seconds = 2; // the approved request's duration
+  string reason = 3; // the approved request's reason, the guest's text
+}
+
+message PassthroughDenyRequest {
+  string project = 1;
+}
+
+message PassthroughDenyResponse {
+  string reason = 1; // the denied request's reason, the guest's text
+}
+
+message PassthroughCloseRequest {
+  string project = 1;
+}
+
+message PassthroughCloseResponse {
+  bool was_open = 1; // false: no window was open, and nothing changed
+}
+
+message EgressStatusRequest {
+  string project = 1;
+}
+
+message EgressStatusResponse {
+  string policy = 1; // "restricted" or "passthrough"
+  optional google.protobuf.Timestamp passthrough_expires_at = 2; // set while a window is open
+}
+
+message DenialsRequest {
+  string project = 1;
+}
+
+message DenialsResponse {
+  repeated Denial denials = 1; // most rejected first
+}
+
+// The requests the allow-list rejected for one host and path. Host,
+// path and method are what the guest requested; method is the last one
+// seen.
+message Denial {
+  string host = 1;
+  string path = 2;
+  string method = 3;
+  int64 count = 4;
+  google.protobuf.Timestamp first_seen = 5;
+  google.protobuf.Timestamp last_seen = 6;
+}
+
+message ApproveReviewRequest {
+  string project = 1;
+  string mac_cwd = 2; // the folder whose files are reviewed
+}
+
+// Whether the project's devm.yaml, devm.me.yaml, devm.sh and devm.me.sh
+// (and the folder's git origin) have diverged from the last approval,
+// the review `devm approve` shows, and what the host says of the
+// approval itself. Each sha is approve.HashFile's: "absent" for a file
+// that does not exist, and every approved sha is "absent" with nothing
+// approved.
+message ApproveReviewResponse {
+  string project = 1;
+  bool diverged = 2;
+  string current_devm_sha = 3;
+  string approved_devm_sha = 4;
+  string current_me_sha = 5;
+  string approved_me_sha = 6;
+  string current_script_sha = 7;
+  string approved_script_sha = 8;
+  string current_me_script_sha = 9;
+  string approved_me_script_sha = 10;
+  // One per file that exists on either side, set only when diverged;
+  // summary repeats their warnings, one line each, for the end of the
+  // review.
+  repeated DiffSection sections = 11;
+  repeated string summary = 12;
+  // The folder's git origin as an approval of the current files would
+  // record it, and as the approval recorded it.
+  optional string current_origin = 13;
+  optional string approved_origin = 14;
+  // When and by whom the approval under this name was recorded; unset
+  // when the project has none.
+  optional google.protobuf.Timestamp approved_since = 15;
+  optional string approved_source = 16;
+  // The guest's last proposal, until an approval clears it.
+  optional ProposalMetadata proposal = 17;
+  // Set when the approved devm.yaml (with devm.me.yaml) does not parse,
+  // so start and reconcile refuse it.
+  optional string approved_config_error = 18;
+  // The approval's changes the VM does not have yet; unset with nothing
+  // applied yet or an approval that does not parse. pending_error is
+  // set when they could not be counted.
+  optional PendingChanges pending_changes = 19;
+  optional string pending_error = 20;
+}
+
+// One file of the review: its lines as a diff from the approved file to
+// the current one, and the warnings about it that go above the whole
+// diff.
+message DiffSection {
+  string title = 1;
+  repeated DiffLine lines = 2;
+  repeated string warnings = 3;
+}
+
+// One line of a DiffSection. kind is "add", "del", "ctx" or "note";
+// text is ready to print, every character a terminal could act on or
+// hide already marked in reverse video.
+message DiffLine {
+  string kind = 1;
+  string text = 2;
+}
+
+// The guest's last proposal of the project's config files. Cwd, branch
+// and reason are the guest's text; kinds are the files it changed.
+message ProposalMetadata {
+  optional string cwd = 1;
+  optional string branch = 2;
+  optional string reason = 3;
+  google.protobuf.Timestamp timestamp = 4; // when the daemon recorded it
+  string source = 5;
+  repeated string kinds = 6;
+}
+
+// The approved config's changes the VM does not have yet: those
+// `devm reconcile` applies live, and those that need the VM recreated.
+message PendingChanges {
+  int32 live = 1;
+  int32 recreate = 2;
+}
+
+// The files in mac_cwd as ApproveReview showed them: their current
+// shas and current_origin. The host approves those bytes or nothing.
+message ApproveRequest {
+  string project = 1;
+  string mac_cwd = 2;
+  string devm_sha = 3;
+  string me_sha = 4;
+  string script_sha = 5;
+  string me_script_sha = 6;
+  optional string origin = 7;
+}
+
+message ApproveResponse {
+  // Set when the devm.yaml just approved (with devm.me.yaml) does not
+  // parse: start and reconcile refuse it until a fixed one is approved.
+  optional string approved_config_error = 1;
+}
+
+message ProposeRequest {
+  string project = 1;
+  string mac_cwd = 2;
+  optional string branch = 3; // the Mac folder's git branch
+  optional string reason = 4;
+}
+
+// message is what the host recorded, or that nothing changed, ready to
+// print.
+message ProposeResponse {
+  string message = 1;
+}
+
+message VMStatusRequest {
+  string project = 1;
+}
+
+message VMStatusResponse {
+  bool present = 1;
+  bool running = 2;
+  // A start finished provisioning the VM: the project has a baseline.
+  // A present VM that is not provisioned is recreated by the next start.
+  bool provisioned = 3;
+  optional int32 pid = 4; // the VM's process the daemon supervises
+  optional string ip = 5; // set while the VM runs and tart knows its address
+  optional SoftnetDrift softnet_drift = 6; // set while the VM runs
+}
+
+message SetSSHAuthSockRequest {
+  string path = 1; // empty clears it
+}
+
+message SetSSHAuthSockResponse {}
+
+message SnapshotCreateRequest {
+  string project = 1;
+  string entry = 2;
+  string source = 3; // "cli", "on_stop", "on_teardown" or "cron"
+}
+
+message SnapshotCreateResponse {
+  SnapshotMeta meta = 1;
+}
+
+message SnapshotRestoreRequest {
+  string project = 1;
+  string entry = 2;
+  optional string ts = 3; // unset: the latest archive
+  bool force = 4; // restore though the archive's mode or path differs from the entry's
+}
+
+message SnapshotRestoreResponse {
+  bool restored = 1; // false: the entry has no archive to restore
+}
+
+message SnapshotListRequest {
+  string project = 1;
+  // Unset: each declared entry's latest archive and the orphans; set:
+  // every archive of that entry.
+  optional string entry = 2;
+}
+
+message SnapshotListResponse {
+  repeated SnapshotMeta metas = 1; // newest first
+}
+
+message SnapshotPruneRequest {
+  string project = 1;
+  string entry = 2;
+  int32 keep = 3; // how many of the newest archives to keep; positive
+}
+
+message SnapshotPruneResponse {
+  repeated string removed = 1; // the stamps of the archives removed
+}
+
+message SnapshotShowRequest {
+  string project = 1;
+  string entry = 2;
+  optional string ts = 3; // unset: the latest archive
+}
+
+message SnapshotShowResponse {
+  SnapshotMeta meta = 1;
+}
+
+message SnapshotClearRequest {
+  string project = 1;
+  string entry = 2;
+}
+
+message SnapshotClearResponse {
+  int32 removed = 1; // how many archives were removed
+}
+
+message StatusAllRequest {}
+
+message StatusAllResponse {
+  repeated ProjectSummary projects = 1;
+}
+
+message ProjectSummary {
+  string name = 1;
+  bool vm_running = 2;
+  ProxyHealth proxy = 3;
+  optional string mac_cwd = 4;
+  optional bool approve_diverged = 5; // unset: the approve gate is not tracked yet
+  bool proxy_listener_health = 6; // the host's probe reaches the project's devm serve through softnet
+  optional MutagenStatus mutagen_health = 7; // unset: no sync session observed
+  bool orphaned = 8; // a running devm VM the host has no baseline for
+  optional LastStart last_start = 9; // unset: none recorded, or unreadable
+}
+
+message ProxyHealth {
+  optional string status = 1; // "ok", "missing" or "stale"; unset: no verdict yet
+  bool needs_secrets = 2;
+  optional Rebind rebind = 3; // unset: no startup rebind was attempted
+  optional PortClash port_clash = 4; // set when another process holds a listen address
+}
+
+// Rebind is the latest outcome of the host's daemon-startup rebind of
+// the project's guest-origin and ssh-jump listeners.
+message Rebind {
+  string state = 1; // "not_attempted", "pending", "ok" or "failed"
+  int32 attempts = 2;
+  optional string last_error = 3;
+}
+
+// PortClash is a listen address of the project's iron-proxy that
+// another process held.
+message PortClash {
+  string listener = 1; // "HTTP", "HTTPS" or "DNS"
+  string proto = 2; // "tcp" or "udp"
+  string addr = 3;
+  google.protobuf.Timestamp seen_at = 4;
+}
+
+message MutagenStatus {
+  string state = 1; // the worst session's: "ok", "degraded" or "dead"
+  map<string, MutagenSessionHealth> sessions = 2; // by entity label
+  optional string hint = 3; // set when state is not "ok"
+}
+
+message MutagenSessionHealth {
+  string state = 1; // "ok", "degraded" or "dead"
+  optional string reason = 2;
+  int32 conflicts = 3;
+}
+
+// LastStart is the project's most recent start; "running" while it is
+// in progress.
+message LastStart {
+  string state = 1; // "running", "succeeded", "failed" or "cancelled"
+  optional string stage = 2;
+  optional string error = 3;
+  google.protobuf.Timestamp started_at = 4;
+  optional google.protobuf.Timestamp finished_at = 5;
+}
+
+message WatchRequest {}
+
+message WatchEvent {
+  oneof event {
+    ProjectRecord project = 1;
+    ProjectGone project_gone = 2; // the project the host no longer holds
+    Synced synced = 3; // ends the full state sent when the stream opens
+    PopRequest pop = 4;
+  }
+}
+
+// ProjectRecord is what the host holds of a project: a status-cache row,
+// routes or an address.
+message ProjectRecord {
+  string project = 1;
+  bool vm_running = 2;
+  bool address_bound = 3; // the host holds an address for the project
+  RouteSet route_set = 4; // unset: the host holds no route set for the project
+  optional ProxyHealth iron_proxy_health = 5; // set when the project has a status-cache row
+  // The host's watch revision this record was published at. Revisions
+  // rise by one with every event the host publishes, for any project.
+  uint64 revision = 6;
+}
+
+// ProjectGone is a project the host no longer holds.
+message ProjectGone {
+  string project = 1;
+  uint64 revision = 2; // the host's watch revision it was published at
+}
+
+// RouteSet is a project's routes, reserved ones included; it may be
+// empty.
+message RouteSet {
+  repeated Route routes = 1;
+}
+
+// Route is one hostname of a project and the backend it reaches.
+message Route {
+  string hostname = 1;
+  optional string backend_host = 2; // unset only for a direct route, which is never dialed
+  int32 backend_port = 3;
+  bool direct = 4; // reached at the VM's address, not through the proxy
+  string project = 5;
+  bool expose_host = 6; // served by the shared LAN dispatcher too
+}
+
+message Synced {
+  uint64 revision = 1; // the full state sent is the host's as of this revision
+}
+
+// PopRequest asks the operator to open url on the Mac and answer with
+// PopResult.
+message PopRequest {
+  uint64 id = 1;
+  string url = 2;
+}
+
+message PopResultRequest {
+  uint64 id = 1;
+  optional string error = 2;
+}
+
+message PopResultResponse {}
+
+message AdoptProjectsRequest {
+  map<string, string> addresses = 1; // project to its pool address, as the operator holds them
+}
+
+message AdoptProjectsResponse {
+  // The adopted, running projects addresses names no address for: their
+  // routes, listeners and expose map wait for SetProjectAddress.
+  repeated string unaddressed = 1;
+}
+
+message SetProjectAddressRequest {
+  string project = 1;
+  string project_ip = 2; // the project's pool address, which the operator allocates
+}
+
+message SetProjectAddressResponse {
+  // The host's watch revision once everything this move wrote is
+  // published. A failed move carries it as a SettledRevision status
+  // detail.
+  uint64 settled_revision = 1;
+}

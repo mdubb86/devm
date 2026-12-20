@@ -1,24 +1,20 @@
-"""Port-squat race on /vm/apply-iron-proxy's health check.
+"""Port squat on the reconcile iron-proxy respawn's readiness check.
 
-waitIronProxyHealthy (internal/serviceapi/apply_iron_proxy.go) proves
-only that *something* accepts a TCP connection on iron-proxy's HTTPS
-port — not that the thing answering is the iron-proxy process the
-handler just spawned. If the spawn loses the bind race (a squatter —
-an orphan iron-proxy, or literally any other process — already holds
-the port), the real iron-proxy logs a fatal bind error and exits
-almost immediately, but the squatter still answers the health dial.
-Pre-fix, the handler returned 200 to the caller: reconcile looked
-successful while every real request was hitting the squatter instead
-of iron-proxy.
+If another process holds one of iron-proxy's listen addresses when it
+spawns, iron-proxy logs a fatal bind error and exits, while the squatter
+still accepts connections on that address. The handler must not report
+success on the strength of the squatter answering.
 
-The fix adds an identity check after the health dial: `sup.Status(key)
-.Running` must also be true. The supervisor's process-monitor observes
-iron-proxy's exit (bind failure) and flips Running false, so the
-handler now fails loud instead of reporting a fake positive.
+proveIronProxyReady (internal/host/ironproxy_clash.go) requires
+the spawned process to stay running through the readiness check
+(waitIronProxyReady, ironproxy_ready.go), so the exit fails the check.
+The handler then stops the iron-proxy and probes its listen addresses:
+the squatter's port is in use, so the request fails naming that
+address. iron-proxy's exit handler sees the same clash and keeps the
+supervisor from running it again.
 
-Reproduction needs to land a squatter on the port in the narrow window
-between iron-proxy losing (or winning) the bind race and the health
-check completing. A file-based delay hook
+Reproduction needs to land a squatter on the port between the handler
+stopping the old iron-proxy and spawning the new one. A file-based delay hook
 (`<runtime>/e2e-test-hooks/apply-iron-proxy-delay-ms`, read once per
 apply-iron-proxy call, e2e-only via identity.Config.IsE2E()) widens
 that window to something a test can reliably hit: pause right before
@@ -38,7 +34,8 @@ Sequence:
   6. In the delay window a squatter thread polls until it wins the
      freed HTTPS port and holds it. iron-proxy's spawn then loses the
      bind race and exits.
-  7. Assert reconcile FAILS with the identity-check's error message.
+  7. Assert reconcile FAILS with the port-clash error naming the
+     squatted HTTPS address.
 """
 from __future__ import annotations
 
@@ -46,25 +43,20 @@ import socket
 import subprocess
 import threading
 import time
-from pathlib import Path
 
 import pytest
 import yaml
 
+from helpers.slot import APPLY_IRON_PROXY_DELAY_HOOK, RUNTIME_DIR
+
 pytestmark = pytest.mark.devm
 
-_HOOK_PATH = (
-    Path.home() / "Library" / "Application Support" / "devm-e2e"
-    / "e2e-test-hooks" / "apply-iron-proxy-delay-ms"
-)
+_HOOK_PATH = APPLY_IRON_PROXY_DELAY_HOOK
 
 
 def _iron_proxy_https_port(vm_name: str) -> int:
     """Read iron-proxy's on-disk config and return its HTTPS listen port."""
-    cfg_path = (
-        Path.home() / "Library" / "Application Support" / "devm-e2e"
-        / "iron-proxy" / f"{vm_name}.yaml"
-    )
+    cfg_path = RUNTIME_DIR / "iron-proxy" / f"{vm_name}.yaml"
     cfg = yaml.safe_load(cfg_path.read_text())
     https_listen = cfg["proxy"]["https_listen"]
     return int(https_listen.rsplit(":", 1)[1])
@@ -106,6 +98,7 @@ def test_iron_proxy_apply_port_squat(workspace, devm):
     raw = raw.replace("TEST_TOKEN: placeholder", "TEST_TOKEN: !secret TEST_TOKEN")
     workspace.devm_yaml_path.write_text(raw)
 
+    devm.approve()
     start = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path),
@@ -188,18 +181,14 @@ def test_iron_proxy_apply_port_squat(workspace, devm):
             f"reconcile should have FAILED (squatter held iron-proxy's port); "
             f"got rc=0, stdout={reconcile.stdout.decode()!r}"
         )
-        # Identity check surfaces one of two messages depending on
-        # timing: "exited after spawn" (first check catches the exit)
-        # or "crash-looping after spawn" (second check catches the
-        # backoff-restart gap). Either is a correct fail-loud.
-        assert (
-            "iron-proxy exited after spawn" in stderr
-            or "iron-proxy crash-looping after spawn" in stderr
-        ), f"expected the apply-iron-proxy identity-check failure in stderr; got {stderr!r}"
+        held = f"HTTPS listen 127.0.0.1:{https_port}/tcp is in use by another process"
+        assert "iron-proxy exited after spawn" in stderr and held in stderr, (
+            f"expected the apply-iron-proxy port-clash failure in stderr; got {stderr!r}"
+        )
     finally:
         if squatter is not None:
             squatter.close()
         _HOOK_PATH.unlink(missing_ok=True)
         # workspace fixture's own finally does the guaranteed
-        # `devm teardown --yes` (best-effort, swallowed) once this
+        # `devm teardown --yes` once this
         # test returns — no need to duplicate it here.

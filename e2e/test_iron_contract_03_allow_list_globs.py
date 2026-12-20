@@ -1,4 +1,4 @@
-"""Pin: glob *.npmjs.org in the allowlist permits registry.npmjs.org.
+"""Pin: glob *.registry.invalid in the allowlist permits npm.registry.invalid.
 
 Iron-proxy v0.45.0 uses MITM architecture: for HTTPS traffic, the client
 connects to https_listen with TLS (SNI = target hostname) and iron-proxy
@@ -9,10 +9,10 @@ To route HTTPS traffic through iron-proxy:
   1. Connect to https_listen (the MITM port) with TLS, SNI = target hostname.
   2. Send plain HTTP requests inside the TLS channel.
 
-This test verifies that *.npmjs.org in the allowlist permits a GET to
-registry.npmjs.org.
-
-Skipped when registry.npmjs.org is not reachable (offline CI).
+The allow decision is read from iron-proxy's response: a denied host gets
+403 with an empty body before any dial; an allowed host is dialed, and
+because `.invalid` never resolves (and the helper denies every
+non-loopback upstream) the dial fails with 502 "bad gateway".
 """
 import socket
 import ssl
@@ -41,13 +41,6 @@ def _generate_ca(tmp_path):
 
 
 @pytest.mark.contract
-@pytest.mark.skipif(
-    subprocess.run(
-        ["ping", "-c", "1", "-W", "2", "registry.npmjs.org"],
-        capture_output=True,
-    ).returncode != 0,
-    reason="needs internet to registry.npmjs.org",
-)
 def test_glob_allow_list(tmp_path):
     ca_cert, ca_key = _generate_ca(tmp_path)
 
@@ -57,19 +50,19 @@ def test_glob_allow_list(tmp_path):
         https_listen=f"127.0.0.1:{https_port}",
         ca_cert_path=str(ca_cert),
         ca_key_path=str(ca_key),
-        allow_domains=["*.npmjs.org"],
+        allow_domains=["*.registry.invalid"],
     )
 
     with spawn(cfg):
         # Iron-proxy MITM: connect to https_listen with TLS (SNI = target),
         # then send plain HTTP inside the TLS channel. The allowlist fires
-        # at the HTTP layer, so a 2xx/3xx means the host was allowed.
+        # at the HTTP layer.
         raw = socket.create_connection(("127.0.0.1", https_port), timeout=10)
         ctx = ssl.create_default_context(cafile=str(ca_cert))
         ctx.check_hostname = False  # connecting to 127.0.0.1, not the target
-        tls = ctx.wrap_socket(raw, server_hostname="registry.npmjs.org")
+        tls = ctx.wrap_socket(raw, server_hostname="npm.registry.invalid")
         tls.sendall(
-            b"GET / HTTP/1.1\r\nHost: registry.npmjs.org\r\nConnection: close\r\n\r\n"
+            b"GET / HTTP/1.1\r\nHost: npm.registry.invalid\r\nConnection: close\r\n\r\n"
         )
         response = b""
         while True:
@@ -77,13 +70,12 @@ def test_glob_allow_list(tmp_path):
             if not chunk:
                 break
             response += chunk
-            if b"\r\n\r\n" in response:
-                break
         tls.close()
         raw.close()
 
         status_line = response.split(b"\r\n")[0]
-        status_code = int(status_line.split(b" ")[1])
-        assert status_code in (200, 301, 302, 404), (
-            f"upstream not reached: {status_code}"
+        assert status_line == b"HTTP/1.1 502 Bad Gateway", (
+            f"expected the glob to allow the host (502 from the failed "
+            f"upstream dial; 403 means denied): {response!r}"
         )
+        assert response.endswith(b"\r\n\r\nbad gateway\n"), response

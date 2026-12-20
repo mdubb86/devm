@@ -92,6 +92,43 @@ func TestResolveEnvErrorsOnReservedKeyPerService(t *testing.T) {
 	assert.Contains(t, err.Error(), "reserved")
 }
 
+// An env key reaches `export` lines and service units, so it must be a
+// shell variable name, top level and per service alike.
+func TestResolveEnvErrorsOnAKeyThatIsNotAVariableName(t *testing.T) {
+	for _, key := range []string{"A-B", "1X", "A B", "X;rm -rf /", "A=B", "", "X\n"} {
+		cfg := Config{Env: map[string]EnvValue{key: {Literal: "v"}}}
+		err := ResolveEnv(&cfg, "/r")
+		require.Error(t, err, "key %q", key)
+		assert.Contains(t, err.Error(), "env: ")
+		assert.Contains(t, err.Error(), "is not a valid variable name: use letters, digits and _, not starting with a digit")
+		_, injected := cfg.Env["WORKSPACE"]
+		assert.False(t, injected, "nothing is injected on error")
+	}
+	cfg := Config{Services: OrderedMapOf(map[string]Service{
+		"caddy": {Port: 8080, Env: map[string]EnvValue{"BAD-KEY": {Literal: "v"}}},
+	})}
+	err := ResolveEnv(&cfg, "/r")
+	require.EqualError(t, err, `services.caddy.env: "BAD-KEY" is not a valid variable name: use letters, digits and _, not starting with a digit`)
+}
+
+// With bad keys in more than one service, the error names the same one
+// on every run: the first service by name.
+func TestResolveEnvNamesTheSameServiceEveryRun(t *testing.T) {
+	for range 50 {
+		cfg := Config{Services: OrderedMapOf(map[string]Service{
+			"zeta":  {Port: 8081, Env: map[string]EnvValue{"Z-KEY": {Literal: "v"}}},
+			"alpha": {Port: 8080, Env: map[string]EnvValue{"A-KEY": {Literal: "v"}}},
+		})}
+		err := ResolveEnv(&cfg, "/r")
+		require.EqualError(t, err, `services.alpha.env: "A-KEY" is not a valid variable name: use letters, digits and _, not starting with a digit`)
+	}
+}
+
+func TestResolveEnvAcceptsVariableNames(t *testing.T) {
+	cfg := Config{Env: map[string]EnvValue{"_x": {Literal: "1"}, "Ab_9": {Literal: "2"}}}
+	require.NoError(t, ResolveEnv(&cfg, "/r"))
+}
+
 func TestResolveEnvNoSideEffectsOnError(t *testing.T) {
 	cfg := Config{Env: map[string]EnvValue{"X": {Literal: "$HOME"}}}
 	_ = ResolveEnv(&cfg, "/r")

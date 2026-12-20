@@ -27,14 +27,12 @@ from pathlib import Path
 
 import pytest
 
+from helpers.slot import RUNTIME_DIR
+
 pytestmark = pytest.mark.devm
 
-_LOCK_PATH = os.path.expanduser(
-    "~/Library/Application Support/devm-e2e/mutagen/data/daemon/daemon.lock"
-)
-_SIDECAR_PATH = os.path.expanduser(
-    "~/Library/Application Support/devm-e2e/bin/mutagen.sha256"
-)
+_LOCK_PATH = str(RUNTIME_DIR / "mutagen" / "data" / "daemon" / "daemon.lock")
+_SIDECAR_PATH = str(RUNTIME_DIR / "bin" / "mutagen.sha256")
 
 
 def _mutagen_pid() -> int | None:
@@ -60,7 +58,7 @@ def _ppid_of(pid: int) -> int | None:
 
 
 @pytest.mark.timeout(180)
-def test_mutagen_watchdog_respawn(devm_path, devm_installed):
+def test_mutagen_watchdog_respawn(devm_path):
     subprocess.run([devm_path, "status"], capture_output=True, timeout=20)
 
     old_pid = _mutagen_pid()
@@ -88,10 +86,9 @@ def test_mutagen_watchdog_respawn(devm_path, devm_installed):
     )
     assert new_pid != old_pid, "respawned pid is identical to the killed pid"
 
-    # mutagen's `daemon start` uses setsid to detach the daemon into
-    # its own session — the resulting process is reparented to init
-    # (ppid=1), NOT a direct child of the devm daemon. What actually
-    # matters (session set survives respawn) is asserted below.
+    # The respawned daemon runs behind the setsid shim in a session of
+    # its own, so its parent is the shim, NOT the devm daemon. What
+    # actually matters (session set survives respawn) is asserted below.
 
     sha_after = Path(_SIDECAR_PATH).read_text().strip()
     assert sha_after == sha_before, (

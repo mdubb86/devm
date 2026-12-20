@@ -1,14 +1,14 @@
 package daemonlog
 
 import (
+	"context"
 	"fmt"
-	"os"
+	"log/slog"
 )
 
-// Warnf logs an expected-but-noteworthy event at warn severity: a
-// drift the watchdog observed, an out-of-band mutation the daemon
-// noticed. Same stderr routing as Errorf but WITHOUT the goroutine
+// Warnf logs an expected-but-noteworthy event at WARN: a drift the
+// watchdog observed, an out-of-band mutation the daemon noticed. No
 // stack trace — warnings are not failures.
-func Warnf(format string, args ...any) {
-	fmt.Fprintf(os.Stderr, "[WARN] "+format+"\n", args...)
+func Warnf(ctx context.Context, format string, args ...any) {
+	slog.Default().Log(ctx, slog.LevelWarn, fmt.Sprintf(format, args...))
 }

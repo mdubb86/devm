@@ -23,27 +23,11 @@ func TestDoPopPost_SendsBodyAndStreamsResponse(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	code := doPopPost(srv.URL, "/home/devm/foo.html", false, false, false, nil)
+	code := doPopPost(srv.URL, "/home/devm/foo.html", false, false)
 	assert.Equal(t, 0, code)
 	assert.Equal(t, "/home/devm/foo.html", got.GuestPath)
-	assert.False(t, got.Native)
-	assert.Nil(t, got.OpenArgs)
-}
-
-func TestDoPopPost_PassesNativeAndOpenArgs(t *testing.T) {
-	var got popBody
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&got))
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
-
-	code := doPopPost(srv.URL, "/home/devm/foo.html", true, true, true, []string{"-a", "Preview"})
-	assert.Equal(t, 0, code)
-	assert.True(t, got.Native)
-	assert.True(t, got.IsDir)
-	assert.True(t, got.IsHTML)
-	assert.Equal(t, []string{"-a", "Preview"}, got.OpenArgs)
+	assert.False(t, got.IsDir)
+	assert.False(t, got.IsHTML)
 }
 
 func TestDoPopPost_SingleFlagNotSwapped(t *testing.T) {
@@ -63,7 +47,7 @@ func TestDoPopPost_SingleFlagNotSwapped(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			code := doPopPost(srv.URL, "/home/devm/x", false, c.isDir, c.isHTML, nil)
+			code := doPopPost(srv.URL, "/home/devm/x", c.isDir, c.isHTML)
 			assert.Equal(t, 0, code)
 			assert.Equal(t, c.isDir, got.IsDir)
 			assert.Equal(t, c.isHTML, got.IsHTML)
@@ -72,7 +56,7 @@ func TestDoPopPost_SingleFlagNotSwapped(t *testing.T) {
 }
 
 func TestDoPopPost_TransportErrorExit1(t *testing.T) {
-	code := doPopPost("http://127.0.0.1:1/pop", "/x/y", false, false, false, nil)
+	code := doPopPost("http://127.0.0.1:1/pop", "/x/y", false, false)
 	assert.Equal(t, 1, code)
 }
 
@@ -81,7 +65,7 @@ func TestDoPopPost_404Exit2(t *testing.T) {
 		http.Error(w, "no such file", http.StatusNotFound)
 	}))
 	defer srv.Close()
-	assert.Equal(t, 2, doPopPost(srv.URL, "/x/y", false, false, false, nil))
+	assert.Equal(t, 2, doPopPost(srv.URL, "/x/y", false, false))
 }
 
 func TestAbsolutizeGuestPath_Absolute(t *testing.T) {
@@ -153,6 +137,40 @@ func TestClassifyPopTarget_MissingErrors(t *testing.T) {
 	_, _, err := classifyPopTarget(missing)
 	require.Error(t, err)
 	assert.ErrorContains(t, err, "no such file")
+}
+
+func TestPopMain_NativeFlagRejected(t *testing.T) {
+	// --native is removed entirely; it's now an unknown flag.
+	var rc int
+	stderr := captureStderr(t, func() {
+		rc = popMain([]string{"--native", "/home/devm/x"})
+	})
+	if rc != 2 {
+		t.Fatalf("rc = %d, want 2", rc)
+	}
+	if !strings.Contains(stderr, `unknown flag "--native"`) {
+		t.Fatalf("stderr = %q, want unknown flag mention", stderr)
+	}
+}
+
+func TestPopMain_PassThroughRejected(t *testing.T) {
+	// The `-- <open-args>` separator is gone: it now falls through to the
+	// unknown-flag branch (rc=2). Seed a real file so classifyPopTarget
+	// would succeed — if it did, the only way to a non-zero rc is the
+	// unknown-flag branch firing before classification.
+	path := filepath.Join(t.TempDir(), "real.txt")
+	require.NoError(t, os.WriteFile(path, []byte("x"), 0o644))
+
+	var rc int
+	stderr := captureStderr(t, func() {
+		rc = popMain([]string{path, "--", "-a", "Terminal"})
+	})
+	if rc != 2 {
+		t.Fatalf("rc = %d, want 2 (-- should be rejected as unknown flag)", rc)
+	}
+	if !strings.Contains(stderr, `unknown flag "--"`) {
+		t.Fatalf("stderr = %q, want unknown flag mention", stderr)
+	}
 }
 
 func TestClassifyPopTarget_StatErrorWrapped(t *testing.T) {

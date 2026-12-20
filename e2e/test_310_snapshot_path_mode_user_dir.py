@@ -42,6 +42,7 @@ def test_snapshot_path_mode_user_dir(workspace, devm, sandbox_name):
 
     sandbox = TartSandbox(name=sandbox_name)
 
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=600,

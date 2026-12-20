@@ -19,7 +19,7 @@ Registers the daemon with launchd. It:
 
 1. Writes the launchd plist to `/Library/LaunchDaemons/com.devm.service.plist` (via `sudo`).
 2. Configures `/etc/resolver/test` so the system resolver forwards `*.test` queries to the daemon's DNS port.
-3. Generates a local CA (if none exists) and trusts it in the System Keychain.
+3. Generates the browser CA (if none exists) and trusts it in the System Keychain. It is name-constrained to `.test` names; the guest CA, which the VM trusts, never enters the Keychain (see `devm skills get routing`).
 4. Bootstraps the daemon and starts it immediately.
 5. Installs the devm menu-bar app to `/Applications` and registers it as a per-user LaunchAgent (RunAtLoad + KeepAlive), so it launches at login and relaunches on crash.
 
@@ -27,7 +27,7 @@ Registers the daemon with launchd. It:
 devm uninstall
 ```
 
-Removes the plist, unregisters the daemon, removes `/etc/resolver/test`, removes the CA certificate from the System Keychain, and uninstalls the menu-bar app + its LaunchAgent.
+Removes the plist, unregisters the daemon, removes `/etc/resolver/test`, removes the browser CA certificate from the System Keychain, and uninstalls the menu-bar app + its LaunchAgent.
 
 ---
 
@@ -47,30 +47,31 @@ devm service restart
 
 Start, stop, or restart the running daemon.
 
+While a `devm start` is running, `devm service stop`, `devm service restart` and `devm upgrade` refuse, since stopping or replacing the daemon would interrupt the start: "a start is running for <project>; wait for it to finish or run `devm stop` in that project, then retry".
+
 ---
 
 ## `devm serve`
 
 The entry point for the daemon process itself. Launchd invokes `devm serve` automatically when the service starts; you do not run this yourself under normal use.
 
-Useful for ad-hoc foreground debugging: running `devm serve` directly in a terminal starts the daemon attached to your terminal's stdout/stderr so you can watch logs live.
+Useful for ad-hoc foreground debugging: running `devm serve` directly in a terminal starts the daemon in the foreground; watch its log with `devm logs -f`.
 
 ---
 
-## Daemon log location
+## Daemon log
 
-Daemon stdout and stderr are written to your home directory's `Library/Logs`:
-
-| Stream | Path |
-|---|---|
-| stdout | `~/Library/Logs/com.devm.service.out.log` |
-| stderr | `~/Library/Logs/com.devm.service.err.log` |
-
-To tail both:
+Read the daemon's log with `devm logs`:
 
 ```
-tail -f ~/Library/Logs/com.devm.service.out.log ~/Library/Logs/com.devm.service.err.log
+devm logs                # the last 100 records
+devm logs --since 30m    # the last 30 minutes
+devm logs -f             # keep printing new records
 ```
+
+It merges every source by time: the daemon (`daemon`), each VM (`vm`, and `softnet` for its network), each project's iron-proxy (`iron-proxy`), mutagen (`mutagen`) and the root helper (`helper`). `--source` picks sources and `--project` picks a project, e.g. `devm logs --source iron-proxy --project <name>`.
+
+`~/Library/Logs/com.devm.service.err.log` holds what the daemon cannot put in that log: a crash or panic, a failure from before the log opens, and a line the log failed to take.
 
 Install and uninstall subprocess output is captured separately to `~/Library/Logs/devm/install.log`. On install failure, devm tails the last 30 lines automatically; you can re-read the full file at any time.
 
@@ -80,7 +81,7 @@ Install and uninstall subprocess output is captured separately to `~/Library/Log
 
 ### Daemon not running
 
-`devm shell` and other commands that call the daemon API will fail with a connection error if the daemon is down. Check the state first:
+`devm shell` and other commands that call the daemon API fail with `` the devm daemon is not running (nothing answers on <path>); start it with `devm service start` `` if the daemon is down. Check the state first:
 
 ```
 devm service status
@@ -92,10 +93,10 @@ If `stopped`, start it:
 devm service start
 ```
 
-If the daemon fails to stay up, tail the log to find the error:
+If the daemon fails to stay up, read `~/Library/Logs/com.devm.service.err.log` first: a crash, a panic or a failure at startup lands there. Then check its log:
 
 ```
-tail -n 50 ~/Library/Logs/com.devm.service.err.log
+devm logs --since 30m
 ```
 
 ### Plist points at a stale binary path

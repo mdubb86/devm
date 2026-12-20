@@ -1,0 +1,38 @@
+[1;33mwarning:[0m devm.yaml line 5 holds characters outside printable ASCII (such as a carriage return, an escape sequence, a bidi override, or an invisible or look-alike character). The diff shows each one as <U+XXXX> in reverse video; read those lines before approving.
+[1;33mwarning:[0m devm.sh lines 3, 5 hold characters outside printable ASCII (such as a carriage return, an escape sequence, a bidi override, or an invisible or look-alike character). The diff shows each one as <U+XXXX> in reverse video; read those lines before approving.
+[1;33mwarning:[0m devm.sh line 2 adds a tab or trailing whitespace, which can change what a script does (where a heredoc ends, for one). The diff shows each tab as \t and each trailing space as <SP> in reverse video; read those lines before approving.
+
+--- devm.yaml (approved)
++++ devm.yaml (current)
+ project:
+   name: p
+ env:
+[31m-  FOO: old[0m
+[32m+  FOO: new[0m
+[32m+  BAR: "caf[7m<U+00E9>[27m"[0m
+
+--- devm.me.yaml (approved)
++++ devm.me.yaml (current)
+[7m(current: empty file)[27m
+
+--- devm.sh (approved)
++++ devm.sh (current)
+ build() {
+[31m-  make[0m
+[31m-}[0m
+[32m+[7m\t[27mmake[7m<SP>[27m[0m
+[32m+  echo PAYLOAD # [7m<U+000D>[27m[7m<U+001B>[27m[2K+  # fetch[0m
+[32m+}[0m
+[32m+x=[7m<U+202E>[27m1[0m
+[7m\ No newline at end of file[27m
+
+--- devm.me.sh (approved)
++++ devm.me.sh (current)
+[31m-hello() { :; }[0m
+
+[1;33mwarning:[0m 3 lines hold characters outside printable ASCII (devm.yaml: 5; devm.sh: 3, 5), shown above as <U+XXXX>.
+
+[1;33mwarning:[0m 1 added line holds a tab or trailing whitespace (devm.sh: 2), shown above as \t and <SP>.
+
+Approve these changes? [y/N] -- error
+not approved

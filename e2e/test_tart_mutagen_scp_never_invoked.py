@@ -7,6 +7,8 @@ import os
 import subprocess
 import pytest
 
+from helpers.slot import RUNTIME_DIR
+
 pytestmark = pytest.mark.devm
 
 
@@ -14,7 +16,7 @@ pytestmark = pytest.mark.devm
 def test_scp_never_invoked(devm, workspace, tmp_path):
     # Overwrite the shim's `scp` copy with a script that WRITES to a log
     # file on any invocation. If mutagen calls scp, we detect it.
-    home = os.path.expanduser("~/Library/Application Support/devm-e2e")
+    home = str(RUNTIME_DIR)
     scp_path = os.path.join(home, "mutagen-ssh-dir", "scp")
 
     # Save original.
@@ -33,6 +35,7 @@ exit 42
 
     try:
         workspace.write_devmyaml()
+        devm.approve()
         r = subprocess.run([devm.path, "start"], cwd=str(workspace.path),
                            capture_output=True, timeout=180)
         assert r.returncode == 0, r.stderr.decode()

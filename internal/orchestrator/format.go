@@ -3,47 +3,62 @@ package orchestrator
 import (
 	"encoding/json"
 	"fmt"
-	"strconv"
+	"log"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
 
-	"github.com/mdubb86/devm/internal/identity"
-	"github.com/mdubb86/devm/internal/reconcile"
-	"github.com/mdubb86/devm/internal/schema"
-	"github.com/mdubb86/devm/internal/serviceapi"
-	"github.com/mdubb86/devm/internal/snapshot"
+	"github.com/mdubb86/devm/internal/client"
+	"github.com/mdubb86/devm/internal/mutagen/syncname"
+	"github.com/mdubb86/devm/internal/route"
+	"github.com/mdubb86/devm/internal/termsafe"
+	"github.com/mdubb86/devm/internal/wire"
+
+	"github.com/mdubb86/devm/internal/hostapi/hostv1"
 )
 
 // StatusResult is what `devm status` produces. HasProject is false
-// when there's no devm.yaml in cwd — in that case only Daemon fields
-// are populated, and the sandbox/routing/DNS sections are skipped
-// entirely at format time. This lets `devm status` be a useful
-// "is the daemon happy?" probe outside a project directory.
+// when there's no devm.yaml in cwd, or when there is one but the daemon
+// is not running or is out of sync with this CLI (ProjectSkipped says
+// which) — in those cases only Daemon fields are populated, and the
+// sandbox/routing/DNS sections are skipped entirely at format time.
+// This lets `devm status` be a useful "is the daemon happy?" probe
+// outside a project directory, or when the daemon cannot answer for
+// the project.
 type StatusResult struct {
-	HasProject      bool
-	Daemon          DaemonStatus
-	Sandbox         string
-	State           string // "running" | "stopped" | "absent"
-	Sessions        []Session
-	PendingLive     int
-	PendingRecreate int
-	Drift           []DriftItem
-	Routing         serviceapi.RoutingStatus
+	HasProject bool
+	// ProjectSkipped is why a project whose devm.yaml is in cwd has no
+	// sections, when HasProject is false for that reason (the daemon is
+	// not running, or is out of sync); nil when there is no devm.yaml.
+	ProjectSkipped *string
+	Daemon         DaemonStatus
+	Sandbox        string
+	State          string // "running" | "stopped" | "absent" | "unknown"
+	// StateError is why the VM's state is "unknown": the host could
+	// not list the VMs.
+	StateError *string
+	Sessions   []Session
+	// SessionsError is why a running VM's sessions are unknown: the
+	// host could not list them.
+	SessionsError *string
+	Drift         []DriftItem
+	Routing       client.RoutingStatus
 
 	// TLD is the daemon identity's top-level domain ("test" for prod,
 	// "e2e.test" for the e2e slot). Needed by formatRouting to
 	// recognize the reserved files.<project>.<tld> filestash and
-	// preview.<project>.<tld> routes (serviceapi.IsReservedFilesHostname,
-	// serviceapi.IsReservedPreviewHostname) so they're filtered out of
+	// preview.<project>.<tld> routes (route.IsReservedFilesHostname,
+	// route.IsReservedPreviewHostname) so they're filtered out of
 	// the routes table the same way the `_devm.` prefix family is.
 	TLD string
 
 	// Egress is the project's current egress policy state (restricted
-	// vs. passthrough). Populated only when the VM is running; nil
-	// otherwise. Rendered under the Routing section — a highlighted
-	// row when passthrough is active, silent when restricted.
-	Egress *serviceapi.EgressStatus
+	// vs. passthrough). Asked for only when the VM is running; nil
+	// otherwise, or when the daemon could not answer, which EgressError
+	// then says. Rendered under the Routing section.
+	Egress      *hostv1.EgressStatusResponse
+	EgressError *string
 
 	// DNSHealthy is true when the system resolver can reach the daemon's
 	// DNS server for *.test names. DNSError describes the failure when
@@ -51,63 +66,63 @@ type StatusResult struct {
 	DNSHealthy bool
 	DNSError   string
 
-	// CATrusted is true when devm's local CA root is installed in
+	// CATrusted is true when devm's browser CA root is installed in
 	// the System Keychain. False means HTTPS will produce browser
 	// warnings (devm install fixes this).
 	CATrusted bool
 
-	// ProxyHealthy is true when every running project's reverse-proxy
-	// listener pair is up, per the watchdog's latest per-tick check
-	// (ProjectRow.ProxyListenerHealth). True vacuously when no project
-	// is running. ProxyError names the unhealthy projects, or reports
-	// the daemon as unreachable, when false.
+	// ProxyHealthy is true when, for every running project, the host's
+	// probe of its devm serve through softnet and the operator's check
+	// of its browser :80/:443 pair both pass. True vacuously when no
+	// project is running. ProxyError names the unhealthy projects, or
+	// reports the daemon as unreachable, when false.
 	ProxyHealthy bool
 	ProxyError   string
 
-	// MutagenHealth is this project's current mutagen-sync verdict
-	// ("ok"/"dead"), sourced from ProjectRow.MutagenHealth via
-	// /status/all — the same call ProxyHealthy aggregates from. Empty
-	// when the daemon has never recorded a verdict for this project
-	// (no sync sessions, or /status/all was unreachable).
-	MutagenHealth string
+	// MutagenHealth is this project's structured mutagen-sync verdict,
+	// sourced from ProjectRow.MutagenHealth via /status/all — the same
+	// call ProxyHealthy aggregates from. Nil when the daemon has never
+	// recorded a verdict for this project (no sync sessions, or
+	// /status/all was unreachable).
+	MutagenHealth *wire.MutagenStatusJSON
+
+	// LastStart is this project's most recent start, from the same
+	// /status/all row as MutagenHealth. Nil when none was recorded or
+	// /status/all was unreachable.
+	LastStart *wire.LastStart
 
 	// ProxyHealth is the daemon's per-project iron-proxy verdict (from
 	// /handshake): missing, stale, or ok. Nil when the daemon was
 	// unreachable — the format layer omits the line entirely rather
 	// than claiming a status it doesn't have.
-	ProxyHealth *serviceapi.ProxyHealth
+	ProxyHealth *wire.ProxyHealth
 
 	// ApproveState is the daemon's approve-gate verdict for the project
-	// (GET /vm/approve-state): whether devm.yaml/devm.me.yaml have
-	// diverged from the last-approved snapshot. Nil when the daemon
-	// predates the approve gate (404) — the format layer silently
-	// omits the approve-gate line for backward compatibility.
-	ApproveState *serviceapi.ApproveStateResponse
+	// (its approve review): whether devm.yaml, devm.me.yaml, devm.sh,
+	// devm.me.sh or the git origin have diverged from the last-approved
+	// snapshot. Nil when the review failed (ApproveError).
+	ApproveState *hostv1.ApproveReviewResponse
 
-	// ApproveError carries a non-404 failure from the approve-state
-	// probe (network error, malformed response, etc.). The approve
-	// gate is informational only, so `devm status` never fails because
-	// of it — this just lets the format layer report the failure.
+	// ApproveError carries the approve review's failure (network error,
+	// malformed response, etc.). The approve gate is informational
+	// only, so `devm status` never fails because of it — this just lets
+	// the format layer report the failure.
 	ApproveError string
 
 	// SoftnetDrift is the daemon's report that the running softnet
 	// subprocess speaks an older contract than the current build (from
-	// /vm/status). Nil when there is no drift or the VM isn't running.
-	SoftnetDrift *serviceapi.SoftnetDriftInfo
+	// its VM status). Nil when there is no drift or the VM isn't running.
+	SoftnetDrift *wire.SoftnetDriftInfo
 
-	// Snapshots is the pre-rendered `snapshots:` section — one line
-	// per declared snapshots entry, with the latest-run time, outcome,
-	// duration, size, and a recent-failures badge. Pre-rendered here so
-	// FormatStatusText stays an I/O-free string composer: reading each
-	// entry's meta.json / failures.log happens in RunStatus. Empty
-	// string when the project declared no `snapshots:` block.
-	Snapshots string
+	// Snapshots is each snapshot entry of the applied config with its
+	// latest run, in declaration order, as the host read them. Empty
+	// when the project declares no `snapshots:` block.
+	Snapshots []*hostv1.SnapshotEntryStatus
 
 	// SnapshotWarnings carries one operator-facing message per orphan
 	// snapshot archive dir (a <projectID>/snapshots/<name>/ with no
-	// matching `snapshots:` entry in the current yaml). Same wording
-	// `/vm/reconcile` emits — reconcile and status share the orphan
-	// scanner (serviceapi.DiscoverOrphans). Nil when nothing is
+	// matching `snapshots:` entry in the applied config), as the host
+	// words them: the same wording reconcile emits. Nil when nothing is
 	// orphaned; the format layer suppresses the whole block then.
 	SnapshotWarnings []string
 }
@@ -116,30 +131,6 @@ type StatusResult struct {
 type DriftItem struct {
 	Kind   string
 	Detail string
-}
-
-// ReconcileResult is what `devm reconcile` produces.
-type ReconcileResult struct {
-	Rendered         bool
-	SandboxState     string
-	Sandbox          string // project's name, for reporting (e.g. the revive line)
-	Applied          []reconcile.Change
-	AppliedIronProxy []reconcile.Change // BucketEgressRestart changes applied via /vm/apply-iron-proxy
-	IronProxyRevived bool               // true when iron-proxy was dead and this reconcile respawned it
-	// Pending carries live-bucket changes recorded but NOT applied
-	// because the VM was stopped. Rendered under a "will apply on next
-	// `devm start`" heading; the daemon populates it only in the
-	// stopped-VM branch of /vm/reconcile.
-	Pending          []reconcile.Change
-	RecreateRequired []reconcile.Change
-	Flavor           reconcile.FlavorKind
-	Sessions         []Session
-	NextAction       string // "applied" | "needs_approval" | "user_refused" | "nothing_to_do"
-	// SoftnetDrift is the daemon's report that the running softnet
-	// subprocess speaks an older contract than the current build (from
-	// /vm/status). A warning only: it never changes reconcile's exit
-	// code. Nil when there is no drift.
-	SoftnetDrift *serviceapi.SoftnetDriftInfo
 }
 
 // UseColor gates ANSI escapes emitted by the formatters (currently
@@ -158,68 +149,121 @@ func FormatStatusText(r StatusResult) string {
 	var b strings.Builder
 	b.WriteString(formatDaemonStatus(r.Daemon))
 	if !r.HasProject {
-		fmt.Fprintln(&b, "\n(no devm.yaml in cwd — project sections skipped)")
+		why := "no devm.yaml in cwd"
+		if r.ProjectSkipped != nil {
+			why = *r.ProjectSkipped
+		}
+		fmt.Fprintf(&b, "\n(%s — project sections skipped)\n", why)
 		return b.String()
 	}
 	b.WriteString(formatSnapshotWarnings(r.SnapshotWarnings))
 	fmt.Fprintf(&b, "\nSandbox: %s\n", r.Sandbox)
-	fmt.Fprintf(&b, "State:   %s\n", r.State)
-	if r.State == "running" {
+	if r.StateError != nil {
+		fmt.Fprintf(&b, "State:   unknown: %s\n", termsafe.String(*r.StateError))
+	} else {
+		fmt.Fprintf(&b, "State:   %s\n", r.State)
+	}
+	b.WriteString(formatLastStart(r.LastStart))
+	switch {
+	case r.State == "running" && r.SessionsError != nil:
+		fmt.Fprintf(&b, "\nActive sessions: unknown: %s\n", termsafe.String(*r.SessionsError))
+	case r.State == "running":
 		fmt.Fprintf(&b, "\nActive sessions (%d):\n", len(r.Sessions))
 		for _, s := range r.Sessions {
-			fmt.Fprintf(&b, "  %s: %s (PID %d, owner %s)\n", s.TTY, s.Comm, s.PID, s.User)
+			fmt.Fprintf(&b, "  %s: %s (PID %d, owner %s)\n", termsafe.String(s.TTY), termsafe.String(s.Comm), s.PID, termsafe.String(s.User))
 		}
 	}
 	fmt.Fprintln(&b)
-	switch {
-	case r.State == "stopped" || r.State == "absent":
-		fmt.Fprintln(&b, "Sandbox stopped; config changes will apply on next `devm start`.")
-	case r.PendingLive == 0 && r.PendingRecreate == 0:
-		fmt.Fprintln(&b, "In sync.")
-	default:
-		fmt.Fprintf(&b, "Pending changes: %d live, %d require recreate\n", r.PendingLive, r.PendingRecreate)
-		fmt.Fprintln(&b, "Run `devm reconcile` to apply.")
-	}
+	b.WriteString(formatPendingChanges(r))
 	for _, d := range r.Drift {
 		fmt.Fprintf(&b, "Drift: %s — %s\n", d.Kind, d.Detail)
 	}
+	b.WriteString(formatMutagenHealth(r.MutagenHealth))
 	b.WriteString(formatRouting(r.Routing, r.TLD))
-	b.WriteString(formatEgress(r.Egress))
+	b.WriteString(formatEgress(r.Egress, r.EgressError))
 	b.WriteString(formatDNSHealth(r))
 	b.WriteString(formatCAHealth(r))
 	b.WriteString(formatProxyHealth(r))
 	b.WriteString(formatIronProxyHealth(r))
 	b.WriteString(formatLANListener(r.Routing))
-	b.WriteString(r.Snapshots)
+	b.WriteString(formatSnapshotsStatus(r.Snapshots))
 	b.WriteString(formatApproveState(r))
 	b.WriteString(formatSoftnetDriftInfo(r.SoftnetDrift))
 	return b.String()
 }
 
-// FormatSnapshotsStatus renders the snapshots section of `devm
-// status`'s text output: one indented line per declared `snapshots:`
-// entry in declaration order, showing the latest-run timestamp,
-// outcome (ok / fail with exit code), duration + archive size (on
-// success), and a recent-failures badge (⚠ N recent failures) when
-// failures.log recorded any within the last 24 hours. Returns an
-// empty string when cfg.Snapshots is empty so the status output
-// collapses naturally for projects that don't use snapshots.
-//
-// Does I/O: reads <ts>.meta.json and failures.log from each entry's
-// directory via Task 4's primitives. A missing latest symlink /
-// meta.json isn't a failure — snapshot.LatestTS and ReadMeta encode
-// those as empty-string / SourceUnknown returns that the per-entry
-// line handles explicitly ("last: <never>" / "last: <unknown source>").
-// A genuine read error (permission denied, etc.) surfaces as
-// "error: <msg>" on that entry's line so the operator sees it without
-// the whole section vanishing.
-func FormatSnapshotsStatus(cfg schema.Config, ident identity.Config, projectID string) string {
-	if cfg.Snapshots.Len() == 0 {
+// formatLastStart renders a start in progress or the last start that
+// did not succeed; a succeeded start, or none recorded, prints nothing.
+// Stage and error come from the start's own output, so they are made
+// terminal-safe.
+func formatLastStart(ls *wire.LastStart) string {
+	if ls == nil {
+		return ""
+	}
+	switch ls.State {
+	case "running":
+		since := ls.StartedAt.Local().Format("15:04:05")
+		if ls.Stage != nil {
+			return fmt.Sprintf("start: running: %s (since %s)\n", termsafe.String(*ls.Stage), since)
+		}
+		return fmt.Sprintf("start: running (since %s)\n", since)
+	case "cancelled":
+		return "last start: cancelled\n"
+	case "failed":
+		line := "last start: failed"
+		if ls.Stage != nil {
+			line += " at " + termsafe.String(*ls.Stage)
+		}
+		if ls.Error != nil {
+			line += ": " + termsafe.String(*ls.Error)
+		}
+		return line + "\n"
+	case "succeeded":
+		return ""
+	}
+	return "last start: " + unknownStartState(ls.State) + "\n"
+}
+
+// startMarker is the suffix `devm status --all` appends to a row's VM
+// column while a start runs or after one failed.
+func startMarker(ls *wire.LastStart) string {
+	if ls == nil {
+		return ""
+	}
+	switch ls.State {
+	case "running":
+		return " (starting)"
+	case "failed":
+		return " (start failed)"
+	case "succeeded", "cancelled":
+		return ""
+	}
+	return " (" + unknownStartState(ls.State) + ")"
+}
+
+// unknownStartState logs and names a start state this CLI does not
+// know, so a daemon newer than the CLI shows it rather than hiding it.
+func unknownStartState(state string) string {
+	log.Printf("status: unknown start state %q", state)
+	return "unknown start state " + termsafe.String(state)
+}
+
+// formatSnapshotsStatus renders the snapshots section of `devm
+// status`'s text output: one indented line per entry in declaration
+// order, showing the latest-run timestamp, outcome (ok / fail with exit
+// code), duration + archive size (on success), and a recent-failures
+// badge (⚠ N recent failures) when failures.log recorded any within the
+// last 24 hours. An entry the host could not read shows its error on
+// its own line, so the section never vanishes for one bad entry.
+// Returns an empty string when there are no entries so the status
+// output collapses naturally for projects that don't use snapshots.
+func formatSnapshotsStatus(entries []*hostv1.SnapshotEntryStatus) string {
+	if len(entries) == 0 {
 		return ""
 	}
 	var maxName int
-	for _, name := range cfg.Snapshots.Order {
-		if n := utf8.RuneCountInString(name); n > maxName {
+	for _, e := range entries {
+		if n := utf8.RuneCountInString(e.GetName()); n > maxName {
 			maxName = n
 		}
 	}
@@ -229,48 +273,42 @@ func FormatSnapshotsStatus(cfg schema.Config, ident identity.Config, projectID s
 
 	var b strings.Builder
 	b.WriteString("\nsnapshots:\n")
-	for _, name := range cfg.Snapshots.Order {
-		dir := snapshot.EntryDir(ident, projectID, name)
-		fmt.Fprintf(&b, "  %-*s", nameWidth, name)
-
-		ts, err := snapshot.LatestTS(dir)
-		if err != nil {
-			fmt.Fprintf(&b, "error: %v\n", err)
+	for _, e := range entries {
+		fmt.Fprintf(&b, "  %-*s", nameWidth, e.GetName())
+		switch {
+		case e.Error != nil:
+			fmt.Fprintf(&b, "error: %s\n", e.GetError())
 			continue
-		}
-		if ts == "" {
+		case e.LatestTs == nil:
 			b.WriteString("last: <never>\n")
 			continue
-		}
-
-		meta, err := snapshot.ReadMeta(dir, ts)
-		if err != nil {
-			fmt.Fprintf(&b, "last: %s  error: %v\n", formatSnapshotTS(ts), err)
+		case e.MetaError != nil:
+			fmt.Fprintf(&b, "last: %s  error: %s\n", formatSnapshotTS(e.GetLatestTs()), e.GetMetaError())
 			continue
 		}
 
-		fmt.Fprintf(&b, "last: %s  ", formatSnapshotTS(ts))
-		if meta.ExitCode == 0 {
+		meta := e.GetMeta()
+		fmt.Fprintf(&b, "last: %s  ", formatSnapshotTS(e.GetLatestTs()))
+		if meta.GetExitCode() == 0 {
 			// Status column width = len("fail") = 4, so "ok" is padded
 			// to the same width + one separator space before the
 			// (duration, size) group aligns across rows.
 			fmt.Fprintf(&b, "%s  (%s, %s)",
 				green(fmt.Sprintf("%-4s", "ok")),
-				formatDurationMs(meta.DurationMs),
-				formatBytes(meta.SizeBytes))
+				formatDurationMs(meta.GetDurationMs()),
+				formatBytes(meta.GetSizeBytes()))
 		} else {
 			// A failed hook's duration/size are not meaningful — the
 			// archive was never written. The exit code is the useful
 			// signal.
-			fmt.Fprintf(&b, "%s", red(fmt.Sprintf("fail (exit %d)", meta.ExitCode)))
+			b.WriteString(red(fmt.Sprintf("fail (exit %d)", meta.GetExitCode())))
 		}
 
-		fails, err := snapshot.RecentFailures(dir, 24*time.Hour)
 		switch {
-		case err != nil:
-			fmt.Fprintf(&b, "  (recent-failures check failed: %v)", err)
-		case fails > 0:
-			fmt.Fprintf(&b, "  %s", red(fmt.Sprintf("⚠ %d recent failures", fails)))
+		case e.RecentFailuresError != nil:
+			fmt.Fprintf(&b, "  (recent-failures check failed: %s)", e.GetRecentFailuresError())
+		case e.GetRecentFailures() > 0:
+			fmt.Fprintf(&b, "  %s", red(fmt.Sprintf("⚠ %d recent failures", e.GetRecentFailures())))
 		}
 		b.WriteByte('\n')
 	}
@@ -333,21 +371,58 @@ func formatSnapshotWarnings(warnings []string) string {
 
 // formatSoftnetDriftInfo renders the daemon's multi-line drift message
 // verbatim; returns "" when there is no drift (d is nil).
-func formatSoftnetDriftInfo(d *serviceapi.SoftnetDriftInfo) string {
+func formatSoftnetDriftInfo(d *wire.SoftnetDriftInfo) string {
 	if d == nil {
 		return ""
 	}
 	return "\n" + d.Message + "\n"
 }
 
+// formatPendingChanges renders what of the approval a running VM does
+// not have yet, as the daemon counted it from the approved snapshot and
+// the applied baseline (its approve review). Nothing is said
+// when it was not counted (no baseline, an approval that does not
+// parse, or no approve review).
+func formatPendingChanges(r StatusResult) string {
+	if r.State == "stopped" || r.State == "absent" {
+		return "Sandbox stopped; config changes will apply on next `devm start`.\n"
+	}
+	if r.ApproveState == nil {
+		return ""
+	}
+	switch p := r.ApproveState.PendingChanges; {
+	case r.ApproveState.PendingError != nil:
+		return fmt.Sprintf("Pending changes: could not be counted: %s\n", termsafe.String(r.ApproveState.GetPendingError()))
+	case p == nil:
+		return ""
+	case p.GetLive() == 0 && p.GetRecreate() == 0:
+		return "In sync.\n"
+	default:
+		return fmt.Sprintf("Pending changes (approved, not yet applied): %d live, %d require recreate\nRun `devm reconcile` to apply.\n", p.GetLive(), p.GetRecreate())
+	}
+}
+
 // formatApproveState renders the approve-gate divergence line. Never
-// blocks `devm status`: silent when ApproveState is nil and there was
-// no error (old daemon, 404 — backward compat), otherwise reports the
-// daemon's verdict or, failing that, that the check itself failed.
+// blocks `devm status`: it reports the daemon's verdict or, failing
+// that, that the check itself failed, and is silent when it has
+// neither (no review was asked for).
 func formatApproveState(r StatusResult) string {
+	line := approveGateLine(r)
+	if r.ApproveState != nil && r.ApproveState.ApprovedConfigError != nil {
+		line += fmt.Sprintf("Approve gate: the approved devm.yaml does not parse, so `devm start` and `devm reconcile` refuse it: %s. Fix it and approve it again.\n",
+			termsafe.String(r.ApproveState.GetApprovedConfigError()))
+	}
+	return line
+}
+
+// approveGateLine is the approve gate's verdict on the working copy.
+func approveGateLine(r StatusResult) string {
 	switch {
-	case r.ApproveState != nil && r.ApproveState.Diverged:
-		return "\nApprove gate: devm.yaml has changed since last approval — Review with `devm approve` or the menu bar.\n"
+	case r.ApproveState != nil && r.ApproveState.GetDiverged() && r.ApproveState.ApprovedSince == nil:
+		return "\nApprove gate: nothing approved yet — review and approve the config with `devm approve`.\n"
+	case r.ApproveState != nil && r.ApproveState.GetDiverged():
+		return fmt.Sprintf("\nApprove gate: %s changed since the last approval — review and approve with `devm approve`.\n",
+			strings.Join(changedFiles(r.ApproveState), ", "))
 	case r.ApproveState != nil:
 		return "\nApprove gate: up to date.\n"
 	case r.ApproveError != "":
@@ -355,6 +430,23 @@ func formatApproveState(r StatusResult) string {
 	default:
 		return ""
 	}
+}
+
+// changedFiles names, in a fixed order, the config files whose hash in
+// r differs from the approval's: what `devm approve` would show.
+func changedFiles(r *hostv1.ApproveReviewResponse) []string {
+	var changed []string
+	for _, f := range []struct{ name, current, approved string }{
+		{"devm.yaml", r.GetCurrentDevmSha(), r.GetApprovedDevmSha()},
+		{"devm.me.yaml", r.GetCurrentMeSha(), r.GetApprovedMeSha()},
+		{"devm.sh", r.GetCurrentScriptSha(), r.GetApprovedScriptSha()},
+		{"devm.me.sh", r.GetCurrentMeScriptSha(), r.GetApprovedMeScriptSha()},
+	} {
+		if f.current != f.approved {
+			changed = append(changed, f.name)
+		}
+	}
+	return changed
 }
 
 // formatDaemonStatus renders the daemon section. Always fires — the
@@ -391,27 +483,28 @@ func formatDaemonStatus(d DaemonStatus) string {
 	return b.String()
 }
 
-// formatEgress renders the egress policy line under Routing. Silent
-// under the default "restricted" state (a per-project baseline is
-// implied). Highlighted (uppercase, with a countdown) under
-// "passthrough" to make the user aware the window is open. Silent
-// entirely when eg is nil (VM not running, or daemon didn't return
-// the field).
-func formatEgress(eg *serviceapi.EgressStatus) string {
+// formatEgress renders the egress policy line under Routing:
+// RESTRICTED, or PASSTHROUGH with a countdown while a window is open,
+// or why the policy is unknown (errText). Silent when neither is set
+// (the VM is not running).
+func formatEgress(eg *hostv1.EgressStatusResponse, errText *string) string {
+	if errText != nil {
+		return fmt.Sprintf("  egress:  unknown: %s\n", termsafe.String(*errText))
+	}
 	if eg == nil {
 		return ""
 	}
-	if eg.Policy != "passthrough" || eg.PassthroughExpiresAt == nil {
+	if eg.GetPolicy() != "passthrough" || eg.PassthroughExpiresAt == nil {
 		return "  egress:  RESTRICTED\n"
 	}
-	remaining := time.Until(*eg.PassthroughExpiresAt).Round(time.Second)
+	remaining := time.Until(eg.GetPassthroughExpiresAt().AsTime()).Round(time.Second)
 	if remaining < 0 {
 		remaining = 0
 	}
 	return fmt.Sprintf("  egress:  PASSTHROUGH — auto-restores in %s\n", remaining)
 }
 
-func formatRouting(r serviceapi.RoutingStatus, tld string) string {
+func formatRouting(r client.RoutingStatus, tld string) string {
 	var b strings.Builder
 	b.WriteString("\nRouting:\n")
 	if !r.ProxyReachable {
@@ -419,11 +512,10 @@ func formatRouting(r serviceapi.RoutingStatus, tld string) string {
 		return b.String()
 	}
 	fmt.Fprintf(&b, "  proxy:   %s\n", r.Proxy)
-	if r.Mode == "" {
-		b.WriteString("  mode: (no routes)\n")
+	if len(r.Routes) == 0 {
+		b.WriteString("  routes:  (none)\n")
 		return b.String()
 	}
-	fmt.Fprintf(&b, "  mode:    %s\n", r.Mode)
 	b.WriteString("  routes:\n")
 	// Collect each project's wildcard patterns up front. The render
 	// loop uses this to tag the wildcard rows themselves, surface
@@ -457,7 +549,7 @@ func formatRouting(r serviceapi.RoutingStatus, tld string) string {
 		}
 		return ""
 	}
-	for _, route := range r.Routes {
+	for _, entry := range r.Routes {
 		// Reserved daemon-internal routes (the "_devm." health-probe
 		// hostname, the files.<project>.<tld> filestash route, and the
 		// preview.<project>.<tld> preview route) aren't something the
@@ -467,29 +559,25 @@ func formatRouting(r serviceapi.RoutingStatus, tld string) string {
 		// same-project wildcard would otherwise cover the reserved
 		// exact, surface the reserved row with a tag so the operator
 		// can see the carve-out at a glance.
-		isReserved := strings.HasPrefix(route.Hostname, serviceapi.ReservedRoutePrefix) ||
-			serviceapi.IsReservedFilesHostname(route.Hostname, route.Project, tld) ||
-			serviceapi.IsReservedPreviewHostname(route.Hostname, route.Project, tld)
-		coverer := coveringWildcard(route.Hostname, route.Project)
+		isReserved := strings.HasPrefix(entry.Hostname, route.ReservedPrefix) ||
+			route.IsReservedFilesHostname(entry.Hostname, entry.Project, tld) ||
+			route.IsReservedPreviewHostname(entry.Hostname, entry.Project, tld)
+		coverer := coveringWildcard(entry.Hostname, entry.Project)
 		if isReserved && coverer == "" {
 			continue
 		}
 
-		modeTag := ""
-		if r.Mode == "mixed (drift)" {
-			modeTag = fmt.Sprintf("  (%s)", route.Mode)
-		}
 		var kindTag string
 		switch {
-		case strings.HasPrefix(route.Hostname, "*."):
+		case strings.HasPrefix(entry.Hostname, "*."):
 			kindTag = "  WILDCARD"
 		case isReserved && coverer != "":
 			kindTag = fmt.Sprintf("  (reserved exact under %s)", coverer)
 		case coverer != "":
 			kindTag = fmt.Sprintf("  (exact under %s)", coverer)
 		}
-		fmt.Fprintf(&b, "    %-25s → %s%s%s\n",
-			route.Hostname, route.Dial, modeTag, kindTag)
+		fmt.Fprintf(&b, "    %-25s → %s%s\n",
+			entry.Hostname, entry.Dial, kindTag)
 	}
 	return b.String()
 }
@@ -511,7 +599,7 @@ func formatCAHealth(r StatusResult) string {
 	}
 	var b strings.Builder
 	b.WriteString("\nca: NOT TRUSTED\n")
-	b.WriteString("     Run `devm install` to install the devm CA into your System Keychain.\n")
+	b.WriteString("     Run `devm install` to install the browser CA into your System Keychain.\n")
 	return b.String()
 }
 
@@ -536,16 +624,21 @@ func formatIronProxyHealth(r StatusResult) string {
 	}
 	var b strings.Builder
 	switch r.ProxyHealth.Status {
-	case serviceapi.ProxyOK:
+	case wire.ProxyOK:
 		b.WriteString("\niron-proxy: ok\n")
-	case serviceapi.ProxyMissing:
-		b.WriteString("\niron-proxy: MISSING (run 'devm reconcile')\n")
-	case serviceapi.ProxyStale:
+	case wire.ProxyMissing:
+		if c := r.ProxyHealth.PortClash; c != nil {
+			fmt.Fprintf(&b, "\niron-proxy: DOWN — %s is in use by another process\n", c)
+			b.WriteString("  Recovery: `devm stop && devm start` (picks new ports)\n")
+		} else {
+			b.WriteString("\niron-proxy: MISSING (run 'devm reconcile')\n")
+		}
+	case wire.ProxyStale:
 		b.WriteString("\niron-proxy: STALE (run 'devm reconcile')\n")
 	default:
 		fmt.Fprintf(&b, "\niron-proxy: unknown (%s)\n", r.ProxyHealth.Status)
 	}
-	if r.ProxyHealth.Rebind != nil && r.ProxyHealth.Rebind.State == serviceapi.RebindFailed {
+	if r.ProxyHealth.Rebind != nil && r.ProxyHealth.Rebind.State == wire.RebindFailed {
 		fmt.Fprintf(&b, "\nproxy listeners: UNBOUND — %s\n",
 			r.ProxyHealth.Rebind.LastError)
 		b.WriteString("  Recovery: `devm stop && devm start` (from the project directory)\n")
@@ -553,8 +646,61 @@ func formatIronProxyHealth(r StatusResult) string {
 	return b.String()
 }
 
+// formatMutagenHealth renders the per-session sub-line under `devm
+// status` when the aggregate is not OK; silent otherwise. Format:
+//
+//	mutagen: <aggregate> (<label>: <cause>; ...) — <hint>
+//
+// Each non-OK session contributes one `label: cause` entry. The
+// config-sync session sorts first — an operator seeing a degraded
+// verdict reads the config-yaml drift signal ahead of alphabetized
+// repo/volume labels — and the remaining labels are alphabetical.
+func formatMutagenHealth(h *wire.MutagenStatusJSON) string {
+	if h == nil || h.State == wire.MutagenOK {
+		return ""
+	}
+	labels := make([]string, 0, len(h.Sessions))
+	for label, s := range h.Sessions {
+		if s.State == wire.MutagenOK {
+			continue
+		}
+		labels = append(labels, label)
+	}
+	sort.Slice(labels, func(i, j int) bool {
+		if labels[i] == syncname.ConfigSyncLabel {
+			return true
+		}
+		if labels[j] == syncname.ConfigSyncLabel {
+			return false
+		}
+		return labels[i] < labels[j]
+	})
+	parts := make([]string, 0, len(labels))
+	for _, label := range labels {
+		parts = append(parts, fmt.Sprintf("%s: %s", label, mutagenSessionCause(h.Sessions[label])))
+	}
+	return fmt.Sprintf("\n  mutagen: %s (%s) — %s\n", h.State, strings.Join(parts, "; "), h.Hint)
+}
+
+// mutagenSessionCause renders the cause phrase for one non-OK session
+// per spec: `N conflicts` for reason=="conflicts", `session missing`
+// for reason=="missing", `made by an older devm, without labels` for
+// MutagenReasonUnlabeled, otherwise the reason verbatim (so
+// "unknown-status", "Disconnected", "monitor-down" etc. print as-is).
+func mutagenSessionCause(s wire.MutagenSessionHealthJSON) string {
+	switch s.Reason {
+	case "conflicts":
+		return fmt.Sprintf("%d conflicts", s.Conflicts)
+	case "missing":
+		return "session missing"
+	case wire.MutagenReasonUnlabeled:
+		return "made by an older devm, without labels"
+	}
+	return s.Reason
+}
+
 // formatLANListener renders the shared LAN dispatcher's bind state —
-// daemon-scope, not per-project (see internal/serviceapi/lan.go): the
+// daemon-scope, not per-project (see internal/host/lan.go): the
 // listener binds once, for as long as any project has at least one
 // ExposeHost route, so this is a single top-level row rather than one
 // per project/route. r.Routing.LANExposedCount is a count across all
@@ -562,12 +708,12 @@ func formatIronProxyHealth(r StatusResult) string {
 // /routes response), and reconcileLAN's own invariant — bound iff that
 // count is > 0 — is what lets this render "bound"/"not bound" without
 // a dedicated daemon endpoint.
-func formatLANListener(r serviceapi.RoutingStatus) string {
+func formatLANListener(r client.RoutingStatus) string {
 	if r.LANExposedCount == 0 {
 		return "\nLAN listener: not bound\n"
 	}
 	return fmt.Sprintf("\nLAN listener: bound on 0.0.0.0:%d (%d hostnames exposed)\n",
-		serviceapi.LANDispatchPort, r.LANExposedCount)
+		route.LANDispatchPort, r.LANExposedCount)
 }
 
 // green wraps s in an ANSI green escape when UseColor is set.
@@ -602,8 +748,10 @@ func red(s string) string {
 // below the table (mirroring formatIronProxyHealth's single-project
 // "proxy listeners: UNBOUND" line), since the per-project error text
 // and recovery command don't fit in a terse column value. Honors
-// UseColor: green "ok", red "MISSING"/"STALE" and the footer note.
-func FormatStatusAllText(rows []serviceapi.ProjectStatus) string {
+// UseColor: green "ok", red "MISSING"/"STALE"/"DOWN" and the footer
+// notes. A port clash reads DOWN, with its held address and recovery in
+// a footer note.
+func FormatStatusAllText(rows []wire.ProjectStatus) string {
 	if len(rows) == 0 {
 		return "No projects found.\n"
 	}
@@ -638,17 +786,23 @@ func FormatStatusAllText(rows []serviceapi.ProjectStatus) string {
 		}
 		if r.VMRunning {
 			switch r.Proxy.Status {
-			case serviceapi.ProxyOK:
+			case wire.ProxyOK:
 				proxyCol, colored = "ok", "ok"
-			case serviceapi.ProxyMissing:
-				proxyCol, reconcileCol, colored = "MISSING", "required", "bad"
-			case serviceapi.ProxyStale:
+			case wire.ProxyMissing:
+				if r.Proxy.PortClash != nil {
+					// Reconcile respawns on the same ports, which another
+					// process holds; only a fresh start recovers.
+					proxyCol, colored = "DOWN", "bad"
+				} else {
+					proxyCol, reconcileCol, colored = "MISSING", "required", "bad"
+				}
+			case wire.ProxyStale:
 				proxyCol, reconcileCol, colored = "STALE", "required", "bad"
 			default:
 				proxyCol = string(r.Proxy.Status)
 			}
 		}
-		lines[i] = line{project: r.Name, vm: vmState, proxy: proxyCol, reconcile: reconcileCol, colored: colored}
+		lines[i] = line{project: r.Name, vm: vmState + startMarker(r.LastStart), proxy: proxyCol, reconcile: reconcileCol, colored: colored}
 		widths[0] = max(widths[0], utf8.RuneCountInString(lines[i].project))
 		widths[1] = max(widths[1], utf8.RuneCountInString(lines[i].vm))
 		widths[2] = max(widths[2], utf8.RuneCountInString(lines[i].proxy))
@@ -680,7 +834,7 @@ func FormatStatusAllText(rows []serviceapi.ProjectStatus) string {
 	// "proxy listeners: UNBOUND" line formatIronProxyHealth emits.
 	notePrinted := false
 	for _, r := range rows {
-		if !r.VMRunning || r.Proxy.Rebind == nil || r.Proxy.Rebind.State != serviceapi.RebindFailed {
+		if !r.VMRunning || r.Proxy.Rebind == nil || r.Proxy.Rebind.State != wire.RebindFailed {
 			continue
 		}
 		if !notePrinted {
@@ -689,6 +843,16 @@ func FormatStatusAllText(rows []serviceapi.ProjectStatus) string {
 		}
 		note := fmt.Sprintf("Note: project %s has proxy listeners UNBOUND — %s — Recovery: cd to project %s's directory, then `devm stop && devm start`",
 			r.Name, r.Proxy.Rebind.LastError, r.Name)
+		fmt.Fprintln(&b, red(note))
+	}
+
+	for _, r := range rows {
+		if !r.VMRunning || r.Proxy.PortClash == nil {
+			continue
+		}
+		fmt.Fprintln(&b)
+		note := fmt.Sprintf("Note: project %s's iron-proxy is DOWN — %s is in use by another process — Recovery: cd to project %s's directory, then `devm stop && devm start`",
+			r.Name, r.Proxy.PortClash, r.Name)
 		fmt.Fprintln(&b, red(note))
 	}
 
@@ -701,108 +865,16 @@ func FormatStatusAllText(rows []serviceapi.ProjectStatus) string {
 
 // FormatStatusAllJSON renders the []ProjectStatus from GET /status/all
 // as JSON — the CLI's `devm status --all --json` output.
-func FormatStatusAllJSON(rows []serviceapi.ProjectStatus) string {
+func FormatStatusAllJSON(rows []wire.ProjectStatus) string {
 	if rows == nil {
-		rows = []serviceapi.ProjectStatus{}
+		rows = []wire.ProjectStatus{}
 	}
 	out, _ := json.MarshalIndent(rows, "", "  ")
 	return string(out)
 }
 
-// FormatReconcileText renders ReconcileResult for human terminals.
-func FormatReconcileText(r ReconcileResult) string {
-	var b strings.Builder
-	if len(r.Applied) == 0 && len(r.AppliedIronProxy) == 0 && len(r.RecreateRequired) == 0 && len(r.Pending) == 0 {
-		return "Sandbox converged; no changes.\n" + formatSoftnetDriftInfo(r.SoftnetDrift)
-	}
-	if len(r.Applied) > 0 {
-		fmt.Fprintf(&b, "Applied %d live change(s):\n", len(r.Applied))
-		for _, c := range r.Applied {
-			fmt.Fprintln(&b, "  "+formatChange(c))
-		}
-		fmt.Fprintln(&b)
-	}
-	if len(r.Pending) > 0 {
-		fmt.Fprintf(&b, "%d change(s) will apply on next `devm start`:\n", len(r.Pending))
-		for _, c := range r.Pending {
-			fmt.Fprintln(&b, "  "+formatChange(c))
-		}
-		fmt.Fprintln(&b)
-	}
-	if len(r.AppliedIronProxy) > 0 {
-		verb := "Applied"
-		if r.SandboxState == "stopped" || r.SandboxState == "absent" {
-			verb = "Recorded"
-		}
-		fmt.Fprintf(&b, "%s %d network egress change(s):\n", verb, len(r.AppliedIronProxy))
-		for _, c := range r.AppliedIronProxy {
-			fmt.Fprintln(&b, "  "+formatIronProxyChange(c))
-		}
-		if r.IronProxyRevived && r.Sandbox != "" {
-			fmt.Fprintf(&b, "\niron-proxy for %s was not running — respawned with new config\n", r.Sandbox)
-		}
-		fmt.Fprintln(&b)
-	}
-	if len(r.RecreateRequired) > 0 {
-		restart, teardown := partitionRecreateRequired(r.RecreateRequired)
-		// Both sections can share one pending recreate — print the
-		// session-hangup warning once for the whole reconcile rather
-		// than once per section.
-		hangupPrinted := false
-		if len(restart) > 0 {
-			fmt.Fprintf(&b, "%d change(s) require restart:\n", len(restart))
-			for _, c := range restart {
-				fmt.Fprintln(&b, "  "+formatChange(c))
-			}
-			fmt.Fprintln(&b)
-			fmt.Fprintln(&b, "Restart sandbox (`devm stop` + `devm start`) to apply. No teardown, no data loss.")
-			if len(r.Sessions) > 0 && !hangupPrinted {
-				fmt.Fprintf(&b, "Will hang up %d active session(s).\n", len(r.Sessions))
-				hangupPrinted = true
-			}
-			fmt.Fprintln(&b)
-		}
-		if len(teardown) > 0 {
-			fmt.Fprintf(&b, "%d change(s) require recreate:\n", len(teardown))
-			for _, c := range teardown {
-				fmt.Fprintln(&b, "  "+formatChange(c))
-			}
-			fmt.Fprintln(&b)
-			fmt.Fprintln(&b, "Teardown + recreate sandbox? This WIPES installed packages and volume data,")
-			fmt.Fprintln(&b, "then re-runs install.")
-			if len(r.Sessions) > 0 && !hangupPrinted {
-				fmt.Fprintf(&b, "Will hang up %d active session(s).\n", len(r.Sessions))
-				hangupPrinted = true
-			}
-		}
-	}
-	b.WriteString(formatSoftnetDriftInfo(r.SoftnetDrift))
-	return b.String()
-}
-
-// partitionRecreateRequired splits a RecreateRequired list into the
-// restart-bucket (BucketRestartVM — VM stop + cold start, no teardown)
-// and everything else (BucketTeardownVM — full delete + cold start),
-// so the text/JSON formatters can surface "restart" as its own
-// category distinct from "recreate", matching each change's real
-// severity instead of collapsing them under a single flavor.
-func partitionRecreateRequired(changes []reconcile.Change) (restart, teardown []reconcile.Change) {
-	for _, c := range changes {
-		if c.Bucket() == reconcile.BucketRestartVM {
-			restart = append(restart, c)
-		} else {
-			teardown = append(teardown, c)
-		}
-	}
-	return restart, teardown
-}
-
 // FormatStatusJSON renders StatusResult as JSON.
 func FormatStatusJSON(r StatusResult) string {
-	type pending struct {
-		Live     int `json:"live"`
-		Recreate int `json:"recreate"`
-	}
 	type sess struct {
 		PID  int    `json:"pid"`
 		TTY  string `json:"tty"`
@@ -835,24 +907,39 @@ func FormatStatusJSON(r StatusResult) string {
 	type ironProxy struct {
 		Status       string                   `json:"status"`
 		NeedsSecrets bool                     `json:"needs_secrets"`
-		Rebind       *serviceapi.RebindReport `json:"rebind,omitempty"`
+		Rebind       *wire.RebindReport       `json:"rebind,omitempty"`
+		PortClash    *wire.IronProxyPortClash `json:"port_clash,omitempty"`
+	}
+	type egress struct {
+		Policy               string     `json:"policy"`
+		PassthroughExpiresAt *time.Time `json:"passthrough_expires_at,omitempty"`
+	}
+	type pendingChanges struct {
+		Live     int32 `json:"live"`
+		Recreate int32 `json:"recreate"`
 	}
 	type approveState struct {
-		Diverged      bool    `json:"diverged"`
-		ApprovedSince *string `json:"approved_since"`
+		Diverged            bool     `json:"diverged"`
+		ApprovedSince       *string  `json:"approved_since"`
+		ChangedFiles        []string `json:"changed_files"`
+		ApprovedConfigError *string  `json:"approved_config_error"`
 	}
 	type project struct {
-		Sandbox        string                       `json:"sandbox"`
-		State          string                       `json:"state"`
-		Sessions       []sess                       `json:"sessions"`
-		PendingChanges pending                      `json:"pending_changes"`
-		Drift          []drift                      `json:"drift"`
-		Routing        serviceapi.RoutingStatus     `json:"routing"`
-		Egress         *serviceapi.EgressStatus     `json:"egress,omitempty"`
-		IronProxy      *ironProxy                   `json:"iron_proxy,omitempty"`
-		MutagenHealth  string                       `json:"mutagen_health,omitempty"`
-		ApproveState   *approveState                `json:"approve_state"`
-		SoftnetDrift   *serviceapi.SoftnetDriftInfo `json:"softnet_drift,omitempty"`
+		Sandbox        string                  `json:"sandbox"`
+		State          string                  `json:"state"`
+		StateError     *string                 `json:"state_error,omitempty"`
+		Sessions       []sess                  `json:"sessions"`
+		SessionsError  *string                 `json:"sessions_error,omitempty"`
+		PendingChanges *pendingChanges         `json:"pending_changes"`
+		Drift          []drift                 `json:"drift"`
+		Routing        client.RoutingStatus    `json:"routing"`
+		Egress         *egress                 `json:"egress,omitempty"`
+		EgressError    *string                 `json:"egress_error,omitempty"`
+		IronProxy      *ironProxy              `json:"iron_proxy,omitempty"`
+		MutagenHealth  *wire.MutagenStatusJSON `json:"mutagen_health,omitempty"`
+		ApproveState   *approveState           `json:"approve_state"`
+		SoftnetDrift   *wire.SoftnetDriftInfo  `json:"softnet_drift,omitempty"`
+		LastStart      *wire.LastStart         `json:"last_start,omitempty"`
 	}
 	type body struct {
 		Daemon  daemon   `json:"daemon"`
@@ -892,395 +979,53 @@ func FormatStatusJSON(r StatusResult) string {
 			drifts = []drift{}
 		}
 		b.Project = &project{
-			Sandbox:        r.Sandbox,
-			State:          r.State,
-			Sessions:       sessions,
-			PendingChanges: pending{Live: r.PendingLive, Recreate: r.PendingRecreate},
-			Drift:          drifts,
-			Routing:        r.Routing,
-			Egress:         r.Egress,
-			MutagenHealth:  r.MutagenHealth,
-			SoftnetDrift:   r.SoftnetDrift,
+			Sandbox:       r.Sandbox,
+			State:         r.State,
+			StateError:    r.StateError,
+			Sessions:      sessions,
+			SessionsError: r.SessionsError,
+			EgressError:   r.EgressError,
+			Drift:         drifts,
+			Routing:       r.Routing,
+			MutagenHealth: r.MutagenHealth,
+			SoftnetDrift:  r.SoftnetDrift,
+			LastStart:     r.LastStart,
+		}
+		if r.Egress != nil {
+			eg := &egress{Policy: r.Egress.GetPolicy()}
+			if r.Egress.PassthroughExpiresAt != nil {
+				expires := r.Egress.GetPassthroughExpiresAt().AsTime()
+				eg.PassthroughExpiresAt = &expires
+			}
+			b.Project.Egress = eg
 		}
 		if r.ProxyHealth != nil {
 			b.Project.IronProxy = &ironProxy{
 				Status:       string(r.ProxyHealth.Status),
 				NeedsSecrets: r.ProxyHealth.NeedsSecrets,
 				Rebind:       r.ProxyHealth.Rebind,
+				PortClash:    r.ProxyHealth.PortClash,
 			}
 		}
 		if r.ApproveState != nil {
+			changed := changedFiles(r.ApproveState)
+			if changed == nil {
+				changed = []string{}
+			}
 			b.Project.ApproveState = &approveState{
-				Diverged:      r.ApproveState.Diverged,
-				ApprovedSince: r.ApproveState.ApprovedSince,
+				Diverged:            r.ApproveState.GetDiverged(),
+				ChangedFiles:        changed,
+				ApprovedConfigError: r.ApproveState.ApprovedConfigError,
+			}
+			if r.ApproveState.ApprovedSince != nil {
+				since := r.ApproveState.GetApprovedSince().AsTime().UTC().Format("2006-01-02T15:04:05Z")
+				b.Project.ApproveState.ApprovedSince = &since
+			}
+			if p := r.ApproveState.PendingChanges; p != nil {
+				b.Project.PendingChanges = &pendingChanges{Live: p.GetLive(), Recreate: p.GetRecreate()}
 			}
 		}
 	}
 	out, _ := json.MarshalIndent(b, "", "  ")
 	return string(out)
-}
-
-// FormatReconcileJSON renders ReconcileResult as JSON.
-func FormatReconcileJSON(r ReconcileResult) string {
-	type changeJSON struct {
-		Kind    string `json:"kind"`
-		Service string `json:"service,omitempty"`
-		Key     string `json:"key,omitempty"`
-		Old     string `json:"old,omitempty"`
-		New     string `json:"new,omitempty"`
-	}
-	type sess struct {
-		PID  int    `json:"pid"`
-		TTY  string `json:"tty"`
-		Comm string `json:"comm"`
-		User string `json:"user"`
-	}
-	// changeSet is the shape of both the restart_required and
-	// recreate_required blocks — same fields, different membership
-	// (partitionRecreateRequired splits by bucket).
-	type changeSet struct {
-		Changes  []changeJSON `json:"changes"`
-		Sessions []sess       `json:"sessions"`
-	}
-	type body struct {
-		Rendered         bool                         `json:"rendered"`
-		SandboxState     string                       `json:"sandbox_state"`
-		Applied          []changeJSON                 `json:"applied"`
-		AppliedIronProxy []changeJSON                 `json:"applied_iron_proxy,omitempty"`
-		Pending          []changeJSON                 `json:"pending,omitempty"`
-		IronProxyRevived bool                         `json:"iron_proxy_revived,omitempty"`
-		RestartRequired  *changeSet                   `json:"restart_required,omitempty"`
-		RecreateRequired *changeSet                   `json:"recreate_required,omitempty"`
-		NextAction       string                       `json:"next_action"`
-		SoftnetDrift     *serviceapi.SoftnetDriftInfo `json:"softnet_drift,omitempty"`
-	}
-
-	toJSON := func(c reconcile.Change) changeJSON {
-		return changeJSON{
-			Kind: changeKindJSON(c.Kind), Service: c.Service, Key: c.Key,
-			Old: c.Old, New: c.New,
-		}
-	}
-
-	applied := make([]changeJSON, len(r.Applied))
-	for i, c := range r.Applied {
-		applied[i] = toJSON(c)
-	}
-
-	ipRestart := make([]changeJSON, len(r.AppliedIronProxy))
-	for i, c := range r.AppliedIronProxy {
-		ipRestart[i] = toJSON(c)
-	}
-
-	var pending []changeJSON
-	if len(r.Pending) > 0 {
-		pending = make([]changeJSON, len(r.Pending))
-		for i, c := range r.Pending {
-			pending[i] = toJSON(c)
-		}
-	}
-
-	out := body{
-		Rendered: r.Rendered, SandboxState: r.SandboxState,
-		Applied: applied, AppliedIronProxy: ipRestart,
-		Pending:          pending,
-		IronProxyRevived: r.IronProxyRevived,
-		NextAction:       r.NextAction,
-		SoftnetDrift:     r.SoftnetDrift,
-	}
-
-	if len(r.RecreateRequired) > 0 {
-		restart, teardown := partitionRecreateRequired(r.RecreateRequired)
-		sessions := make([]sess, len(r.Sessions))
-		for i, s := range r.Sessions {
-			sessions[i] = sess{PID: s.PID, TTY: s.TTY, Comm: s.Comm, User: s.User}
-		}
-		if len(restart) > 0 {
-			changes := make([]changeJSON, len(restart))
-			for i, c := range restart {
-				changes[i] = toJSON(c)
-			}
-			out.RestartRequired = &changeSet{Changes: changes, Sessions: sessions}
-		}
-		if len(teardown) > 0 {
-			changes := make([]changeJSON, len(teardown))
-			for i, c := range teardown {
-				changes[i] = toJSON(c)
-			}
-			out.RecreateRequired = &changeSet{Changes: changes, Sessions: sessions}
-		}
-	}
-
-	b, _ := json.MarshalIndent(out, "", "  ")
-	return string(b)
-}
-
-func changeKindJSON(k reconcile.ChangeKind) string {
-	switch k {
-	case reconcile.KindPortAdd:
-		return "port_add"
-	case reconcile.KindPortRemove:
-		return "port_remove"
-	case reconcile.KindPortChange:
-		return "port_change"
-	case reconcile.KindNetworkAdd:
-		return "network_add"
-	case reconcile.KindNetworkRemove:
-		return "network_remove"
-	case reconcile.KindEnvAdd:
-		return "env_add"
-	case reconcile.KindEnvRemove:
-		return "env_remove"
-	case reconcile.KindEnvChange:
-		return "env_change"
-	case reconcile.KindPackageAdd:
-		return "package_add"
-	case reconcile.KindPackageRemove:
-		return "package_remove"
-	case reconcile.KindImageChange:
-		return "image_change"
-	case reconcile.KindIdentityChange:
-		return "identity_change"
-	case reconcile.KindDockerEnabledChange:
-		return "docker_enabled_change"
-	case reconcile.KindDockerBuildCacheChange:
-		return "docker_build_cache_change"
-	case reconcile.KindSwapChange:
-		return "swap_change"
-	case reconcile.KindDiskChange:
-		return "disk_change"
-	case reconcile.KindMemoryChange:
-		return "memory_change"
-	case reconcile.KindCpuChange:
-		return "cpu_change"
-	case reconcile.KindTemplateChange:
-		return "template_change"
-	case reconcile.KindServiceExecChange:
-		return "service_exec_change"
-	case reconcile.KindServiceRestartChange:
-		return "service_restart_change"
-	case reconcile.KindServiceAfterChange:
-		return "service_after_change"
-	case reconcile.KindServiceWorkdirChange:
-		return "service_workdir_change"
-	case reconcile.KindServiceUserChange:
-		return "service_user_change"
-	case reconcile.KindServiceSystemdOverrideChange:
-		return "service_systemd_override_change"
-	case reconcile.KindServiceHostnameChange:
-		return "service_hostname_change"
-	case reconcile.KindServiceDirectChange:
-		return "service_direct_change"
-	case reconcile.KindSecretAdd:
-		return "secret_add"
-	case reconcile.KindSecretRemove:
-		return "secret_remove"
-	case reconcile.KindSecretChange:
-		return "secret_change"
-	case reconcile.KindIronProxyDown:
-		return "iron_proxy_down"
-	case reconcile.KindVolumeChange:
-		return "volume_change"
-	case reconcile.KindRepoChange:
-		return "repo_change"
-	case reconcile.KindSSHEndpointHealed:
-		return "ssh_endpoint_healed"
-	case reconcile.KindCommandsChange:
-		return "commands_change"
-	case reconcile.KindBundleRefresh:
-		return "bundle_refresh"
-	case reconcile.KindPathChange:
-		return "path_change"
-	case reconcile.KindSnapshotEntryAdd:
-		return "snapshot_entry_add"
-	case reconcile.KindSnapshotEntryRemove:
-		return "snapshot_entry_remove"
-	case reconcile.KindSnapshotEntryChange:
-		return "snapshot_entry_change"
-	case reconcile.KindCronAdd:
-		return "cron_add"
-	case reconcile.KindCronRemove:
-		return "cron_remove"
-	case reconcile.KindCronChange:
-		return "cron_change"
-	}
-	return "unknown"
-}
-
-// formatChange returns a one-line, human-readable description of a Change.
-func formatChange(c reconcile.Change) string {
-	switch c.Kind {
-	case reconcile.KindSSHEndpointHealed:
-		return fmt.Sprintf("~ ssh endpoint healed: %s:22 was answered by a foreign host key, project moved to %s", c.Old, c.New)
-	case reconcile.KindBundleRefresh:
-		return "~ bundle: refreshed (daemon fingerprint updated)"
-	case reconcile.KindPortAdd:
-		return fmt.Sprintf("+ port %s (%s)", c.New, c.Service)
-	case reconcile.KindPortRemove:
-		return fmt.Sprintf("- port %s (%s)", c.Old, c.Service)
-	case reconcile.KindPortChange:
-		return fmt.Sprintf("~ port %s: %s → %s", c.Service, c.Old, c.New)
-	case reconcile.KindNetworkAdd:
-		return fmt.Sprintf("+ allow network %s", c.New)
-	case reconcile.KindNetworkRemove:
-		return fmt.Sprintf("- allow network %s", c.Old)
-	case reconcile.KindEnvAdd:
-		return fmt.Sprintf("+ env: %s.%s = %q", c.Service, c.Key, c.New)
-	case reconcile.KindEnvRemove:
-		return fmt.Sprintf("- env: %s.%s", c.Service, c.Key)
-	case reconcile.KindEnvChange:
-		return fmt.Sprintf("~ env: %s.%s: %q → %q", c.Service, c.Key, c.Old, c.New)
-	case reconcile.KindPathChange:
-		return fmt.Sprintf("~ path: %q → %q", c.Old, c.New)
-	case reconcile.KindSnapshotEntryAdd:
-		return fmt.Sprintf("+ snapshot %s", c.Key)
-	case reconcile.KindSnapshotEntryRemove:
-		return fmt.Sprintf("- snapshot %s", c.Key)
-	case reconcile.KindSnapshotEntryChange:
-		return fmt.Sprintf("~ snapshot %s", c.Key)
-	case reconcile.KindCronAdd:
-		return fmt.Sprintf("+ cron %s: %q", c.Key, c.New)
-	case reconcile.KindCronRemove:
-		return fmt.Sprintf("- cron %s", c.Key)
-	case reconcile.KindCronChange:
-		return fmt.Sprintf("~ cron %s: %q → %q", c.Key, c.Old, c.New)
-	case reconcile.KindPackageAdd:
-		return fmt.Sprintf("+ package %s", c.Key)
-	case reconcile.KindPackageRemove:
-		return fmt.Sprintf("- package %s", c.Key)
-	case reconcile.KindServiceExecChange:
-		return fmt.Sprintf("~ service exec: %s", c.Service)
-	case reconcile.KindServiceRestartChange:
-		return fmt.Sprintf("~ service restart: %s", c.Service)
-	case reconcile.KindServiceAfterChange:
-		return fmt.Sprintf("~ service after: %s", c.Service)
-	case reconcile.KindServiceWorkdirChange:
-		return fmt.Sprintf("~ service workdir: %s", c.Service)
-	case reconcile.KindServiceUserChange:
-		return fmt.Sprintf("~ service user: %s", c.Service)
-	case reconcile.KindServiceSystemdOverrideChange:
-		return fmt.Sprintf("~ service systemd override: %s", c.Service)
-	case reconcile.KindServiceHostnameChange:
-		return fmt.Sprintf("~ service hostname: %s: %q → %q", c.Service, c.Old, c.New)
-	case reconcile.KindServiceDirectChange:
-		state := "off"
-		if c.New == "true" {
-			state = "on"
-		}
-		return fmt.Sprintf("~ service direct: %s: %s", c.Service, state)
-	case reconcile.KindImageChange:
-		return "~ base image"
-	case reconcile.KindIdentityChange:
-		return "~ project identity"
-	case reconcile.KindDockerEnabledChange:
-		return "~ docker"
-	case reconcile.KindDockerBuildCacheChange:
-		return fmt.Sprintf("~ docker buildCache: %s → %s", c.Old, c.New)
-	case reconcile.KindSwapChange:
-		return fmt.Sprintf("~ swap: %s → %s", c.Old, c.New)
-	case reconcile.KindDiskChange:
-		return fmt.Sprintf("~ disk: %s → %s", c.Old, c.New)
-	case reconcile.KindMemoryChange:
-		return fmt.Sprintf("~ memory: %s → %s", c.Old, c.New)
-	case reconcile.KindCpuChange:
-		return fmt.Sprintf("~ cpu: %s → %s", c.Old, c.New)
-	case reconcile.KindTemplateChange:
-		switch {
-		case c.Old == "" && c.New != "":
-			return fmt.Sprintf("+ template: %s → %s", c.Service, c.Detail)
-		case c.Old != "" && c.New == "":
-			return fmt.Sprintf("- template: %s (sandbox file persists; recreate to wipe)", c.Detail)
-		default:
-			return fmt.Sprintf("~ template: %s → %s", c.Service, c.Detail)
-		}
-	case reconcile.KindVolumeChange:
-		switch c.Op {
-		case reconcile.OpAdd:
-			return fmt.Sprintf("+ volume %s at %s", c.Key, c.New)
-		case reconcile.OpRemove:
-			return fmt.Sprintf("- volume %s", c.Key)
-		default:
-			return fmt.Sprintf("~ volume %s.%s: %s → %s", c.Key, c.Field,
-				formatChangeValue(c.OldValue), formatChangeValue(c.NewValue))
-		}
-	case reconcile.KindRepoChange:
-		switch c.Op {
-		case reconcile.OpAdd:
-			return fmt.Sprintf("+ repo %s", c.Key)
-		case reconcile.OpRemove:
-			return fmt.Sprintf("- repo %s", c.Key)
-		default:
-			return fmt.Sprintf("~ repo %s.%s: %s → %s", c.Key, c.Field,
-				formatChangeValue(c.OldValue), formatChangeValue(c.NewValue))
-		}
-	case reconcile.KindCommandsChange:
-		switch c.Op {
-		case reconcile.OpAdd:
-			return fmt.Sprintf("+ command %s/%s", c.Repo, c.Key)
-		case reconcile.OpRemove:
-			return fmt.Sprintf("- command %s/%s", c.Repo, c.Key)
-		default:
-			return fmt.Sprintf("~ command %s/%s.%s: %s → %s", c.Repo, c.Key, c.Field,
-				formatChangeValue(c.OldValue), formatChangeValue(c.NewValue))
-		}
-	}
-	return "(unknown change)"
-}
-
-// maxChangeValueDisplayLen caps how much of a long field value
-// (typically a repo URL) formatChange prints inline before eliding it.
-const maxChangeValueDisplayLen = 60
-
-// formatChangeValue renders a KindRepoChange/KindVolumeChange field's
-// typed Old/NewValue for display: nil pointers as "(unset)", empty
-// strings/slices as `""`, and anything past maxChangeValueDisplayLen
-// truncated with a trailing ellipsis so a long URL doesn't blow out
-// the reconcile summary line.
-func formatChangeValue(v any) string {
-	var s string
-	switch t := v.(type) {
-	case nil:
-		return "(unset)"
-	case *string:
-		if t == nil {
-			return "(unset)"
-		}
-		s = *t
-	case *bool:
-		if t == nil {
-			return "(unset)"
-		}
-		s = strconv.FormatBool(*t)
-	case string:
-		s = t
-	case []string:
-		s = strings.Join(t, ",")
-	default:
-		s = fmt.Sprintf("%v", t)
-	}
-	if len(s) > maxChangeValueDisplayLen {
-		return fmt.Sprintf("%q…", s[:maxChangeValueDisplayLen])
-	}
-	return fmt.Sprintf("%q", s)
-}
-
-// formatIronProxyChange renders a KindNetwork* or KindSecret* change
-// under the "network egress" section header. Simpler than
-// formatChange's long switch: just the kinds that live in this bucket.
-func formatIronProxyChange(c reconcile.Change) string {
-	switch c.Kind {
-	case reconcile.KindNetworkAdd:
-		return fmt.Sprintf("+ network.allow: %s", c.Key)
-	case reconcile.KindNetworkRemove:
-		return fmt.Sprintf("- network.allow: %s", c.Key)
-	case reconcile.KindSecretAdd:
-		return fmt.Sprintf("+ secret: %s", c.Key)
-	case reconcile.KindSecretRemove:
-		return fmt.Sprintf("- secret: %s", c.Key)
-	case reconcile.KindSecretChange:
-		return fmt.Sprintf("~ secret rotated: %s", c.Key)
-	case reconcile.KindIronProxyDown:
-		return "~ iron-proxy: restoring (missing/stale)"
-	}
-	return "(unknown iron-proxy change)"
 }

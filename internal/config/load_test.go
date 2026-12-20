@@ -1,10 +1,13 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
+	"github.com/mdubb86/devm/internal/schema"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -47,8 +50,8 @@ services:
 // (see internal/render/etc_environment.go), which is emitted from
 // cfg.Env["WORKSPACE"]. Load must set that env value to a path the guest
 // can chdir into — under mutagen-volumes the guest workspace lives at
-// `/home/devm/<primary-label>`, NOT the Mac cwd (there's no virtiofs
-// mirror any more; the Mac's absolute path doesn't exist in the guest).
+// `/home/devm/<primary-label>`, NOT the Mac cwd (the Mac project
+// folder is not shared into the guest at its Mac path).
 //
 // Test uses an explicit `label:` on the primary so the expected guest
 // path is known ahead of time (the URL-omitted-primary default label is
@@ -487,4 +490,261 @@ func TestLoad_MeYamlCronUndefinedFunctionFails(t *testing.T) {
 	_, err := Load(dir)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "cron.ghost:")
+}
+
+func TestReadProjectName_AppliesDevmMeOverride(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "devm.yaml"),
+		[]byte("project:\n  name: shelfmates\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "devm.me.yaml"),
+		[]byte("project:\n  name: shelfmates-mine\n"), 0o644))
+	name, err := ReadProjectName(dir)
+	require.NoError(t, err)
+	require.Equal(t, "shelfmates-mine", name)
+}
+
+func TestReadProjectName_IgnoresFieldsOutsideProjectName(t *testing.T) {
+	dir := t.TempDir()
+	// docker: true no longer decodes into the schema; the name is still
+	// readable so stop/teardown can act on the project.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "devm.yaml"),
+		[]byte("project:\n  name: p\ndocker: true\ninstall: [x]\n"), 0o644))
+	_, loadErr := Load(dir)
+	require.Error(t, loadErr)
+	name, err := ReadProjectName(dir)
+	require.NoError(t, err)
+	require.Equal(t, "p", name)
+}
+
+func TestReadProjectName_EmptyOverride(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "devm.yaml"),
+		[]byte("project:\n  name: p\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "devm.me.yaml"),
+		[]byte("project:\n  name: \"\"\n"), 0o644))
+	_, err := ReadProjectName(dir)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "devm.me.yaml")
+}
+
+// TestReadProjectName_AgreesWithLoad locks the two readers of the
+// project name together: for any config Load accepts, ReadProjectName
+// must return the same name, or stop/teardown on an invalid config
+// would act on a different VM than start created.
+func TestReadProjectName_AgreesWithLoad(t *testing.T) {
+	cases := map[string]map[string]string{
+		"base only": {"devm.yaml": "project:\n  name: base\n"},
+		"me override": {
+			"devm.yaml":    "project:\n  name: base\n",
+			"devm.me.yaml": "project:\n  name: mine\n",
+		},
+		"me without project": {
+			"devm.yaml":    "project:\n  name: base\n",
+			"devm.me.yaml": "env:\n  FOO: bar\n",
+		},
+	}
+	for label, files := range cases {
+		t.Run(label, func(t *testing.T) {
+			dir := t.TempDir()
+			for f, body := range files {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, f), []byte(body), 0o644))
+			}
+			cfg, err := Load(dir)
+			require.NoError(t, err)
+			name, err := ReadProjectName(dir)
+			require.NoError(t, err)
+			require.Equal(t, cfg.Project.Name, name)
+		})
+	}
+}
+
+// TestReadProjectName_RejectsUnsafeNames pins that the name stop and
+// teardown act on is checked by the same rules Load applies, even when
+// the rest of the config is not: teardown removes paths built from it.
+func TestReadProjectName_RejectsUnsafeNames(t *testing.T) {
+	for _, tc := range []struct{ file, name, want string }{
+		{"devm.yaml", "../escape", "not allowed"},
+		{"devm.yaml", "a b", "whitespace"},
+		{"devm.yaml", "mutagen", "devm-internal storage dir"},
+		{"devm.me.yaml", "../escape", "not allowed"},
+	} {
+		t.Run(tc.file+"/"+tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			base := "project:\n  name: ok\n"
+			if tc.file == "devm.yaml" {
+				base = fmt.Sprintf("project:\n  name: %q\n", tc.name)
+			} else {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "devm.me.yaml"),
+					[]byte(fmt.Sprintf("project:\n  name: %q\n", tc.name)), 0o644))
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "devm.yaml"), []byte(base), 0o644))
+			_, err := ReadProjectName(dir)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.want)
+		})
+	}
+}
+
+// TestReadProjectName_DanglingSymlinkIsNotErrNoConfig: a devm.yaml
+// that exists as a broken symlink is reported as unreadable, never as
+// "no devm.yaml".
+func TestReadProjectName_DanglingSymlinkIsNotErrNoConfig(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.Symlink(filepath.Join(dir, "missing"), filepath.Join(dir, "devm.yaml")))
+	_, err := ReadProjectName(dir)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrNoConfig)
+	assert.Contains(t, err.Error(), "devm.yaml")
+}
+
+// TestLoad_DanglingSymlinksAreErrors: each config file devm reads is
+// absent only when no entry exists; a broken symlink is an error, never
+// "no devm.yaml" and never a silently skipped optional file.
+func TestLoad_DanglingSymlinksAreErrors(t *testing.T) {
+	for _, name := range []string{"devm.yaml", "devm.me.yaml", "devm.sh", "devm.me.sh"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if name != "devm.yaml" {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "devm.yaml"), []byte("project:\n  name: p\n"), 0o644))
+			}
+			require.NoError(t, os.Symlink(filepath.Join(dir, "missing"), filepath.Join(dir, name)))
+			_, err := Load(dir)
+			require.Error(t, err)
+			assert.NotErrorIs(t, err, ErrNoConfig)
+			assert.Contains(t, err.Error(), name)
+		})
+	}
+}
+
+func TestReadProjectName_DanglingOverrideIsError(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "devm.yaml"), []byte("project:\n  name: p\n"), 0o644))
+	require.NoError(t, os.Symlink(filepath.Join(dir, "missing"), filepath.Join(dir, "devm.me.yaml")))
+	_, err := ReadProjectName(dir)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "devm.me.yaml")
+}
+
+func TestReadOptional(t *testing.T) {
+	dir := t.TempDir()
+	_, present, err := ReadOptional(filepath.Join(dir, "absent"))
+	require.NoError(t, err)
+	assert.False(t, present)
+
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "f"), []byte("x"), 0o644))
+	body, present, err := ReadOptional(filepath.Join(dir, "f"))
+	require.NoError(t, err)
+	assert.True(t, present)
+	assert.Equal(t, "x", string(body))
+
+	require.NoError(t, os.Symlink(filepath.Join(dir, "missing"), filepath.Join(dir, "dangling")))
+	_, _, err = ReadOptional(filepath.Join(dir, "dangling"))
+	require.Error(t, err, "a present but unreadable file is an error, not absent")
+}
+
+// Parse decodes the bytes it is given, never the files in dir: the
+// daemon parses the approved copies of a project's config files while
+// the working copies on disk may say something else.
+func TestParse_UsesGivenBytesNotFilesOnDisk(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "devm.yaml", "project:\n  name: on-disk\n")
+	writeFile(t, dir, "devm.sh", "disk_only() { true; }\n")
+
+	given := schema.ConfigFiles{
+		DevmYAML: []byte("project:\n  name: given\nenv:\n  FOO: given\n"),
+		MeYAML:   []byte("env:\n  BAR: me\n"),
+		DevmSH:   []byte("install() { true; }\n"),
+		DevmMeSH: []byte("extra() { true; }\n"),
+	}
+	cfg, err := Parse(dir, given)
+	require.NoError(t, err)
+	assert.Equal(t, "given", cfg.Project.Name)
+	assert.Equal(t, "given", cfg.Env["FOO"].Literal)
+	assert.Equal(t, "me", cfg.Env["BAR"].Literal)
+	assert.ElementsMatch(t, []string{"install", "extra"}, cfg.Functions)
+	// The config carries the bytes it was parsed from: what devm ships
+	// of devm.sh and devm.me.sh, and a template sourced from one of the
+	// four, come from these.
+	assert.Equal(t, given, cfg.Files)
+}
+
+func TestReadFiles_AbsentOptionalFilesAreNil(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "devm.yaml", "project:\n  name: p\n")
+	writeFile(t, dir, "devm.sh", "")
+
+	f, err := ReadFiles(dir)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("project:\n  name: p\n"), f.DevmYAML)
+	assert.Nil(t, f.MeYAML)
+	assert.NotNil(t, f.DevmSH, "an empty devm.sh is present, not absent")
+	assert.Nil(t, f.DevmMeSH)
+
+	_, err = ReadFiles(t.TempDir())
+	assert.ErrorIs(t, err, ErrNoConfig)
+}
+
+// A config file that is a live symlink is refused, never read through:
+// the guest can make one through the config sync and point it at any
+// file in the project folder.
+func TestReadOptional_RefusesAnythingButARegularFile(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".env"), []byte("API_KEY=secret\n"), 0o600))
+	require.NoError(t, os.Symlink(".env", filepath.Join(dir, "link")))
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "dir"), 0o755))
+	require.NoError(t, syscall.Mkfifo(filepath.Join(dir, "fifo"), 0o600))
+
+	for name, kind := range map[string]string{"link": "is a symlink", "dir": "is a directory", "fifo": "is not a regular file"} {
+		t.Run(name, func(t *testing.T) {
+			body, present, err := ReadOptional(filepath.Join(dir, name))
+			var nr *NotRegularFileError
+			require.ErrorAs(t, err, &nr)
+			assert.Contains(t, err.Error(), kind)
+			assert.False(t, present)
+			assert.Nil(t, body)
+		})
+	}
+}
+
+func TestLoad_RefusesASymlinkedConfigFile(t *testing.T) {
+	for _, name := range []string{"devm.yaml", "devm.me.yaml", "devm.sh", "devm.me.sh"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "real"), []byte("project:\n  name: p\n"), 0o644))
+			if name != "devm.yaml" {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "devm.yaml"), []byte("project:\n  name: p\n"), 0o644))
+			}
+			require.NoError(t, os.Symlink("real", filepath.Join(dir, name)))
+			_, err := ReadFiles(dir)
+			var nr *NotRegularFileError
+			require.ErrorAs(t, err, &nr)
+			assert.Contains(t, err.Error(), name)
+		})
+	}
+}
+
+// A config file over the cap is refused, like a non-regular one; one at
+// the cap is read.
+func TestReadOptional_RefusesAFileOverTheCap(t *testing.T) {
+	dir := t.TempDir()
+	at := filepath.Join(dir, "at")
+	require.NoError(t, os.WriteFile(at, make([]byte, MaxConfigFileBytes), 0o644))
+	body, present, err := ReadOptional(at)
+	require.NoError(t, err)
+	assert.True(t, present)
+	assert.Len(t, body, MaxConfigFileBytes)
+
+	over := filepath.Join(dir, "over")
+	require.NoError(t, os.WriteFile(over, make([]byte, MaxConfigFileBytes+1), 0o644))
+	_, _, err = ReadOptional(over)
+	var tooLarge *ConfigFileTooLargeError
+	require.ErrorAs(t, err, &tooLarge)
+	assert.ErrorIs(t, err, ErrRefusedConfigFile)
+}
+
+func TestNotRegularFileError_IsARefusal(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.Symlink("x", filepath.Join(dir, "l")))
+	_, _, err := ReadOptional(filepath.Join(dir, "l"))
+	assert.ErrorIs(t, err, ErrRefusedConfigFile)
 }

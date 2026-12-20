@@ -4,8 +4,7 @@ Consolidated smoke test for the bundle refactor:
   - After `devm start`, /opt/devm/ has scripts/ (with-devm-env,
     install-templates.sh) and install.sh with expected modes.
   - /usr/local/bin/with-devm-env is a symlink into /opt/devm/scripts/.
-  - The workspace has a `.vm` symlink into the primary volume's Mac-side
-    storage (not a `.devm/` directory materialized in-place).
+  - No `.devm/` directory is materialized in the workspace.
   - `devm exec` works and cfg-declared env vars are visible via the
     wrapper (which sources /etc/environment).
 """
@@ -24,6 +23,7 @@ def test_devm_bundle_layout(workspace, devm):
         env={"BUNDLE_TEST": "hello"},
     )
 
+    devm.approve()
     start = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path),
@@ -53,13 +53,7 @@ def test_devm_bundle_layout(workspace, devm):
     assert readlink.returncode == 0
     assert readlink.stdout.decode().strip() == "/opt/devm/scripts/with-devm-env"
 
-    # ---- Workspace has a .vm symlink into the primary volume, not .devm/ ----
-    vm_link = workspace.path / ".vm"
-    assert vm_link.is_symlink(), ".vm symlink must be present in the workspace"
-    assert vm_link.readlink() == workspace.volume_path(), (
-        f".vm symlink target mismatch: got {vm_link.readlink()}, "
-        f"expected {workspace.volume_path()}"
-    )
+    # ---- Workspace has no .devm/ ----
     assert not (workspace.path / ".devm").exists(), (
         f".devm/ should not be created in the workspace; found: "
         f"{list((workspace.path / '.devm').iterdir()) if (workspace.path / '.devm').exists() else 'N/A'}"

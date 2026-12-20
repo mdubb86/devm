@@ -11,12 +11,15 @@ import (
 )
 
 // PtermReporter renders a single-line spinner that replaces in place,
-// with ✓/✗ checkmarks on step completion. Uses pterm under the hood.
+// with ✓/✗ checkmarks on step completion. Uses pterm for colours and
+// the finished rows' prefixes.
 type PtermReporter struct {
 	out io.Writer
+	// spinnerOut is where the spinner renders: os.Stdout (see Clear).
+	spinnerOut io.Writer
 
 	mu       sync.Mutex
-	spinner  *pterm.SpinnerPrinter
+	spinner  *spinner
 	curLabel string    // label of the active spinner (for finalize)
 	curStart time.Time // when the active spinner began
 	total    int       // total counted steps (set via SetTotal)
@@ -24,7 +27,7 @@ type PtermReporter struct {
 }
 
 func newPtermReporter(out io.Writer) *PtermReporter {
-	return &PtermReporter{out: out}
+	return &PtermReporter{out: out, spinnerOut: os.Stdout}
 }
 
 // Prefix text is the bare glyph — no leading space. pterm's
@@ -49,38 +52,25 @@ var (
 			Text:  "✗",
 		},
 	}
+	// leftPrefix is a blank glyph: a row Leave ends, neither done nor
+	// failed, still lines up with the others.
+	leftPrefix = pterm.PrefixPrinter{
+		MessageStyle: pterm.NewStyle(pterm.FgDefault),
+		Prefix:       pterm.Prefix{Style: pterm.NewStyle(pterm.FgDefault), Text: " "},
+	}
 )
 
 // One leading + one trailing space per spinner frame so BOTH the
 // glyph column AND the message column line up with what pterm's
-// PrefixPrinter emits on finalized rows.
+// PrefixPrinter emits on finished rows:
 //
-// Pterm internals (verified against pterm@v0.12.83):
+//	PrefixPrinter.Sprint → " " + glyph + " " + " " + message
+//	                       = " ✓  message"   (glyph col 2, msg col 5)
+//	spinner frame        → " ⠋ " + " " + message
+//	                       = " ⠋  message"   (glyph col 2, msg col 5)
 //
-//	PrefixPrinter.Sprint   → " " + text + " " + " " + message
-//	                         = " ✓  message"   (glyph col 2, msg col 5)
-//	SpinnerPrinter render  → seq + " " + message
-//
-// With seq " ⠋ ", spinner renders " ⠋ " + " " + message
-//
-//	= " ⠋  message"  (glyph col 2, msg col 5).
-//
-// Exact match: both glyph and message sit at the same column on every
-// row, so the running ⠋ doesn't visually jump as it resolves to ✓/✗.
+// so the running ⠋ doesn't visually jump as it resolves to ✓/✗.
 var spinnerSequence = []string{" ⠋ ", " ⠙ ", " ⠹ ", " ⠸ ", " ⠼ ", " ⠴ ", " ⠦ ", " ⠧ ", " ⠇ ", " ⠏ "}
-
-func newSpinner(text string) *pterm.SpinnerPrinter {
-	sp, _ := pterm.DefaultSpinner.
-		WithRemoveWhenDone(false).
-		WithShowTimer(true).
-		WithSequence(spinnerSequence...).
-		WithStyle(pterm.NewStyle(pterm.FgCyan)).
-		WithText(text).
-		Start()
-	sp.SuccessPrinter = &successPrefix
-	sp.FailPrinter = &failPrefix
-	return sp
-}
 
 // finalizeLocked resolves the active spinner as ✓ with elapsed time
 // (only for steps that took >= 1s — sub-second times are noise).
@@ -93,7 +83,7 @@ func (r *PtermReporter) finalizeLocked() {
 	if elapsed >= time.Second {
 		final += " " + pterm.FgGray.Sprintf("(%s)", formatElapsed(elapsed))
 	}
-	r.spinner.Success(final)
+	r.spinner.resolve(successPrefix, final)
 	r.spinner = nil
 }
 
@@ -102,7 +92,7 @@ func (r *PtermReporter) startSpinnerLocked(label string) {
 	r.finalizeLocked()
 	r.curLabel = label
 	r.curStart = time.Now()
-	r.spinner = newSpinner(label)
+	r.spinner = startSpinner(r.spinnerOut, label)
 }
 
 func (r *PtermReporter) Start(msg string) {
@@ -111,7 +101,7 @@ func (r *PtermReporter) Start(msg string) {
 	if r.spinner != nil {
 		// Already running — just update text. Timer keeps ticking.
 		r.curLabel = msg
-		r.spinner.UpdateText(msg)
+		r.spinner.setText(msg)
 		return
 	}
 	r.startSpinnerLocked(msg)
@@ -147,7 +137,18 @@ func (r *PtermReporter) Fail() {
 	if elapsed >= time.Second {
 		final += " " + pterm.FgGray.Sprintf("(%s)", formatElapsed(elapsed))
 	}
-	r.spinner.Fail(final)
+	r.spinner.resolve(failPrefix, final)
+	r.spinner = nil
+}
+
+// Leave ends the active spinner with its label and no mark.
+func (r *PtermReporter) Leave() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.spinner == nil {
+		return
+	}
+	r.spinner.resolve(leftPrefix, r.curLabel)
 	r.spinner = nil
 }
 
@@ -162,12 +163,6 @@ func (r *PtermReporter) Stop() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.finalizeLocked()
-	// Pterm's spinner goroutine may have a queued frame after
-	// Success() returns; the goroutine's tick interval is ~200ms,
-	// so 50ms wasn't enough. Without this drain, anything writing
-	// to the terminal immediately after Stop() (e.g., a sudo
-	// password prompt) lands on top of a stale spinner frame.
-	time.Sleep(250 * time.Millisecond)
 }
 
 // Clear emits ANSI escape codes to clear the visible terminal region
@@ -177,19 +172,12 @@ func (r *PtermReporter) Stop() {
 //	\033[H — cursor home
 //	\033[2J — erase entire display (visible region)
 //
-// Writes to os.Stdout (where pterm renders the spinner) rather than
-// os.Stderr — the kernel doesn't order writes across separate fds,
-// so emitting on the same stream pterm uses lets Go's stdout mutex
-// serialize Clear after any final spinner frame. A tiny drain sleep
-// gives pterm's goroutine a chance to flush its last queued tick
-// before we overwrite (without it, "⠋ ready (0s)" can land inline
-// with the next process's output — e.g. the shell prompt after a
-// PTY hand-off).
+// Writes to os.Stdout, where the spinner renders, rather than
+// os.Stderr: the kernel doesn't order writes across separate fds.
 func (r *PtermReporter) Clear() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.finalizeLocked()
-	time.Sleep(50 * time.Millisecond)
 	fmt.Fprint(os.Stdout, "\033[H\033[2J")
 }
 

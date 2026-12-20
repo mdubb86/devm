@@ -2,6 +2,7 @@ package schema
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -13,6 +14,34 @@ var reservedEnvKeys = map[string]struct{}{
 	"DEVM_SIDE": {},
 }
 
+// checkEnvKey refuses an env key, found in the block where names, that
+// is not a shell variable name: `devm run` and the guest write each key
+// into an export line, and service units into Environment=. A key devm
+// sets itself is refused too.
+func checkEnvKey(where, k string) error {
+	if !envKeyPattern.MatchString(k) {
+		return fmt.Errorf("%s: %q is not a valid variable name: use letters, digits and _, not starting with a digit", where, k)
+	}
+	if _, ok := reservedEnvKeys[k]; ok {
+		return fmt.Errorf("%s.%s is reserved by devm. Remove this key.", where, k)
+	}
+	return nil
+}
+
+// envKeyPattern is a shell variable name.
+var envKeyPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// sortedKeys lists m's keys sorted, so the first bad key or service
+// reported does not change from run to run.
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 // ResolveEnv validates the env maps, expands devm-owned variables in
 // values, and injects the system-vars set (WORKSPACE, DEVM_SIDE).
 // It mutates cfg in place. On error, cfg is left untouched (no injection).
@@ -21,19 +50,19 @@ var reservedEnvKeys = map[string]struct{}{
 //     under cfg.Env and cfg.Services[*].Env.
 //   - $$ → literal $.
 //   - Any other $VAR or ${VAR} reference is an error.
-//   - Any reserved key (WORKSPACE, DEVM_SIDE) in cfg.Env or any
-//     service env is an error.
+//   - Any key that is not a shell variable name, or is reserved
+//     (WORKSPACE, DEVM_SIDE), in cfg.Env or any service env is an error.
 func ResolveEnv(cfg *Config, repoRoot string) error {
-	// Pre-validate reserved keys before mutation.
-	for k := range cfg.Env {
-		if _, ok := reservedEnvKeys[k]; ok {
-			return fmt.Errorf("env.%s is reserved by devm. Remove this key.", k)
+	// Pre-validate keys before mutation.
+	for _, k := range sortedKeys(cfg.Env) {
+		if err := checkEnvKey("env", k); err != nil {
+			return err
 		}
 	}
-	for svcName, svc := range cfg.Services.Entries {
-		for k := range svc.Env {
-			if _, ok := reservedEnvKeys[k]; ok {
-				return fmt.Errorf("services.%s.env.%s is reserved by devm. Remove this key.", svcName, k)
+	for _, svcName := range sortedKeys(cfg.Services.Entries) {
+		for _, k := range sortedKeys(cfg.Services.Entries[svcName].Env) {
+			if err := checkEnvKey("services."+svcName+".env", k); err != nil {
+				return err
 			}
 		}
 	}

@@ -5,12 +5,11 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strconv"
 	"testing"
 	"time"
 )
 
-func TestSSHAgentBridgeMain_SplicesBytes(t *testing.T) {
+func TestSSHAgentBridge_SplicesBytes(t *testing.T) {
 	// Fake Mac bridge: echoes everything.
 	macLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -30,38 +29,24 @@ func TestSSHAgentBridgeMain_SplicesBytes(t *testing.T) {
 	// os.MkdirTemp (not t.TempDir()) keeps the UDS path short enough to
 	// stay under macOS's ~104-byte sun_path limit; t.TempDir() embeds the
 	// test name and overruns it.
-	sockDir, err := os.MkdirTemp("", "gdevm-agent-")
+	sockDir, err := os.MkdirTemp("", "devm-agent-")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
 	sock := filepath.Join(sockDir, "ssh-agent.sock")
 
-	// Start the subcommand in-process in a goroutine.
-	done := make(chan int, 1)
-	go func() {
-		done <- sshAgentBridgeMain([]string{
-			"--sock", sock,
-			"--mac-host", "127.0.0.1",
-			"--mac-port", intToStr(macPort),
-		})
-	}()
-	defer func() {
-		_ = os.Remove(sock)
-	}()
-
-	// Wait for socket to appear.
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(sock); err == nil {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	ln, err := listenAgentSock(sock)
+	if err != nil {
+		t.Fatal(err)
 	}
+	done := make(chan struct{})
+	go func() { serveAgentBridge(ln, "127.0.0.1", macPort); close(done) }()
+	t.Cleanup(func() { ln.Close(); <-done })
 
 	fi, err := os.Stat(sock)
 	if err != nil {
-		t.Fatalf("socket never appeared: %v", err)
+		t.Fatal(err)
 	}
 	if fi.Mode().Perm() != 0o600 {
 		t.Fatalf("socket mode %o, want 0600", fi.Mode().Perm())
@@ -86,6 +71,38 @@ func TestSSHAgentBridgeMain_SplicesBytes(t *testing.T) {
 	}
 }
 
-func intToStr(n int) string {
-	return strconv.Itoa(n)
+func TestParseAgentBridgeFlags(t *testing.T) {
+	got, err := parseAgentBridgeFlags([]string{"--sock", "/s.sock", "--mac-host", "10.0.0.1", "--mac-port", "2222"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := agentBridgeFlags{sockPath: "/s.sock", macHost: "10.0.0.1", macPort: 2222}
+	if got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+
+	got, err = parseAgentBridgeFlags([]string{"--mac-host", "10.0.0.1", "--mac-port", "2222"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.sockPath != "/run/devm/ssh-agent.sock" {
+		t.Fatalf("default sock = %q", got.sockPath)
+	}
+
+	for _, args := range [][]string{
+		{"--mac-port", "2222"},
+		{"--mac-host", "10.0.0.1"},
+		{"--mac-host", "10.0.0.1", "--mac-port", "nope"},
+		{"--bogus"},
+	} {
+		if _, err := parseAgentBridgeFlags(args); err == nil {
+			t.Fatalf("%v: want an error", args)
+		}
+	}
+}
+
+func TestSSHAgentBridgeMain_MissingFlagsExit2(t *testing.T) {
+	if rc := sshAgentBridgeMain([]string{"--mac-host", "10.0.0.1"}); rc != 2 {
+		t.Fatalf("rc = %d, want 2", rc)
+	}
 }

@@ -86,7 +86,7 @@ You may bind one secret across multiple hosts by listing it in multiple allow en
 
 ## Repo secrets
 
-`repos.<name>.secret` is auto-scoped to that entry's repo URL host — no `network.allow` entry required for git-clone auth. Devm derives the host from `repos.<name>.url` (or from the Mac cwd's `git remote get-url origin` when `url` is omitted, i.e. the primary), adds it to iron-proxy's substitution rule for that project, and folds it into the effective allowlist so clone traffic isn't rejected.
+`repos.<name>.secret` is auto-scoped to that entry's repo URL host — no `network.allow` entry required for git-clone auth. Devm derives the host from `repos.<name>.url` (or, when `url` is omitted, i.e. the primary, from the Mac cwd's `git remote get-url origin` as it was when `devm approve` last ran — a later change to that origin must be approved again, and `devm reconcile` then applies it to a running sandbox), adds it to iron-proxy's substitution rule for that project, and folds it into the effective allowlist so clone traffic isn't rejected.
 
 ---
 

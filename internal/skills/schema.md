@@ -17,27 +17,29 @@ description: devm.yaml schema reference — every top-level field, type, and buc
 | `services` | map[string]Service | varies | Named service definitions; bucket depends on which sub-field changes (see Services section). |
 | `packages` | []string | live | Apt packages. A running VM converges under the project's current `network.allow` — the Debian mirrors need to be reachable; a stopped VM converges during the next boot's provisioning window. |
 | `volumes` | map[string]Volume | live | Per-project named persistent stores. Key = volume name; value is either a bare guest path string or a `{path, label, ignore}` mapping. Data lives on the Mac side under `~/Library/Application Support/devm/<projectID>/<label>/` and survives `devm teardown`. See the `volumes` section below. |
-| `repos` | map[string]RepoConfig | varies | Declares the project's git repos to hydrate via `git clone` at cold-start, keyed by an arbitrary schema id. Exactly one entry is the primary workspace repo. `url`/`secret` are **restart-VM** (iron-proxy clones at boot using these); every other field is **live** (mutagen-session-only). Optional — omit for utility VMs with no repo. See the `repos` section below. |
+| `repos` | map[string]RepoConfig | varies | Declares the project's git repos to hydrate via `git clone` at cold-start, keyed by an arbitrary schema id. Exactly one entry is the primary workspace repo. `url`/`secret` are **restart-VM** (iron-proxy clones at boot using these; a repo already in the guest keeps its work: when `url` changes, the next start sets its `origin` to the new `url`, and otherwise leaves `origin` as you set it; a new or recreated sandbox, or a repo added since the last start, always gets `origin` set to `url`, including on a checkout restored from the kept Mac mirror); every other field is **live** (mutagen-session-only). Optional — omit for utility VMs with no repo. See the `repos` section below. |
 | `path` | []string | live | Directories prepended to `$PATH` inside the VM. |
 | `disk` | string | recreate | Override the guest's virtual disk size in GB (e.g. `"64GB"`). Defaults to 32 (baked into devm-base). tart's disk resize is grow-only, so values below 32 GB are rejected. |
-| `memory` | string | restart | Override the VM's RAM, e.g. `"8G"`, `"16G"`. Unset uses the base image default. Requires a G/GB suffix; the magnitude must be a positive integer. Removing this field from devm.yaml does not revert the running VM's tart config; the previously-set value persists across reconcile-restarts. Use `devm teardown` to fully reset to the base image default. Not overridable in `devm.me.yaml`. |
-| `cpu` | int | restart | Override the VM's virtual CPU count. Unset uses the base image default. Must be a positive integer. Removing this field from devm.yaml does not revert the running VM's tart config; the previously-set value persists across reconcile-restarts. Use `devm teardown` to fully reset to the base image default. Not overridable in `devm.me.yaml`. |
+| `memory` | string | restart | Override the VM's RAM, e.g. `"8G"`, `"16G"`. Unset is devm's default: 4096 MB, the same for every VM. Requires a G/GB suffix; the magnitude must be a positive integer. Removing it resets the VM to the default on the next restart. Not overridable in `devm.me.yaml`. |
+| `cpu` | int | restart | Override the VM's virtual CPU count. Unset is devm's default: 4 CPUs, the same for every VM. Must be a positive integer. Removing it resets the VM to the default on the next restart. Not overridable in `devm.me.yaml`. |
 | `swap` | string | restart | Override the guest's swap size as an absolute (`"16G"`) or a percent of RAM (`"30%"`). Unset defaults to 50% of RAM. Validated at load time via the shared size/percent parser. |
-| `snapshots` | map[string]Snapshot | restart | Declared hook-driven captures of in-guest data to compressed Mac-side archives. Each entry pairs with `backup_<name>` / `restore_<name>` functions in `devm.sh`. Adding, removing, or changing an entry requires `devm stop && devm start`. See the `snapshots` section below. |
+| `snapshots` | map[string]Snapshot | restart | Declared hook-driven captures of in-guest data to compressed Mac-side archives. Each entry pairs with `backup_<name>` / `restore_<name>` functions in `devm.sh`. Adding, removing, or changing an entry is a restart change, applied by `devm reconcile` on approval. See the `snapshots` section below. |
 | `cron` | map[string]string | live | Scheduled runs of `devm.sh` functions: key is the function name, value is a five-field cron expression. Entries merge with `devm.me.yaml` per key. Changes apply on `devm reconcile`. See the `cron` section below. |
-| `guest` | object | live | Gates the requests `gdevm` (the guest-side dispatcher) may send to the daemon. Sub-fields `propose` and `passthrough` are booleans defaulting to `true`; set to `false` to refuse the corresponding request class with 403. Project-wide by design — not overridable in `devm.me.yaml`. |
+| `guest` | object | live | Gates the requests the guest's `devm` may send to the daemon. Sub-fields `propose` and `passthrough` are booleans defaulting to `true`; set to `false` to refuse the corresponding request class with 403. A change takes effect once approved and applied by `devm reconcile` or `devm start`. Project-wide by design — not overridable in `devm.me.yaml`. |
 | `mac_services` | []{name, port} | live | Mac loopback ports this VM may reach. Guest URL: `<name>.host.test:<port>`. Each `name` is a DNS label (used in the URL only); `port` is the authorization. Reserved ports 53/80/123/443 are refused at load. `host.test` is a reserved zone — no route hostname may fall under it. Project-wide trust; not overridable in `devm.me.yaml`. |
-| `peer_services` | []{project} | live | Cooperating devm projects this VM may reach by their native hostnames (`*.<project>.test`). Grants reach to every hostname the peer project declares. The peer's own TLS cert is presented (both VMs install the devm CA). Unknown or self peers are refused at load. Project-wide trust; not overridable in `devm.me.yaml`. |
+| `peer_services` | []{project} | live | Cooperating devm projects this VM may reach by their native hostnames (`*.<project>.test`). Grants reach to every hostname the peer project declares. The peer's own TLS cert is presented (both VMs trust the guest CA). Unknown or self peers are refused at load. Project-wide trust; not overridable in `devm.me.yaml`. |
 | `ssh` | []string | recreate | Mac ssh config aliases the guest may reach through a per-project SSH jump. Each alias is resolved via `ssh -G` on the Mac at apply time; `ProxyJump` chains are rejected (no multi-hop in v1). The guest's ssh client config ships with one `Host <alias>` block per entry and `PreferredAuthentications publickey` on every target. |
 
 ---
 
 ## `guest`
 
-Two booleans gating what the in-VM `gdevm` binary may ask the daemon to do:
+Two booleans gating what the in-VM `devm` binary may ask the daemon to do:
 
-- **`propose`**: `gdevm propose` records a devm.yaml / devm.sh (etc.) edit signal on the Mac side. Both fields default `true`. Set to `false` and the daemon refuses guest-source propose calls with 403; Mac-side `devm propose` is not affected.
-- **`passthrough`**: `gdevm passthrough <duration> --reason "..."` submits a request for a passthrough egress window awaiting Mac-side approval. Set to `false` and the daemon refuses with 403. Mac-side `devm passthrough open` is not affected — the host is always in control of its own egress.
+- **`propose`**: the guest's `devm propose` records a devm.yaml / devm.sh (etc.) edit signal on the Mac side. Both fields default `true`. Set to `false` and the daemon refuses guest-source propose calls with 403; Mac-side `devm propose` is not affected.
+- **`passthrough`**: the guest's `devm passthrough <duration> --reason "..."` submits a request for a passthrough egress window awaiting Mac-side approval. Set to `false` and the daemon refuses with 403. Mac-side `devm passthrough open` is not affected — the host is always in control of its own egress.
+- The daemon checks both gates against the config applied to the VM (while a start is provisioning, the config it is applying), never the working-copy `devm.yaml` (the guest can edit that through the config sync). A change takes effect after `devm approve` and then `devm reconcile` (or `devm start`); approving alone changes nothing.
+- Both gates fail closed: if the daemon has no readable applied config for the project, guest propose and passthrough requests are refused with 403 and the reason.
 
 Example:
 
@@ -55,7 +57,7 @@ Required. Identifies the project.
 
 | Field | Type | Required | Purpose |
 |---|---|---|---|
-| `name` | string | yes | Project name. Serves as both the devm-owned identity namespace (secrets, routes, state, iron-proxy, ssh keys) and the literal Tart VM instance name. Must contain no whitespace, `/`, `\`, or `..`. |
+| `name` | string | yes | Project name. Serves as both the devm-owned identity namespace (secrets, routes, state, iron-proxy, ssh keys) and the literal Tart VM instance name. At most 63 characters of letters, digits and `-`, starting and ending with a letter or digit (it names and labels the project's mutagen sessions). Fixed for the folder once it is approved or started there; renaming takes `devm teardown` first (see `devm skills get lifecycle`). |
 
 Validation: `name` is required.
 
@@ -165,7 +167,7 @@ and the VM is torn down.
 Every other function name is only called where something references it:
 
 - `repos.<name>.commands` — function names runnable against that repo
-  via `gdevm run <name>` from the guest shell.
+  via `devm run <name>` from the guest shell.
 - `services.<name>.exec` (string form) — the function backing that
   service's process; devm renders a wrapper unit that invokes it.
 - `cron.<name>` — the function that runs on that schedule.
@@ -175,6 +177,11 @@ Every other function name is only called where something references it:
 `devm.me.sh` is a per-machine override: same shape, sourced after
 `devm.sh` so its definitions win on name collision (last-source-wins),
 same pairing as `devm.me.yaml`.
+
+An approved edit to either file, or deleting `devm.me.sh`, is a **live**
+change: `devm reconcile` copies the approved files to the running VM,
+where the snapshot hooks read them. It does not re-run `install()` or
+`startup()`; see `devm skills get lifecycle` for when those run.
 
 ---
 
@@ -207,7 +214,7 @@ Named service definitions. Each key is the service name and its systemd unit nam
 | `direct` | bool | live | Treat this service as raw TCP end-to-end instead of HTTP-fronted: skips the daemon's ProxyServer hostname dispatch and its guest-origin listener. DNS still answers `hostname` with the project's `127.42.0.N` on the Mac (and `127.0.0.1` inside the VM), and the client connects directly — every service with `hostname` + `port` is exposed on softnet regardless of `direct`; this flag only controls how it's fronted. Use for non-HTTP protocols (Postgres, gRPC) a reverse proxy can't front. Requires `hostname`. Default `false`. |
 | `expose_host` | bool | live | Opt this service's `hostname` into devm's shared LAN dispatcher (host `0.0.0.0:42000`), so other devices on the LAN can reach it by hostname. Requires `hostname`. Independent of `direct`. Default `false`. |
 | `env` | map[string]EnvValue | live | Per-service environment variables (same `!secret` syntax as top-level `env`). |
-| `templates` | []Template | live | Files rendered from source scripts and written into the VM. Each has `source` (project-relative path), `output` (absolute path in VM), and optional `sudo` (default `false`; set `true` when `output` is under a root-owned dir like `/etc` so the installer escalates and the resulting file lands root-owned). |
+| `templates` | []Template | live | Files rendered from source scripts and written into the VM. Each has `source` (project-relative path), `output` (absolute path in VM), and optional `sudo` (default `false`; set `true` when `output` is under a root-owned dir like `/etc` so the installer escalates and the resulting file lands root-owned). A `source` that is `devm.yaml`, `devm.me.yaml`, `devm.sh` or `devm.me.sh` renders from the approved copy; one with those names in a subfolder is refused. A template may not call itself. |
 | `exec` | string or []string | live | The service's process. A single string names a `devm.sh`/`devm.me.sh` function to run (devm renders a wrapper unit that invokes it); a list is a literal argv (command + arguments) run directly. |
 | `workdir` | string | live | Working directory for the service process. |
 | `restart` | string | live | Restart policy: `no`, `on-failure`, or `always`. |
@@ -243,7 +250,7 @@ volumes:
 
 - **Name** (the map key): must match `[a-z0-9][a-z0-9._-]*`. Scoped to the project — different projects can reuse the same name without collision.
 - **Value**: either a bare guest path string, or a mapping with `path`, `label`, and `ignore`.
-  - **`path`**: required; absolute; no `..` traversal; can't overlap the workspace mount root.
+  - **`path`**: required; absolute; no `..` traversal; can't be `/home/devm` or above it, or a repo's clone (`/home/devm/<label>`) or inside one.
   - **`label`**: optional. Names the mutagen sync session for this volume. Defaults to the leaf directory name of `path` (e.g. `/home/devm/.cache/claude` → `claude`). Must be unique across every `repos` and `volumes` entry in the config — see label collision under the `repos` section below.
   - **`ignore`**: optional list of mutagen sync ignore patterns.
 
@@ -251,7 +258,7 @@ Storage lives Mac-side at `~/Library/Application Support/devm/<projectID>/<label
 
 Add / remove / retarget a volume ⇒ **live** bucket: mutagen sessions start/stop without a VM cycle.
 
-On first sync with existing content on one or both sides, devm's in-sync guard compares entry count, total size, and a hash of each side's sorted top-100 paths before handing anything to mutagen. Two empty sides, or two sides that already agree, proceed straight to sync. Sides that disagree are rejected rather than guessed at — clear the stale side and retry.
+On first sync, a path present on only one side is copied to the other and nothing is deleted, but a path present on both sides that differs would be overwritten in the guest by the Mac copy. devm's in-sync guard checks for exactly that before handing anything to mutagen, skipping the session's ignored paths: any path that differs in content, type, executable bit, or symlink target is rejected and named in the error (see [errors](errors.md)).
 
 Discovery: `devm volume ls` lists the current project's volumes with name, guest path, Mac path, and size. Deletion is manual (`rm -rf` at the Mac path), or `devm purge` for orphan cleanup of projects that no longer exist.
 
@@ -278,17 +285,17 @@ repos:
 
 | Field | Type | Required | Purpose |
 |---|---|---|---|
-| `url` | string | only for non-primary entries | Git clone URL. Omit only on the primary entry — its URL derives from `git remote get-url origin` in the Mac-side project directory. |
+| `url` | string | only for non-primary entries | Git clone URL. Omit only on the primary entry — its URL derives from `git remote get-url origin` in the Mac-side project directory, recorded by `devm approve`; a changed origin must be approved again, and is **live** (`devm reconcile` sets the guest checkout's `origin` and the secret's host). |
 | `secret` | string | yes | Names a devm secret-store entry; iron-proxy substitutes it into the clone's `Authorization` header. |
 | `label` | string | no | Names the mutagen sync session for this repo. Defaults to the bare clone name (`git@github.com:me/foo.git` → `foo`) when `url` is set, or to the Mac-side project directory's basename for the URL-omitted primary. |
 | `volume` | bool | no | When true, backs this repo with a devm-managed volume instead of a plain bind mount. Defaults `true` for the primary, `false` for secondaries. The primary cannot set `volume: false`. |
 | `primary` | bool | no | Marks this entry as the project's primary workspace repo. |
 | `ignore` | []string | no | Mutagen sync ignore patterns. |
-| `commands` | []string | no | Function names (from `devm.sh`/`devm.me.sh`) runnable against this repo via `gdevm run <name>`. |
+| `commands` | []string | no | Function names (from `devm.sh`/`devm.me.sh`) runnable against this repo via `devm run <name>`. |
 
 ##### `commands:` (optional)
 
-A list of function names, defined in the project's `devm.sh` (or `devm.me.sh`), runnable against this repo via `gdevm run <name>` from the guest. Names must match `/^[a-z][a-z0-9-]*$/`. Uniqueness is per-repo; two repos can both list a `test` function — the guest-side `gdevm run <name>` dispatcher picks the right one from `$PWD`.
+A list of function names, defined in the project's `devm.sh` (or `devm.me.sh`), runnable against this repo via `devm run <name>` from the guest. Names must match `/^[a-z][a-z0-9-]*$/`. Uniqueness is per-repo; two repos can both list a `test` function — the guest-side `devm run <name>` dispatcher picks the right one from `$PWD`.
 
 Example:
 
@@ -309,7 +316,9 @@ repos:
 Zero or multiple explicit `primary: true` entries, or zero or multiple `url`-omitted entries, is a validation error at load time. Non-primary entries must always declare `url:` explicitly.
 
 **Validation**:
-- **Label collisions**: every `repos` and `volumes` entry resolves to a label (explicit `label:`, or its derived default). Two entries — repo-repo, repo-volume, or volume-volume — resolving to the same label is rejected; set an explicit `label:` on one to disambiguate.
+- **Label collisions**: every `repos` and `volumes` entry resolves to a label (explicit `label:`, or its derived default). Two entries — repo-repo, repo-volume, or volume-volume — resolving to the same label, ignoring case, is rejected; set an explicit `label:` on one to disambiguate.
+- **Label grammar**: a label, derived or explicit, is at most 63 characters of letters, digits and `-`, starting and ending with a letter or digit: it names and labels the entry's mutagen session. A derived label outside that grammar asks for an explicit `label:`.
+- **Reserved labels**: `approved-snapshot` and `snapshots` name devm's own data in the project's directory, and `config-sync` is the session that syncs the project's config files. All three are refused as labels, derived or explicit, in any case; set a different `label:`.
 - **Reserved project names**: `project.name` may not collide with a devm-internal storage directory name (`bin`, `state`, `iron-proxy`, `mutagen`, `volumes`) — repo and volume storage lives under the project's own directory, and a name collision would shadow devm's internals.
 
 ---
@@ -318,7 +327,7 @@ Zero or multiple explicit `primary: true` entries, or zero or multiple `url`-omi
 
 `map[string]Snapshot` — bucket: **restart**.
 
-Declared captures of in-guest data to compressed Mac-side archives. Each entry runs in one of two mutually exclusive modes:
+Declared captures of in-guest data to compressed Mac-side archives. An entry name starts with a letter or digit and contains only letters, digits, `.`, `_` and `-`; two names that differ only in case are refused. The snapshot commands use the config applied to the VM, never the working-copy `devm.yaml`: while a `devm start` is provisioning, the config it is applying (so `install()` can restore), otherwise the one the last successful start applied. An entry is usable once the restart that applies it has started. Each entry runs in one of two mutually exclusive modes:
 
 - **Path mode** — set `path:` to a guest-side filesystem path and devm captures the files under it directly. Optional `pre_backup_<name>` / `post_backup_<name>` / `pre_restore_<name>` / `post_restore_<name>` hooks in `devm.sh` wrap the copy.
 - **Stream mode** — leave `path:` unset and devm pipes `backup_<name>`'s stdout into the archive and feeds `restore_<name>`'s stdin on the way back. Both hooks are required.
@@ -382,9 +391,9 @@ restore_buildkit() { sudo tar x -C /var/lib/buildkit; }
 
 **Cron scheduling.** Cron expressions are translated to a systemd `OnCalendar` timer installed in the guest. Five-field cron only; macros (`@hourly`, `@daily`, `@reboot`, …) are rejected.
 
-**Lifecycle semantics.** On `devm stop` and `devm teardown`, entries with `on_stop: true` or `on_teardown: true` are captured serially in declaration order before the stop/teardown runs. Failures are collected — the remaining opted-in entries still run — and any failure aborts the stop/teardown. Pass `--skip-snapshot` on `devm stop` / `devm teardown` to skip the whole lifecycle pass.
+**Lifecycle semantics.** On `devm stop` and `devm teardown`, entries with `on_stop: true` or `on_teardown: true` in the config applied to the sandbox (not the working copy) are captured serially in declaration order before the stop/teardown runs. Failures are collected — the remaining opted-in entries still run — and any failure aborts the stop/teardown. Pass `--skip-snapshot` on `devm stop` / `devm teardown` to skip the whole lifecycle pass.
 
-**CLI.** `devm snapshot create|list|restore|prune|show <name>` from the Mac; `gdevm snapshot ...` from inside the guest.
+**CLI.** `devm snapshot create|list|restore|prune|show <name>` from the Mac; the same `devm snapshot ...` from inside the guest.
 
 ---
 
@@ -396,7 +405,7 @@ Runs `devm.sh` (or `devm.me.sh`) functions on a schedule inside the guest. Each 
 
 ```yaml
 cron:
-  sync-gdevm-docs: "0 * * * *"
+  sync-devm-docs: "0 * * * *"
   prune-cache: "30 3 * * *"
 ```
 
@@ -425,7 +434,7 @@ Accepted for YAML compatibility; has no active fields. Tart VM images are config
 
 ## See also
 
-- `devm skills get devm` — `gdevm pop <path>` for opening a guest file on the Mac side from inside the VM.
+- `devm skills get devm` — `devm pop <path>` for opening a guest file on the Mac side from inside the VM.
 - `devm skills get lifecycle` — how `devm reconcile` applies each bucket.
 
 ---
@@ -434,9 +443,9 @@ Accepted for YAML compatibility; has no active fields. Tart VM images are config
 
 **live** — Devm applies the change without stopping the VM or ending active sessions. Env, path, template, and package changes are applied directly inside the guest. `volumes:` and most of `repos:` (every field except `url`/`secret`) start, stop, or retarget a mutagen sync session without a VM cycle. Network (`allow`) and secret changes are applied by regenerating iron-proxy's config and respawning it — no VM restart, no prompt.
 
-**restart** — VM stop + cold start, no teardown/data-loss. `devm reconcile` reports it as a distinct category from recreate, and the fix is `devm stop` + `devm start`. Sits here: `memory`/`cpu`/`swap` overrides, `docker.buildCache`, `snapshots:` entries, and `repos.<name>.url`/`repos.<name>.secret` (iron-proxy clones the repo at VM boot using these values). `devm.sh`/`devm.me.sh` edits (including `install()`/`startup()` bodies) aren't diffed by reconcile — see `devm skills get lifecycle` for how those actually propagate.
+**restart** — VM stop + cold start, no teardown/data-loss. `devm reconcile` reports it as a distinct category from recreate and, on approval, stops and cold-starts the VM itself (see `devm skills get lifecycle`). Sits here: `memory`/`cpu`/`swap` overrides, `docker.buildCache`, `snapshots:` entries, and `repos.<name>.url`/`repos.<name>.secret` (iron-proxy clones the repo at VM boot using these values), plus adding, removing or changing the primary repo (any field) and moving `primary:` to another repo (the primary is the guest workspace, `$WORKSPACE`). `devm.sh`/`devm.me.sh` edits are live, not restart: reconcile copies the approved files to the VM without re-running `install()`/`startup()` — see `devm skills get lifecycle`.
 
-**recreate** — the VM must be fully deleted and recreated. `devm reconcile` prints the pending changes; a subsequent `devm start` performs the teardown and cold start. Fields in this bucket are baked in at VM creation time and cannot be patched onto a running VM: `base_image`, `project` identity fields, the `docker.enabled` toggle, and `disk` size.
+**recreate** — the VM must be fully deleted and recreated. `devm reconcile` prints the pending changes and, on approval, tears the VM down and cold-starts a fresh one itself (see `devm skills get lifecycle`). Fields in this bucket are baked in at VM creation time and cannot be patched onto a running VM: `base_image`, `project` identity fields, the `docker.enabled` toggle, and `disk` size.
 
 ---
 

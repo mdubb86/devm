@@ -1,0 +1,12 @@
+{
+  "rendered": true,
+  "sandbox_state": "running",
+  "applied": [
+    {
+      "kind": "template_change",
+      "service": "web",
+      "old": "x"
+    }
+  ],
+  "next_action": "applied"
+}

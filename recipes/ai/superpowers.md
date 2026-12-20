@@ -55,7 +55,7 @@ The github entries are scoped to the `obra` owner — installing plugins
 from other marketplaces/owners needs their own `github.com/<owner>/*`
 (+ codeload/raw) entries.
 
-After adding these, run `devm reconcile` and then `devm route vm`.
+After adding these, run `devm reconcile`.
 
 **Prereq**: the Claude Code CLI must be installed. Use `tool/ai/claude`
 (the `claude` recipe) first; the plugin install steps here call `claude
@@ -126,7 +126,7 @@ Security note).
 - **User-scope install**: lands in `~/.claude/plugins/cache/…` — available
   across every project on the machine. `install()` runs once per VM
   lifetime; `claude plugin marketplace add` is idempotent.
-- **Why `0.0.0.0`**: `devm route vm` dials the service port over softnet
+- **Why `0.0.0.0`**: devm's proxy dials the service port over softnet
   → the guest's primary interface, not loopback. A `127.0.0.1` bind is
   invisible from the Mac.
 - **Security**: the bind is reachable only over the private Mac↔VM
@@ -141,7 +141,7 @@ Security note).
 |---|---|
 | startup JSON `"host":"127.0.0.1"` or `":5180"` in url | edit reverted by a plugin upgrade → re-run the sed block (verify prints a 0) |
 | `Permission denied` launching `start-server.sh` | `sed -i` stripped exec bit → `chmod 755 "$D/start-server.sh"` |
-| hostname resolves but page is blank HTTP 200 | Caddy has no route — `services:` entry missing or `devm reconcile` / `devm route vm` not run |
+| hostname resolves but page is blank HTTP 200 | Caddy has no route — `services:` entry missing or `devm reconcile` not run |
 | page loads but "Companion paused", clicks never arrive | WS rejected. https path → edits 3+4 not applied; http path → origin/host mismatch. Re-run edits; confirm page scheme matches how you opened it |
 | `no service listening at 127.42.0.N:5180` | server bound loopback (see 0.0.0.0 note) or not running |
 

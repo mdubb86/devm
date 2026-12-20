@@ -1,10 +1,10 @@
 """89: `startup:` runs on EVERY boot, under passthrough mode, and iron-proxy
 enforcement is still applied afterward.
 
-`startup:` now sees a hydrated workspace: mutagen sync brings the
-primary repo's Mac-side content into the guest before `startup:` runs,
-so a `startup:` command can rely on files that only exist on the Mac
-side pre-boot.
+`startup:` sees a hydrated workspace: the primary repo is cloned and
+synced into the guest before `startup:` runs, and a file added only on
+the Mac side while the VM is stopped reaches the guest before the next
+boot's `startup:`, so a `startup:` command can rely on both.
 
 Contrast with `install:` (test_88): `install:` is first-boot-only and
 gated by /var/lib/devm/provisioned. `startup:` has no such gate — it's
@@ -19,7 +19,7 @@ project:
      across a restart.
   2. Passthrough mode during `startup:`: one of the startup commands curls
      a host (example.com) deliberately NOT on `network.allow` (which
-     allows only api.github.com — an empty allow list means allow-all
+     allows api.github.com and github.com — an empty allow list means allow-all
      at the iron-proxy layer, so a real host must be listed for the
      block below to bite). It must succeed, proving `startup:` ran
      under passthrough mode, not enforcement.
@@ -69,17 +69,22 @@ STARTUP_FETCH_FILE = "/home/devm/.startup-fetch"
 SVC_FETCH_FILE = "/home/devm/.svc-fetch"
 
 # A real public host deliberately NOT on network.allow (which allows
-# only api.github.com below). iron-proxy blocks non-allow-listed hosts
+# api.github.com and github.com below). iron-proxy blocks non-allow-listed hosts
 # only when the allow list is non-empty (empty = allow-all), matching
 # test_43/test_83's pattern of allow-listing one host and curling a
 # different one.
 NON_ALLOWLISTED_HOST = "https://example.com"
 
-# Written into the primary repo's Mac mirror BEFORE `devm start` (below),
-# proving a `startup:` command can see content that only ever existed on
-# the Mac side pre-boot -- mutagen sync must hydrate the guest before
-# startup: runs.
+# Touched by startup() when the primary repo's README is already in the
+# guest -- the repo must be hydrated before startup: runs.
 HYDRATION_MARKER_FILE = "/home/devm/.startup-saw-hydration"
+
+# Touched by startup() when it sees MAC_ONLY_FILE, a file written only
+# into the primary repo's Mac mirror while the VM is stopped (an
+# untracked file in the checkout, so the repo check still passes). The
+# sync must carry it into the guest before the restart's startup: runs.
+MAC_ONLY_FILE = "mac-seeded-file"
+MAC_ONLY_MARKER_FILE = "/home/devm/.startup-saw-mac-only-file"
 
 
 @pytest.mark.slow
@@ -87,17 +92,10 @@ HYDRATION_MARKER_FILE = "/home/devm/.startup-saw-hydration"
 def test_startup_runs_every_boot_open_egress_enforced_after(workspace, devm, sandbox_name):
     label = workspace.bare_repo_label()
 
-    # Pre-seed a file into the primary repo's Mac-side mirror before the
-    # project has ever started. mutagen syncs it into the guest alongside
-    # the initial clone, so `startup:` seeing it (via `test -f`) proves
-    # hydration completed before `startup:` ran.
-    mirror = mirror_path(workspace.vm_name, label)
-    mirror.mkdir(parents=True, exist_ok=True)
-    (mirror / "mac-seeded-file").write_text("seeded\n")
-
+    # The default repo stays: startup() looks for its README. github.com
+    # is allowed for its clone.
     workspace.write_devmyaml(
-        no_repo=True,
-        network={"allow": ["api.github.com"]},
+        network={"allow": ["api.github.com", "github.com"]},
         services={
             "probe": {
                 "exec": [
@@ -115,7 +113,8 @@ def test_startup_runs_every_boot_open_egress_enforced_after(workspace, devm, san
         "startup() {\n"
         f"  echo run >> {COUNT_FILE}\n"
         f"  curl -sf -m 10 {NON_ALLOWLISTED_HOST} -o {STARTUP_FETCH_FILE} || true\n"
-        f"  test -f /home/devm/{label}/mac-seeded-file && touch {HYDRATION_MARKER_FILE}\n"
+        f"  test -f /home/devm/{label}/README && touch {HYDRATION_MARKER_FILE}\n"
+        f"  if test -f /home/devm/{label}/{MAC_ONLY_FILE}; then touch {MAC_ONLY_MARKER_FILE}; fi\n"
         "}\n"
     )
 
@@ -134,6 +133,7 @@ def test_startup_runs_every_boot_open_egress_enforced_after(workspace, devm, san
         return int(r.stdout.decode().strip() or "0")
 
     # ---- Cold-start. ----
+    devm.approve()
     shell = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=480,
@@ -153,18 +153,16 @@ def test_startup_runs_every_boot_open_egress_enforced_after(workspace, devm, san
         "open egress, before enforcement locks the guest down"
     )
 
-    # ---- Assertion 2b: startup: sees a hydrated workspace — the file
-    # ---- pre-seeded into the primary repo's Mac mirror (before `devm
-    # ---- start` ever ran) was synced into the guest before startup:'s
+    # ---- Assertion 2b: startup: sees a hydrated workspace — the
+    # ---- primary repo's README was in the guest when startup:'s
     # ---- `test -f` check ran. ----
     hydration_probe = devm_exec_with_retry(
         devm.path, ["test", "-f", HYDRATION_MARKER_FILE],
         cwd=str(workspace.path), timeout=30,
     )
     assert hydration_probe.returncode == 0, (
-        f"startup: did not see the Mac-seeded file at "
-        f"/home/devm/{label}/mac-seeded-file — the workspace should be "
-        "hydrated via mutagen sync before startup: runs"
+        f"startup: did not see /home/devm/{label}/README — the "
+        "workspace should be hydrated before startup: runs"
     )
 
     # ---- Assertion 3: enforcement intact after boot — the exec:
@@ -197,7 +195,16 @@ def test_startup_runs_every_boot_open_egress_enforced_after(workspace, devm, san
     # ---- Every boot, part 2: devm stop + devm shell restart bumps the
     # ---- counter to 2 — startup: re-ran, unlike install: (test_88),
     # ---- which stays at 1 across a restart. ----
+    assert devm_exec_with_retry(
+        devm.path, ["test", "-e", MAC_ONLY_MARKER_FILE],
+        cwd=str(workspace.path), timeout=30,
+    ).returncode != 0, "the Mac-only file is not written yet; startup: cannot have seen it"
+
     stop_and_wait_stopped(devm, sandbox_name)
+    # Mac-only content, added while the VM is stopped.
+    mirror = mirror_path(workspace.vm_name, label)
+    assert (mirror / ".git").is_dir(), f"no checkout in the Mac mirror at {mirror}"
+    (mirror / MAC_ONLY_FILE).write_text("seeded\n")
     reshell = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=300,
@@ -205,3 +212,15 @@ def test_startup_runs_every_boot_open_egress_enforced_after(workspace, devm, san
     assert reshell.returncode == 0, f"restart failed: {reshell.stderr.decode()!r}"
 
     assert count() == 2, "startup: must re-run on every boot, including a stop/restart cycle"
+
+    # ---- The restart's startup: saw the file that existed only on the
+    # ---- Mac side before the boot: the sync hydrated the guest first. ----
+    seen = devm_exec_with_retry(
+        devm.path, ["test", "-f", MAC_ONLY_MARKER_FILE],
+        cwd=str(workspace.path), timeout=30,
+    )
+    assert seen.returncode == 0, (
+        f"startup: did not see /home/devm/{label}/{MAC_ONLY_FILE}, written "
+        "only into the Mac mirror while the VM was stopped — the workspace "
+        "should be synced before startup: runs"
+    )

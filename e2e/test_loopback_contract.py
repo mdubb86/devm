@@ -17,10 +17,8 @@ We validate:
 4.  Adding an alias that already exists is idempotent (does not error),
     so boot-time provisioning can run every boot.
 
-Requires sudo. Runs it as `sudo -n` (non-interactive) — if cached
-credentials aren't available, the test SKIPS with a clear instruction
-line rather than prompting or failing hard. To exercise: run once with
-`sudo -v` to prime credentials, then `just e2e-lo0-contract`.
+Requires sudo: a `contract_system` pin, run with `just e2e-contract-system`.
+Without a cached sudo timestamp it fails rather than prompting.
 
 If ANY of these assertions fails, we cannot proceed with the per-project
 IP model — pivot to picked host ports instead.
@@ -33,71 +31,69 @@ import threading
 
 import pytest
 
-# Test IPs in devm's chosen 127.42/16 signature block. Real product code
-# will allocate from 127.42.0.1..127.42.0.20 (20-project pool). We use
-# high-index addresses (240/241) inside that same second-octet space so
-# a test running concurrently with a live devm-daemon on this host
-# doesn't stomp on any project's live allocation. The 127.42.0.0/24
-# range is essentially unclaimed by other software (Docker/Colima/
-# OrbStack all route through their own virtual NICs; tutorial examples
-# stay in 127.0.0.0/24).
-TEST_IPS = ["127.42.0.240", "127.42.0.241"]
+from helpers.macos_system import LO0_TEST_ALIASES, require_sudo, sudo
+
+# High addresses in devm's 127.42/16 block, above both devm lo0 pools, so
+# a live devm on this host keeps its allocations. The 127.42.0.0/24 range
+# is essentially unclaimed by other software (Docker/Colima/OrbStack all
+# route through their own virtual NICs; tutorial examples stay in
+# 127.0.0.0/24).
+TEST_IPS = list(LO0_TEST_ALIASES)
 TEST_PORT = 54987  # arbitrary, ephemeral-range, unlikely to collide
 
 
-def _sudo(args: list[str]) -> subprocess.CompletedProcess:
-    """Run `sudo -n <args>`; return the CompletedProcess without check."""
-    return subprocess.run(
-        ["sudo", "-n"] + args,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-
-
 def _add_alias(ip: str) -> subprocess.CompletedProcess:
-    return _sudo(["/sbin/ifconfig", "lo0", "alias", ip, "up"])
+    return sudo("/sbin/ifconfig", "lo0", "alias", ip, "up", timeout=10)
 
 
 def _remove_alias(ip: str) -> subprocess.CompletedProcess:
-    return _sudo(["/sbin/ifconfig", "lo0", "-alias", ip])
+    return sudo("/sbin/ifconfig", "lo0", "-alias", ip, timeout=10)
+
+
+def _has_alias(ip: str) -> bool:
+    out = subprocess.run(["/sbin/ifconfig", "lo0"], capture_output=True, text=True,
+                         timeout=10, check=True).stdout
+    return f"inet {ip} " in out
 
 
 @pytest.fixture(autouse=True)
 def _cleanup_aliases():
-    """Best-effort cleanup after every test: remove any test aliases we
-    might have left behind, so a test failure doesn't leak state into the
-    next test."""
+    """Remove the test aliases after every test, so a failure doesn't leak
+    state into the next test; fail if one cannot be removed."""
+    require_sudo()
     yield
+    left = []
     for ip in TEST_IPS:
-        _remove_alias(ip)  # ignore result — best effort
-
-
-@pytest.fixture
-def sudo_available():
-    """Skip if sudo -n can't run — the test itself will run many sudo
-    commands and we don't want to fail spuriously mid-test."""
-    p = _sudo(["/usr/bin/true"])
-    if p.returncode != 0:
-        pytest.skip(
-            "sudo -n unavailable; prime credentials with `sudo -v` then re-run"
-        )
+        if _has_alias(ip):
+            removed = _remove_alias(ip)
+            if _has_alias(ip):
+                left.append(f"{ip}: {removed.stderr.strip()}")
+    assert not left, f"could not remove lo0 aliases: {left}"
 
 
 def _listen_and_echo(sock: socket.socket, marker: bytes, done: threading.Event) -> None:
-    """Accept one connection, send marker, close. Set `done` when finished."""
+    """Accept one connection, send marker, wait for the client to hang up,
+    close. Set `done` when finished.
+
+    The side that closes first holds the connection in TIME_WAIT. Letting
+    the client close first leaves it on the client's ephemeral port; were
+    the listener first, it would sit on TEST_PORT and the later tests'
+    plain binds of it would fail with EADDRINUSE."""
     try:
         conn, _ = sock.accept()
+        conn.settimeout(2.0)
         try:
             conn.sendall(marker)
+            while conn.recv(64):
+                pass
         finally:
             conn.close()
     finally:
         done.set()
 
 
-@pytest.mark.contract
-def test_lo0_alias_add_then_bind(sudo_available):
+@pytest.mark.contract_system
+def test_lo0_alias_add_then_bind():
     """Section 1: `ifconfig lo0 alias 127.0.0.X up` succeeds and the
     address is immediately bindable."""
     ip = TEST_IPS[0]
@@ -119,8 +115,8 @@ def test_lo0_alias_add_then_bind(sudo_available):
         s.bind((ip, TEST_PORT))  # will raise if fails; no assertion needed
 
 
-@pytest.mark.contract
-def test_lo0_two_aliases_same_port_isolated(sudo_available):
+@pytest.mark.contract_system
+def test_lo0_two_aliases_same_port_isolated():
     """Section 2: Two aliases can each host a listener on the same port
     simultaneously, and traffic to alias A never bleeds to alias B."""
     for ip in TEST_IPS:
@@ -161,8 +157,8 @@ def test_lo0_two_aliases_same_port_isolated(sudo_available):
             t.join(timeout=1.0)
 
 
-@pytest.mark.contract
-def test_lo0_alias_remove_undoes_bindability(sudo_available):
+@pytest.mark.contract_system
+def test_lo0_alias_remove_undoes_bindability():
     """Section 3: `ifconfig lo0 -alias 127.0.0.X` removes the address; a
     subsequent bind fails with EADDRNOTAVAIL again. Proves uninstall
     hygiene actually works."""
@@ -181,8 +177,8 @@ def test_lo0_alias_remove_undoes_bindability(sudo_available):
         )
 
 
-@pytest.mark.contract
-def test_lo0_alias_add_is_idempotent(sudo_available):
+@pytest.mark.contract_system
+def test_lo0_alias_add_is_idempotent():
     """Section 4: Adding an alias that already exists is a no-op success.
     Boot-time provisioning can safely re-run every boot."""
     ip = TEST_IPS[0]

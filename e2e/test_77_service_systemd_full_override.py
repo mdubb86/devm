@@ -27,6 +27,7 @@ import subprocess
 
 import pytest
 
+from helpers import COLD_START_TEST_TIMEOUT
 from helpers.tart import TartSandbox
 
 pytestmark = pytest.mark.devm
@@ -47,12 +48,14 @@ WantedBy=multi-user.target
 """
 
 
-@pytest.mark.timeout(180)
+# Cold start, plus two single `tart exec` reads that take seconds in all.
+@pytest.mark.timeout(COLD_START_TEST_TIMEOUT)
 def test_service_systemd_full_override_lands_verbatim(workspace, devm, sandbox_name):
     workspace.write_devmyaml(
         services={"override": {"systemd": UNIT_TEXT}},
     )
 
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=300,

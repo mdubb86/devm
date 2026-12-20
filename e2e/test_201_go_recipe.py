@@ -12,7 +12,7 @@ recipe promise separately so a passing test can't be misinterpreted:
      Go release otherwise.
 
   B. gopls install worked. `gopls version` returns 0 — proves the
-     install: step ran `go install golang.org/x/tools/gopls@latest`
+     install() ran `go install golang.org/x/tools/gopls@latest`
      as user `devm` (no sudo needed with GOBIN=$HOME/go/bin), the
      binary landed in /home/devm/go/bin, and that dir is on PATH.
 
@@ -58,20 +58,26 @@ def test_go_recipe(devm, workspace, sandbox_name):
           - /home/devm/go/bin
         env:
           GOBIN: /home/devm/go/bin
-        install:
-          - 'VER=$(curl -sSL https://go.dev/VERSION?m=text | head -1) && curl -fsSL "https://go.dev/dl/${{VER}}.linux-arm64.tar.gz" | sudo tar -xz -C /usr/local'
-          - "go install golang.org/x/tools/gopls@latest"
         network:
           allow:
           - go.dev
-          - dl.google.com
+          - dl.google.com/go/*
           - proxy.golang.org
           - sum.golang.org
           - github.com
     """))
+    # The recipe's devm.sh install(), verbatim.
+    workspace.write_devm_sh(textwrap.dedent("""\
+        install() {
+          VER=$(curl -sSL https://go.dev/VERSION?m=text | head -1)
+          curl -fsSL "https://go.dev/dl/${VER}.linux-arm64.tar.gz" | sudo tar -xz -C /usr/local
+          go install golang.org/x/tools/gopls@latest
+        }
+    """))
 
     # Cold-start. Budget covers Go tarball download + extract + gopls
     # module fetch + build. gopls compile is the long tail.
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=480,

@@ -1,0 +1,87 @@
+{
+  "rendered": true,
+  "sandbox_state": "running",
+  "applied": [
+    {
+      "kind": "env_change",
+      "key": "FOO",
+      "old": "a",
+      "new": "b"
+    },
+    {
+      "kind": "origin_change",
+      "key": "main",
+      "new": "https://gitlab.example.com/a/p.git"
+    },
+    {
+      "kind": "ssh_endpoint_healed",
+      "old": "127.42.0.2",
+      "new": "127.42.0.3"
+    }
+  ],
+  "applied_iron_proxy": [
+    {
+      "kind": "origin_change",
+      "key": "main",
+      "new": "https://gitlab.example.com/a/p.git"
+    },
+    {
+      "kind": "secret_change",
+      "key": "tok"
+    },
+    {
+      "kind": "iron_proxy_down"
+    }
+  ],
+  "iron_proxy_revived": true,
+  "restart_required": {
+    "changes": [
+      {
+        "kind": "memory_change",
+        "old": "4G",
+        "new": "8G"
+      }
+    ],
+    "sessions": [
+      {
+        "pid": 42,
+        "tty": "pts/0",
+        "comm": "bash",
+        "user": "devm"
+      },
+      {
+        "pid": 77,
+        "tty": "pts/1",
+        "comm": "claude",
+        "user": "devm"
+      }
+    ]
+  },
+  "recreate_required": {
+    "changes": [
+      {
+        "kind": "docker_enabled_change"
+      }
+    ],
+    "sessions": [
+      {
+        "pid": 42,
+        "tty": "pts/0",
+        "comm": "bash",
+        "user": "devm"
+      },
+      {
+        "pid": 77,
+        "tty": "pts/1",
+        "comm": "claude",
+        "user": "devm"
+      }
+    ]
+  },
+  "next_action": "needs_approval",
+  "softnet_drift": {
+    "local_sha": "aaaaaaaaaaaaaaaa",
+    "remote_sha": "",
+    "message": "softnet(p): subprocess is running an older contract (sha=unreachable, build=aaaaaaaaaaaa).\nRestart the VM to pick up the current code:\n    cd /Users/me/p \u0026\u0026 devm stop \u0026\u0026 devm start"
+  }
+}

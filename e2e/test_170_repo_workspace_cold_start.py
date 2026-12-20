@@ -24,7 +24,7 @@ import subprocess
 import pytest
 import yaml
 
-from helpers.mutagen_e2e import mirror_path, session_prefix, sync_flush, sync_list
+from helpers.mutagen_e2e import entity_sessions, mirror_path, sync_flush
 
 pytestmark = pytest.mark.devm
 
@@ -60,58 +60,53 @@ def test_repo_workspace_cold_start(devm, workspace, sandbox_name):
         "}\n"
     )
 
-    try:
-        r = subprocess.run(
-            [devm.path, "start"], cwd=str(workspace.path),
-            capture_output=True, timeout=180,
-        )
-        assert r.returncode == 0, r.stderr.decode()
+    devm.approve()
+    r = subprocess.run(
+        [devm.path, "start"], cwd=str(workspace.path),
+        capture_output=True, timeout=180,
+    )
+    assert r.returncode == 0, r.stderr.decode()
 
-        # Guest sees the cloned content at /home/devm/<label>.
-        # Hello-World ships a `README` (no extension).
-        r = subprocess.run(
-            [devm.path, "shell", "--", "ls", f"/home/devm/{label}"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
-        assert r.returncode == 0, r.stderr.decode()
-        assert "README" in r.stdout.decode(), (
-            f"expected README in guest tree; got:\n{r.stdout.decode()}"
-        )
+    # Guest sees the cloned content at /home/devm/<label>.
+    # Hello-World ships a `README` (no extension).
+    r = subprocess.run(
+        [devm.path, "shell", "--", "ls", f"/home/devm/{label}"],
+        cwd=str(workspace.path), capture_output=True, timeout=60,
+    )
+    assert r.returncode == 0, r.stderr.decode()
+    assert "README" in r.stdout.decode(), (
+        f"expected README in guest tree; got:\n{r.stdout.decode()}"
+    )
 
-        # Startup command fired post-hydration.
-        r = subprocess.run(
-            [devm.path, "shell", "--", "cat", f"/home/devm/{label}/startup-sentinel"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
-        assert r.returncode == 0, r.stderr.decode()
-        assert "hi" in r.stdout.decode()
+    # Startup command fired post-hydration.
+    r = subprocess.run(
+        [devm.path, "shell", "--", "cat", f"/home/devm/{label}/startup-sentinel"],
+        cwd=str(workspace.path), capture_output=True, timeout=60,
+    )
+    assert r.returncode == 0, r.stderr.decode()
+    assert "hi" in r.stdout.decode()
 
-        # The startup: command needed no network access of its own — it
-        # only touches the already-hydrated workspace. The devm.yaml's
-        # `network.allow` list carries only what the repo clone needs
-        # (github.com); nothing was added on the command's account.
-        cfg = yaml.safe_load(workspace.devm_yaml_path.read_text())
-        assert cfg.get("network", {}).get("allow") == ["github.com"], (
-            f"expected no network.allow entries beyond the repo clone's "
-            f"github.com; got: {cfg.get('network')!r}"
-        )
+    # The startup: command needed no network access of its own — it
+    # only touches the already-hydrated workspace. The devm.yaml's
+    # `network.allow` list carries only what the repo clone needs
+    # (github.com); nothing was added on the command's account.
+    cfg = yaml.safe_load(workspace.devm_yaml_path.read_text())
+    assert cfg.get("network", {}).get("allow") == ["github.com"], (
+        f"expected no network.allow entries beyond the repo clone's "
+        f"github.com; got: {cfg.get('network')!r}"
+    )
 
-        # Mac mirror populated after a flush.
-        sessions = sync_list(session_prefix(workspace.vm_name))
-        assert len(sessions) == 1, f"expected exactly one session, got {sessions}"
-        r = sync_flush(sessions[0]["identifier"])
-        assert r.returncode == 0, f"mutagen sync flush failed:\n{r.stderr}"
+    # Mac mirror populated after a flush.
+    sessions = entity_sessions(workspace.vm_name, label)
+    assert len(sessions) == 1, f"expected exactly one session for {label!r}, got {sessions}"
+    r = sync_flush(sessions[0]["identifier"])
+    assert r.returncode == 0, f"mutagen sync flush failed:\n{r.stderr}"
 
-        mirror = mirror_path(workspace.vm_name, label)
-        assert (mirror / "README").exists(), (
-            f"primary Mac mirror {mirror} missing cloned README"
-        )
+    mirror = mirror_path(workspace.vm_name, label)
+    assert (mirror / "README").exists(), (
+        f"primary Mac mirror {mirror} missing cloned README"
+    )
 
-        # Mac mirror sees the sentinel too (proves the command ran under the
-        # sync-completed workspace, not on an unsynced empty dir).
-        assert (mirror / "startup-sentinel").exists()
-    finally:
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
+    # Mac mirror sees the sentinel too (proves the command ran under the
+    # sync-completed workspace, not on an unsynced empty dir).
+    assert (mirror / "startup-sentinel").exists()

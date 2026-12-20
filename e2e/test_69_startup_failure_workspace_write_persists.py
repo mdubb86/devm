@@ -84,6 +84,7 @@ def test_startup_failure_workspace_write_persists_on_host(workspace, devm, sandb
     # starts failsvc. failsvc exits 1 → systemd marks it "failed" →
     # provisioner returns immediately with error → devm shell exits non-zero.
     # The VM stays running (daemon doesn't stop it on provisioner failure).
+    devm.approve()
     subprocess.run(
         [devm.path, "start"],
         capture_output=True, cwd=str(workspace.path),

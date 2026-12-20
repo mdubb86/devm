@@ -2,6 +2,8 @@ package softnet
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/mdubb86/devm/internal/identity"
@@ -67,7 +69,7 @@ func TestApplyControlNonExposeOpsReplyNil(t *testing.T) {
 	}
 }
 
-// TestApplyControlShutdownInvokesCallback locks the wiring /vm/stop relies
+// TestApplyControlShutdownInvokesCallback locks the wiring stopVM relies
 // on: a "shutdown" control message must invoke the caller-supplied callback
 // (Run in softnet.go passes its own signal.NotifyContext cancel func) so the
 // process can exit even though it's a child `tart run --net-softnet` forks
@@ -129,5 +131,37 @@ func TestApplyControl_GetContract_AcksWithContractSHA(t *testing.T) {
 	}
 	if ack.SHA != ContractSHA {
 		t.Fatalf("ack.SHA=%q want %q", ack.SHA, ContractSHA)
+	}
+}
+
+// A softnet that exits after a new one for the project has bound the
+// path leaves the new socket in place; its own it still removes.
+func TestServeControl_CloseLeavesASocketBoundAgain(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "sn-ctl-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "ctl.sock")
+
+	old, err := serveControl(sock, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := serveControl(sock, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(sock); err != nil {
+		t.Fatalf("the old softnet's exit removed the new one's socket: %v", err)
+	}
+	if err := fresh.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(sock); !os.IsNotExist(err) {
+		t.Fatalf("a softnet's exit left its own socket: %v", err)
 	}
 }

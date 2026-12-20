@@ -1,10 +1,14 @@
 package main
 
 import (
+	"fmt"
+	"net"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/mdubb86/devm/internal/identity"
 )
@@ -64,4 +68,25 @@ func itoa(n int) string {
 		n /= 10
 	}
 	return strings.TrimLeft(string(buf[:]), "\x00")
+}
+
+// A bind on an address another listening socket holds is answered
+// in_use; the daemon's pool-IP check reads that field.
+func TestBindErrorReply_AddressHeldIsInUse(t *testing.T) {
+	held, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer held.Close()
+	port := held.Addr().(*net.TCPAddr).Port
+
+	_, err = bindTCP("127.0.0.1", port)
+	require.Error(t, err)
+	reply := bindErrorReply(err)
+	assert.True(t, reply.InUse, reply.Error)
+	assert.False(t, reply.OK)
+}
+
+func TestBindErrorReply_OtherFailureIsNotInUse(t *testing.T) {
+	reply := bindErrorReply(fmt.Errorf("bind 127.42.0.5:22: %w", syscall.EACCES))
+	assert.False(t, reply.InUse)
+	assert.Contains(t, reply.Error, "permission denied")
 }

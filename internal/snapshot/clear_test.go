@@ -8,6 +8,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mdubb86/devm/internal/wire"
 )
 
 func TestClear_RemovesArchivesAndSidecars(t *testing.T) {
@@ -16,7 +18,7 @@ func TestClear_RemovesArchivesAndSidecars(t *testing.T) {
 	require.NoError(t, os.MkdirAll(dir, 0o755))
 	for _, ts := range []string{"2026-11-17T1000-00", "2026-11-17T1100-00"} {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, ts+".zst"), []byte("x"), 0o644))
-		require.NoError(t, WriteMeta(dir, ts, Meta{TS: ts, Mode: ModePath}))
+		require.NoError(t, WriteMeta(dir, ts, Meta{TS: ts, Mode: wire.SnapshotModePath}))
 	}
 	require.NoError(t, UpdateLatest(dir, "2026-11-17T1100-00"))
 	require.NoError(t, AppendFailure(dir, `{"ts":"2026-11-17T1200-00"}`))
@@ -28,7 +30,7 @@ func TestClear_RemovesArchivesAndSidecars(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 2, n)
 
-	// The entry dir itself is removed so DiscoverOrphans does not
+	// The entry dir itself is removed so the host's orphan scan does not
 	// surface the swept name as an orphan on the next scan.
 	_, err = os.Stat(dir)
 	assert.ErrorIs(t, err, fs.ErrNotExist)
@@ -36,7 +38,7 @@ func TestClear_RemovesArchivesAndSidecars(t *testing.T) {
 
 func TestClear_RemovesEntryDirItself(t *testing.T) {
 	// Seed a parent with a single entry dir, run Clear, and confirm the
-	// dir is gone so a parent-dir scan (the shape DiscoverOrphans uses)
+	// dir is gone so a parent-dir scan (the shape the host's orphan scan uses)
 	// surfaces nothing. Guards the integration gap where an empty
 	// entry dir still registered as an orphan.
 	parent := t.TempDir()
@@ -44,7 +46,7 @@ func TestClear_RemovesEntryDirItself(t *testing.T) {
 	require.NoError(t, os.MkdirAll(dir, 0o755))
 	ts := "2026-11-17T1000-00"
 	require.NoError(t, os.WriteFile(filepath.Join(dir, ts+".zst"), []byte("x"), 0o644))
-	require.NoError(t, WriteMeta(dir, ts, Meta{TS: ts, Mode: ModePath}))
+	require.NoError(t, WriteMeta(dir, ts, Meta{TS: ts, Mode: wire.SnapshotModePath}))
 
 	n, err := clearDir(dir)
 	require.NoError(t, err)
@@ -80,4 +82,20 @@ func TestClear_CountsOnlyZstArchives(t *testing.T) {
 	n, err := clearDir(dir)
 	require.NoError(t, err)
 	assert.Equal(t, 1, n)
+}
+
+// TestClear_RefusesSymlinkedEntryDir pins that Clear never follows a
+// symlink in place of an entry directory.
+func TestClear_RefusesSymlinkedEntryDir(t *testing.T) {
+	ident := newTestIdentity(t)
+	target := t.TempDir()
+	keep := filepath.Join(target, "keep.txt")
+	require.NoError(t, os.WriteFile(keep, []byte("x"), 0o600))
+	dir := mustEntryDir(t, ident, "proj", "pg")
+	require.NoError(t, os.MkdirAll(filepath.Dir(dir), 0o755))
+	require.NoError(t, os.Symlink(target, dir))
+
+	_, err := Clear(ident, "proj", "pg")
+	require.Error(t, err)
+	assert.FileExists(t, keep)
 }

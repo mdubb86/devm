@@ -31,26 +31,21 @@ def test_templates_render_without_mac_side_devm_dir(devm, workspace):
         },
     )
 
-    try:
-        r = subprocess.run(
-            [devm.path, "start"],
-            cwd=str(workspace.path), capture_output=True, timeout=180,
-        )
-        assert r.returncode == 0, f"cold-start failed:\n{r.stderr.decode()}"
+    devm.approve()
+    r = subprocess.run(
+        [devm.path, "start"],
+        cwd=str(workspace.path), capture_output=True, timeout=180,
+    )
+    assert r.returncode == 0, f"cold-start failed:\n{r.stderr.decode()}"
 
-        r = subprocess.run(
-            [devm.path, "shell", "--", "cat", "/home/devm/app.conf"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
-        assert r.returncode == 0, r.stderr.decode()
-        assert r.stdout.decode().strip() == f"project={workspace.vm_name}"
+    r = subprocess.run(
+        [devm.path, "shell", "--", "cat", "/home/devm/app.conf"],
+        cwd=str(workspace.path), capture_output=True, timeout=60,
+    )
+    assert r.returncode == 0, r.stderr.decode()
+    assert r.stdout.decode().strip() == f"project={workspace.vm_name}"
 
-        assert not (workspace.path / ".devm").exists(), (
-            ".devm must not reappear in the Mac cwd — templates render "
-            "into daemon runtime storage now, not a project-local scratch dir"
-        )
-    finally:
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
+    assert not (workspace.path / ".devm").exists(), (
+        ".devm must not reappear in the Mac cwd — templates render "
+        "into daemon runtime storage now, not a project-local scratch dir"
+    )

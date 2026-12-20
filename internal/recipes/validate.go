@@ -20,6 +20,10 @@ var ErrAssetNotFound = errors.New("asset not found")
 // callers should use errors.Is, not string match.
 var ErrInvalidAssetPath = errors.New("invalid asset path")
 
+// ErrInvalidSearch is returned by Search when FTS5 cannot parse the
+// search term.
+var ErrInvalidSearch = errors.New("invalid search term")
+
 // ValidAssetPath returns nil if p is a safe relative asset path.
 // Rules:
 //   - non-empty

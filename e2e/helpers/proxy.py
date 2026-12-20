@@ -17,7 +17,7 @@ def project_proxy_pid(project_id: str) -> int | None:
 
     Matches on the `-config .../iron-proxy/<project_id>.yaml` argv
     fragment the daemon spawns iron-proxy with (see
-    internal/serviceapi/ironproxy.go SpawnIronProxy), regardless of the
+    internal/host/ironproxy.go SpawnIronProxy), regardless of the
     runtime dir it's rooted under (~/Library/Application Support/devm-e2e/
     for the bootstrapped e2e install).
 

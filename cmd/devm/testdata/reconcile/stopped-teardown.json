@@ -1,0 +1,26 @@
+{
+  "rendered": true,
+  "sandbox_state": "stopped",
+  "applied": [],
+  "pending": [
+    {
+      "kind": "env_add",
+      "service": "web",
+      "key": "K",
+      "new": "v"
+    },
+    {
+      "kind": "package_add",
+      "key": "jq"
+    }
+  ],
+  "recreate_required": {
+    "changes": [
+      {
+        "kind": "docker_enabled_change"
+      }
+    ],
+    "sessions": []
+  },
+  "next_action": "needs_approval"
+}

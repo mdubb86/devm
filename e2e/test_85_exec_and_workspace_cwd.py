@@ -19,7 +19,7 @@ What it doesn't cover (tested elsewhere):
   - `devm exec` one-shot auto-cd to $WORKSPACE -> test_84.
   - `devm exec` flag passthrough (DisableFlagParsing) -> test_84.
   - `devm exec` fails when VM stopped -> test_84.
-  - `devm exec` fails when VM absent -> test_86.
+  - `devm exec` fails when VM absent -> test_start_one_call.
   - Exit code propagation via shell -> test_50.
   - Env injection into wrapper -> test_26.
 """

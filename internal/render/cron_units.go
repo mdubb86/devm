@@ -4,14 +4,10 @@ import (
 	"fmt"
 
 	"github.com/mdubb86/devm/internal/cronspec"
+	"github.com/mdubb86/devm/internal/guestpath"
 	"github.com/mdubb86/devm/internal/schema"
 	"github.com/mdubb86/devm/internal/scriptfile"
 )
-
-// CronWrapperGuestDir is the guest-side directory holding one wrapper
-// script per cron entry. A cron service's ExecStart= points at
-// <CronWrapperGuestDir>/<fn>.sh.
-const CronWrapperGuestDir = "/opt/devm/cron-wrappers"
 
 // CronServiceUnit is the systemd service unit name for a cron entry.
 func CronServiceUnit(fn string) string { return schema.CronUnitPrefix + fn + ".service" }
@@ -19,8 +15,9 @@ func CronServiceUnit(fn string) string { return schema.CronUnitPrefix + fn + ".s
 // CronTimerUnit is the systemd timer unit name for a cron entry.
 func CronTimerUnit(fn string) string { return schema.CronUnitPrefix + fn + ".timer" }
 
-// CronWrapperPath is the guest path of a cron entry's wrapper script.
-func CronWrapperPath(fn string) string { return CronWrapperGuestDir + "/" + fn + ".sh" }
+// CronWrapperPath is the guest path of a cron entry's wrapper script,
+// which its service's ExecStart= points at.
+func CronWrapperPath(fn string) string { return guestpath.CronWrappersDir + "/" + fn + ".sh" }
 
 // RenderCronJob returns the oneshot service, the timer, and the wrapper
 // script for one cron entry: the timer fires the service on the schedule

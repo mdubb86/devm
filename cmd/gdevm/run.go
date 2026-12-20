@@ -17,8 +17,6 @@ import (
 	"syscall"
 )
 
-const defaultManifest = "/opt/devm/commands.json"
-
 type manifest struct {
 	Repos map[string]struct {
 		GuestPath string   `json:"guestPath"`
@@ -26,13 +24,13 @@ type manifest struct {
 	} `json:"repos"`
 }
 
-// runMain implements `gdevm run [-d|--detach] <name> [args...]`. The
-// client POSTs the invocation to the gdevm serve daemon at /v1/run;
+// runMain implements `devm run [-d|--detach] <name> [args...]`. The
+// client POSTs the invocation to the devm serve daemon at /v1/run;
 // the daemon spawns bash as its own child in a new process group,
 // which makes the run's lifetime independent of the client's shell
-// (critical for `nohup gdevm run <name> &` style long-running
-// services and for `gdevm run -d` detached starts). `gdevm stop
-// <name>` and `gdevm logs <name>` manage the run after start.
+// (critical for `nohup devm run <name> &` style long-running
+// services and for `devm run -d` detached starts). `devm stop
+// <name>` and `devm logs <name>` manage the run after start.
 //
 // For attached runs (no -d), the response body is a stream of
 // framed output chunks followed by an exit-code frame; the client
@@ -40,12 +38,12 @@ type manifest struct {
 // detached runs, the server returns 201 immediately after starting
 // the process and the client prints the started-run info and exits.
 func runMain(args []string) int {
-	fs := flag.NewFlagSet("gdevm run", flag.ContinueOnError)
+	fs := flag.NewFlagSet("devm run", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	detach := fs.Bool("detach", false, "start the run in the background; return immediately")
 	fs.BoolVar(detach, "d", false, "shorthand for --detach")
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: gdevm run [-d|--detach] <command> [args...]")
+		fmt.Fprintln(os.Stderr, "usage: devm run [-d|--detach] <command> [args...]")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -64,7 +62,7 @@ func runMain(args []string) int {
 	// authoritative validation against the commands manifest.
 	cwd, err := os.Getwd()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "gdevm run: getwd: %v\n", err)
+		fmt.Fprintf(os.Stderr, "devm run: getwd: %v\n", err)
 		return 1
 	}
 	if resolved, err := filepath.EvalSymlinks(cwd); err == nil {
@@ -80,13 +78,13 @@ func runMain(args []string) int {
 		Detach: *detach,
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "gdevm run: marshal request: %v\n", err)
+		fmt.Fprintf(os.Stderr, "devm run: marshal request: %v\n", err)
 		return 1
 	}
 
 	req, err := http.NewRequest(http.MethodPost, clientURL("/v1/run"), bytes.NewReader(body))
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "gdevm run: build request: %v\n", err)
+		fmt.Fprintf(os.Stderr, "devm run: build request: %v\n", err)
 		return 1
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -101,7 +99,7 @@ func runMain(args []string) int {
 
 	resp, err := clientDo(req)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "gdevm run: POST /v1/run: %v\n", err)
+		fmt.Fprintf(os.Stderr, "devm run: POST /v1/run: %v\n", err)
 		return 1
 	}
 	defer resp.Body.Close()
@@ -113,7 +111,7 @@ func runMain(args []string) int {
 		}
 		var ok runResponse
 		if err := json.NewDecoder(resp.Body).Decode(&ok); err != nil {
-			fmt.Fprintf(os.Stderr, "gdevm run: parse response: %v\n", err)
+			fmt.Fprintf(os.Stderr, "devm run: parse response: %v\n", err)
 			return 1
 		}
 		fmt.Printf("started %s (pid %d)\n", ok.Name, ok.Pid)
@@ -132,10 +130,10 @@ func runMain(args []string) int {
 		typ, payload, err := readFrame(br)
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				fmt.Fprintln(os.Stderr, "gdevm run: lost connection to gdevm serve before exit frame")
+				fmt.Fprintln(os.Stderr, "devm run: lost connection to devm serve before exit frame")
 				return 1
 			}
-			fmt.Fprintf(os.Stderr, "gdevm run: frame read: %v\n", err)
+			fmt.Fprintf(os.Stderr, "devm run: frame read: %v\n", err)
 			return 1
 		}
 		switch typ {
@@ -148,7 +146,7 @@ func runMain(args []string) int {
 			}
 		case frameExit:
 			if len(payload) != 4 {
-				fmt.Fprintf(os.Stderr, "gdevm run: malformed exit frame (len=%d)\n", len(payload))
+				fmt.Fprintf(os.Stderr, "devm run: malformed exit frame (len=%d)\n", len(payload))
 				return 1
 			}
 			return int(int32(binary.BigEndian.Uint32(payload))) //nolint:gosec // exit codes are 8-bit on POSIX

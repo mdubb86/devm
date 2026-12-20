@@ -1,6 +1,7 @@
 package reconcile
 
 import (
+	"bytes"
 	"fmt"
 	"maps"
 	"path/filepath"
@@ -157,7 +158,7 @@ const (
 	// KindIronProxyDown is a synthetic change: not produced by diffing
 	// old vs new config, but emitted by the reconcile handler when a
 	// running VM's iron-proxy is missing or stale (see
-	// serviceapi.ComputeProxyHealth). Carries no config drift of its
+	// host.ComputeProxyHealth). Carries no config drift of its
 	// own — it exists purely to route through the same
 	// BucketEgressRestart / AppliedIronProxy path that respawns
 	// iron-proxy.
@@ -180,12 +181,6 @@ const (
 	// field (label/ignore/volume/primary only affect the mutagen
 	// session, not the clone). See Change.Bucket().
 	KindRepoChange
-	// KindSSHEndpointHealed is a synthetic change: emitted by the
-	// reconcile handler after it detected the project's :22 answered
-	// with a foreign SSH host key (a cross-wired ProjectIP) and healed
-	// it by reallocating the IP and rebinding listeners. Old = the
-	// cross-wired IP, New = the replacement.
-	KindSSHEndpointHealed
 	// KindCommandsChange fires when a repo's `commands:` list differs
 	// between old and new config. One Change per added/removed function
 	// name: Op=OpAdd/OpRemove (Repo=repo name, Key=function name).
@@ -197,10 +192,32 @@ const (
 	// KindBundleRefresh is a synthetic change: emitted when the stored
 	// snapshot's BundleFingerprint differs from the daemon's current
 	// Build.Fingerprint. Signals that the guest is executing bundle
-	// bytes (gdevm, env template, commands manifest) from an
+	// bytes (devm, env template, commands manifest) from an
 	// earlier daemon build and routes through the same live bundle-pipe
 	// path a config-derived change would take.
 	KindBundleRefresh
+	// KindGuestGateChange fires once per guest: gate (Key = "propose" or
+	// "passthrough") whose effective value differs. Nothing runs in the
+	// guest: the daemon's guest-request gates read the applied config,
+	// so recording the change in the snapshot is the whole apply.
+	KindGuestGateChange
+	// KindScriptAdd / KindScriptRemove / KindScriptChange fire when the
+	// bytes of devm.sh or devm.me.sh (Config.Files) differ, whether or not
+	// any function name changed. Key = the file name. Bucket: BucketLive —
+	// the bundle carries both scripts to /opt/devm, where the snapshot
+	// hooks source them; install() and startup() are not re-run.
+	KindScriptAdd
+	KindScriptRemove
+	KindScriptChange
+	// KindOriginChange fires once per `repos:` entry with no `url:` in
+	// old when the approved git origin (Files.Origin) differs from the
+	// one old applied and new approves one. Key = repo name; Old/New =
+	// the origins ("" for none); RepoBefore = old's entry, whose checkout
+	// the guest has. Bucket: BucketLive — the guest checkout's origin is
+	// set in place, and on a running VM the reconcile handler also hands
+	// it to the iron-proxy respawn, which scopes the repo's credential
+	// to the new host and only then records the origin in the baseline.
+	KindOriginChange
 
 	// kindCount marks the end of the kinds and must stay the last entry;
 	// add new kinds directly above it.
@@ -291,16 +308,21 @@ var changeBucket = map[ChangeKind]Bucket{
 	// this default; see Change.Bucket().
 	KindVolumeChange: BucketLive,
 	KindRepoChange:   BucketLive,
-	// Synthetic heal signal: the daemon fixed it in-place during the
-	// reconcile — nothing left for the CLI to dispatch.
-	KindSSHEndpointHealed: BucketLive,
 	// Commands are declarative dispatch metadata (the run <name>
 	// manifest), not a boot-time script — a live bundle rebuild
 	// carries the change, no VM cycle needed.
 	KindCommandsChange: BucketLive,
+	// Guest gates take effect once the snapshot records them.
+	KindGuestGateChange: BucketLive,
 	// Bundle drift converges through the same live bundle-pipe path
 	// as any other daemon-owned-blob change.
 	KindBundleRefresh: BucketLive,
+	// The bundle pipe ships the scripts to a running guest.
+	KindScriptAdd:    BucketLive,
+	KindScriptRemove: BucketLive,
+	KindScriptChange: BucketLive,
+	// Setting a checkout's origin runs in the running guest.
+	KindOriginChange: BucketLive,
 }
 
 // Bucket returns the bucket this ChangeKind belongs to.
@@ -333,15 +355,20 @@ type Change struct {
 	// Label, Ignore, URL, Secret — to resolve a session's name and
 	// mirror path regardless of which single field triggered the diff
 	// (e.g. an Ignore-only mutation still needs Label/Path to name the
-	// session it recreates). nil for every other ChangeKind and for
-	// OpAdd/OpRemove, which already carry the whole entry via
-	// OldValue/NewValue.
+	// session it recreates). RepoBefore is also set on KindOriginChange,
+	// naming the checkout whose origin changes. nil for every other
+	// ChangeKind and for OpAdd/OpRemove, which already carry the whole
+	// entry via OldValue/NewValue.
 	RepoBefore, RepoAfter     *schema.RepoConfig
 	VolumeBefore, VolumeAfter *schema.Volume
 
 	// Repo names the owning repo on a KindCommandsChange entry (paired
 	// with Key, the command name); empty for every other ChangeKind.
 	Repo string
+
+	// PrimaryRepo marks a KindRepoChange to the repo that is primary
+	// (schema.PrimaryRepoName) in the old or the new config.
+	PrimaryRepo bool
 }
 
 // Bucket returns the bucket this Change belongs to. Most kinds route
@@ -354,7 +381,19 @@ func (c Change) Bucket() Bucket {
 	if c.Kind == KindRepoChange && (c.Field == "URL" || c.Field == "Secret") {
 		return BucketRestartVM
 	}
+	if c.Kind == KindRepoChange && c.touchesPrimaryWorkspace() {
+		return BucketRestartVM
+	}
 	return c.Kind.Bucket()
+}
+
+// touchesPrimaryWorkspace reports whether c adds, removes or changes
+// the primary repo (any field), or toggles `primary:` on any repo. The
+// primary is the guest workspace ($WORKSPACE); a live apply refuses a
+// URL-less repo and does not move the workspace, so a restart
+// provisions the change.
+func (c Change) touchesPrimaryWorkspace() bool {
+	return c.PrimaryRepo || c.Field == "Primary"
 }
 
 // FlavorKind names the recreate flavor required to apply a set of changes.
@@ -433,9 +472,7 @@ func ComputePortChanges(old, new schema.Config) []Change {
 }
 
 // ComputeAllChanges returns the full set of diffs between old and new
-// configs. Order: ports, network, env (per service), service unit fields
-// (per service), packages, volumes, repos, commands, image, identity,
-// templates, path, secrets.
+// configs, in the order of the calls below.
 // Within each section, service/volume/repo/command names are sorted
 // alphabetically for determinism.
 //
@@ -456,7 +493,7 @@ func ComputePortChanges(old, new schema.Config) []Change {
 // is what the daemon would stamp on a fresh pipe right now. A caller
 // that observes without converging (e.g. `devm status`) passes empty
 // `currentBundleFingerprint` to silence the drift check; any other
-// caller passes the value from `serviceapi.CurrentBundleFingerprint`.
+// caller passes the value from `host.CurrentBundleFingerprint`.
 // Drift emits a single `KindBundleRefresh` change routed through the
 // existing bundle-pipe path.
 func ComputeAllChanges(
@@ -487,16 +524,96 @@ func ComputeAllChanges(
 	out = append(out, computeSnapshotChanges(old, new)...)
 	out = append(out, computeCronChanges(old, new)...)
 	out = append(out, computePathChange(old, new)...)
+	out = append(out, computeGuestGateChanges(old, new)...)
+	out = append(out, computeScriptChanges(old, new)...)
+	out = append(out, computeOriginChanges(old, new)...)
 	tmplChanges, err := ComputeTemplateChanges(new, repoRoot, daemonRuntimeDir, lastAppliedTemplates)
 	if err != nil {
 		return nil, err
 	}
 	out = append(out, tmplChanges...)
 	out = append(out, computeSecretChanges(newSecretHashes, oldSecretHashes)...)
-	if currentBundleFingerprint != "" && storedBundleFingerprint != currentBundleFingerprint {
+	// A baseline recorded before it held its config files (devm.yaml is
+	// in every recorded set) gets them from the bundle pipe, whose
+	// merge records the approved files.
+	filesMissing := len(old.Files.DevmYAML) == 0 && len(new.Files.DevmYAML) > 0
+	if filesMissing || (currentBundleFingerprint != "" && storedBundleFingerprint != currentBundleFingerprint) {
 		out = append(out, Change{Kind: KindBundleRefresh})
 	}
 	return out, nil
+}
+
+// computeGuestGateChanges compares each guest: gate by its effective
+// value, so an unset gate and an explicit true (the default) are equal.
+func computeGuestGateChanges(old, new schema.Config) []Change {
+	var out []Change
+	for _, g := range []struct {
+		key      string
+		old, new bool
+	}{
+		{"propose", old.GuestProposeAllowed(), new.GuestProposeAllowed()},
+		{"passthrough", old.GuestPassthroughAllowed(), new.GuestPassthroughAllowed()},
+	} {
+		if g.old != g.new {
+			out = append(out, Change{
+				Kind: KindGuestGateChange, Key: g.key,
+				Old: strconv.FormatBool(g.old), New: strconv.FormatBool(g.new),
+			})
+		}
+	}
+	return out
+}
+
+// computeScriptChanges compares the bytes of devm.sh and devm.me.sh. An
+// empty file counts as absent: the bundle ships neither.
+func computeScriptChanges(old, new schema.Config) []Change {
+	var out []Change
+	for _, f := range []struct {
+		name     string
+		old, new []byte
+	}{
+		{"devm.sh", old.Files.DevmSH, new.Files.DevmSH},
+		{"devm.me.sh", old.Files.DevmMeSH, new.Files.DevmMeSH},
+	} {
+		switch {
+		case len(f.old) == 0 && len(f.new) > 0:
+			out = append(out, Change{Kind: KindScriptAdd, Key: f.name})
+		case len(f.old) > 0 && len(f.new) == 0:
+			out = append(out, Change{Kind: KindScriptRemove, Key: f.name})
+		case !bytes.Equal(f.old, f.new):
+			out = append(out, Change{Kind: KindScriptChange, Key: f.name})
+		}
+	}
+	return out
+}
+
+// computeOriginChanges compares the approved git origin a `repos:`
+// entry with no `url:` takes. Only an entry old applied has a checkout
+// whose origin, and credential host, can change in place; a new origin
+// of none comes with no url-less entry in new (approve records one
+// whenever new has such an entry), and that repo change is a restart,
+// which applies the origin with it.
+func computeOriginChanges(old, new schema.Config) []Change {
+	if new.Files.Origin == nil || stringPtrEqual(old.Files.Origin, new.Files.Origin) {
+		return nil
+	}
+	names := make([]string, 0, len(old.Repos))
+	for name, r := range old.Repos {
+		if r.URL == nil {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	var out []Change
+	for _, name := range names {
+		before := old.Repos[name]
+		out = append(out, Change{
+			Kind: KindOriginChange, Key: name,
+			Old: derefOrEmpty(old.Files.Origin), New: *new.Files.Origin,
+			RepoBefore: &before,
+		})
+	}
+	return out
 }
 
 func computePathChange(old, new schema.Config) []Change {
@@ -736,17 +853,23 @@ func volumeFieldChanges(name string, o, n schema.Volume) []Change {
 // Primary, Ignore). Sorted by name for deterministic output.
 func computeRepoChanges(old, new schema.Config) []Change {
 	var out []Change
+	oldPrimary, newPrimary := schema.PrimaryRepoName(old.Repos), schema.PrimaryRepoName(new.Repos)
 	for _, n := range unionRepoNames(old.Repos, new.Repos) {
 		oldRepo, oldOk := old.Repos[n]
 		newRepo, newOk := new.Repos[n]
+		var changes []Change
 		switch {
 		case !oldOk && newOk:
-			out = append(out, Change{Kind: KindRepoChange, Op: OpAdd, Key: n, NewValue: newRepo})
+			changes = []Change{{Kind: KindRepoChange, Op: OpAdd, Key: n, NewValue: newRepo}}
 		case oldOk && !newOk:
-			out = append(out, Change{Kind: KindRepoChange, Op: OpRemove, Key: n, OldValue: oldRepo})
+			changes = []Change{{Kind: KindRepoChange, Op: OpRemove, Key: n, OldValue: oldRepo}}
 		default:
-			out = append(out, repoFieldChanges(n, oldRepo, newRepo)...)
+			changes = repoFieldChanges(n, oldRepo, newRepo)
 		}
+		for i := range changes {
+			changes[i].PrimaryRepo = n == oldPrimary || n == newPrimary
+		}
+		out = append(out, changes...)
 	}
 	return out
 }

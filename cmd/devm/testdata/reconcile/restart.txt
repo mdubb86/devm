@@ -1,0 +1,6 @@
+1 change(s) require restart:
+  ~ memory: 4G → 8G
+
+Restart sandbox? On approval reconcile stops it and starts it again. No teardown, no data loss.
+Will hang up 1 active session(s).
+

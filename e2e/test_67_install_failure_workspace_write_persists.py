@@ -67,6 +67,7 @@ def test_install_failure_workspace_write_persists_and_is_removable(workspace, de
     )
 
     # Cold-start; expect failure.
+    devm.approve()
     p = subprocess.run(
         [devm.path, "start"],
         capture_output=True, cwd=str(workspace.path), timeout=180,

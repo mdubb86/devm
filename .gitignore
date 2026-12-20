@@ -43,10 +43,10 @@ internal/helper/embed/devm-helper.gz
 # Populated by `just _build-setsid-shim-embed`.
 internal/setsidshim/embed/devm-setsid-shim.gz
 
-# gdevm binary embedded (uncompressed) into devm at build time.
-# Populated by `just _build-gdevm-embed`. Single guest-side
+# devm binary embedded (uncompressed) into devm at build time.
+# Populated by `just _build-guest-devm-embed`. Single guest-side
 # dispatcher; subcommands pop / propose / run.
-internal/guestbin/embed/gdevm
+internal/guestbin/embed/devm
 
 # mutagen binary embedded (gzipped) into devm at build time.
 # Populated by `just fetch-mutagen`.

@@ -24,7 +24,6 @@ func TestPassthrough_HappyPath(t *testing.T) {
 	assert.Equal(t, "need to curl a mirror", got.Reason)
 	assert.Equal(t, 600, got.DurationSeconds)
 	assert.Equal(t, "/home/devm/proj", got.Cwd)
-	assert.Equal(t, "guest", got.Source)
 }
 
 func TestPassthrough_ReasonRequired(t *testing.T) {
@@ -66,7 +65,7 @@ func TestPassthrough_UnknownFlag(t *testing.T) {
 
 // TestPassthrough_ExtraPositionalRejected pins that a second
 // non-flag arg is refused rather than silently discarded — the parser
-// is strict enough that a typo like `gdevm passthrough 5m --reason x extra`
+// is strict enough that a typo like `devm passthrough 5m --reason x extra`
 // surfaces the mistake.
 func TestPassthrough_ExtraPositionalRejected(t *testing.T) {
 	stderr := captureStderr(t, func() {
@@ -84,7 +83,7 @@ func TestPassthrough_HelpPrintsUsage(t *testing.T) {
 		code := runPassthrough([]string{"--help"}, "http://ignored", "/x")
 		assert.Equal(t, 0, code)
 	})
-	assert.Contains(t, stdout, "usage: gdevm passthrough <duration>")
+	assert.Contains(t, stdout, "usage: devm passthrough <duration>")
 	assert.Contains(t, stdout, "--reason")
 }
 

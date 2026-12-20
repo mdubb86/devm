@@ -65,3 +65,16 @@ func TestTranslateGuestPath_PrefixCollisionAvoidance(t *testing.T) {
 	_, err := TranslateGuestPath("/Users/x/projX/foo", registry)
 	require.Error(t, err)
 }
+
+// TestTranslateGuestPath_CleansBeforeMatching pins that ".." in a guest
+// path cannot carry the result outside the mirror it starts in.
+func TestTranslateGuestPath_CleansBeforeMatching(t *testing.T) {
+	reg := []WorkspacePathEntry{{GuestPath: "/home/devm/app", StoragePath: "/Users/me/mirror/app"}}
+	for _, p := range []string{"/home/devm/app/../../../x", "/home/devm/app/../other", "/home/devm/app/.."} {
+		_, err := TranslateGuestPath(p, reg)
+		assert.Error(t, err, p)
+	}
+	got, err := TranslateGuestPath("/home/devm/app/sub/../f", reg)
+	require.NoError(t, err)
+	assert.Equal(t, "/Users/me/mirror/app/f", got)
+}

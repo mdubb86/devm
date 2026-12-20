@@ -5,15 +5,12 @@ import (
 	"strings"
 
 	"github.com/mdubb86/devm/internal/docker"
+	"github.com/mdubb86/devm/internal/guestpath"
+	"github.com/mdubb86/devm/internal/shellquote"
 )
 
-// Guest-side paths the composed provisioning script references. These
-// mirror the devmbundle layout (GuestRoot/scripts/...), duplicated as
-// literals here because devmbundle imports render — importing it back
-// would be a cycle.
+// Guest-side markers the composed provisioning script references.
 const (
-	guestWrapper     = "/opt/devm/scripts/with-devm-env"
-	guestDispatcher  = "/opt/devm/scripts/install-templates.sh"
 	provisionedMark  = "/var/lib/devm/provisioned"
 	inProgressMarker = "/run/devm/provisioning"
 )
@@ -41,9 +38,9 @@ type ProvisionScriptInput struct {
 	// enforced script starts. install.sh only installs the units at boot.
 	CronTimers []string
 
-	// StepTimeoutSeconds bounds every install:/startup: command (the
-	// `timeout %d` wrapping both stages). Zero means "unset" and falls back
-	// to defaultStepTimeoutSeconds — the daemon fills this from
+	// StepTimeoutSeconds bounds every devm.sh install()/startup() command
+	// (the `timeout %d` wrapping both stages). Zero means "unset" and falls
+	// back to DefaultStepTimeoutSeconds — the daemon's start fills this from
 	// DEVM_INSTALL_STEP_TIMEOUT_S (see provision.Provisioner), so it is only
 	// ever zero in tests that don't care about the override.
 	StepTimeoutSeconds int
@@ -82,16 +79,15 @@ func (in ProvisionScriptInput) hasOpenWork() bool {
 		len(in.PackageAdds)+len(in.PackageRemoves) > 0
 }
 
-// defaultStepTimeoutSeconds is the fallback for ProvisionScriptInput.
-// StepTimeoutSeconds when unset. The composed script is streamed over a
+// DefaultStepTimeoutSeconds is the fallback for ProvisionScriptInput.
+// StepTimeoutSeconds when unset, and the default for
+// DEVM_INSTALL_STEP_TIMEOUT_S. The composed script is streamed over a
 // single `tart exec`, so a command that hangs blocks the whole exec — not
-// just its own step — which would hang `devm shell` indefinitely. Matches
-// the old per-step provisioner's DEVM_INSTALL_STEP_TIMEOUT_S default.
-const defaultStepTimeoutSeconds = 600
+// just its own step — which would hang `devm shell` indefinitely.
+const DefaultStepTimeoutSeconds = 600
 
 // serviceHealthPollSeconds bounds how long the composed script waits for
-// each declared service to reach a healthy state before aborting. Matches
-// the old per-step provisioner's enableStartServices poll budget.
+// each declared service to reach a healthy state before aborting.
 const serviceHealthPollSeconds = 10
 
 // RenderProvisionBundleScript composes the bundle-extract prerequisites that
@@ -126,9 +122,9 @@ func RenderProvisionBundleScript(in ProvisionScriptInput) []byte {
 	p("sudo touch %s", inProgressMarker)
 	p("echo ::devm:stage:bundle::")
 	// (2) extract the bundle (tar on stdin) and run the extractor for CA/symlinks
-	p("sudo mkdir -p /opt/devm")
-	p("sudo tar -xC /opt/devm")    // consumes stdin
-	p("sudo /opt/devm/install.sh") // CA install + PATH symlink + mutagen-agent
+	p("sudo mkdir -p %s", guestpath.Root)
+	p("sudo tar -xC %s", guestpath.Root)  // consumes stdin
+	p("sudo %s", guestpath.InstallScript) // CA install + PATH symlink + mutagen-agent
 
 	// The base image bakes a policy-drop nftables lock (image/builder.go's
 	// nftables-locked.conf) into every fresh clone. softnet is the egress
@@ -143,7 +139,7 @@ func RenderProvisionBundleScript(in ProvisionScriptInput) []byte {
 	// MacTimezone means the CLI couldn't resolve the Mac's zone —
 	// leave the guest at its baked UTC default rather than fail.
 	if in.MacTimezone != "" {
-		p("sudo timedatectl set-timezone %s", shellSingleQuoted(in.MacTimezone))
+		p("sudo timedatectl set-timezone %s", shellquote.Quote(in.MacTimezone))
 	}
 
 	return []byte(b.String())
@@ -163,7 +159,7 @@ func RenderProvisionUserScript(in ProvisionScriptInput) []byte {
 	p := func(f string, a ...any) { fmt.Fprintf(&b, f+"\n", a...) }
 	stepTimeout := in.StepTimeoutSeconds
 	if stepTimeout <= 0 {
-		stepTimeout = defaultStepTimeoutSeconds
+		stepTimeout = DefaultStepTimeoutSeconds
 	}
 
 	p("#!/bin/bash")
@@ -194,13 +190,13 @@ func RenderProvisionUserScript(in ProvisionScriptInput) []byte {
 				p("echo ::devm:stage:packages::")
 				quoted := make([]string, len(in.Packages))
 				for i, pkg := range in.Packages {
-					quoted[i] = shellSingleQuoted(pkg)
+					quoted[i] = shellquote.Quote(pkg)
 				}
 				p("apt_run install -y %s", strings.Join(quoted, " "))
 			}
 			if in.InstallWrapperBody != "" {
 				p("echo ::devm:stage:install::")
-				p("timeout %d %s bash -eo pipefail -c %s", stepTimeout, guestWrapper, shellSingleQuoted(in.InstallWrapperBody))
+				p("timeout %d %s bash -eo pipefail -c %s", stepTimeout, guestpath.Wrapper, shellquote.Quote(in.InstallWrapperBody))
 			}
 			if in.Docker {
 				p("echo ::devm:stage:docker::")
@@ -223,14 +219,14 @@ func RenderProvisionUserScript(in ProvisionScriptInput) []byte {
 			// Runs THROUGH with-devm-env for auto-cd + terminfo setup. The
 			// dispatcher loops over /opt/devm/templates/*.sh (each idempotent),
 			// so re-running on a warm boot is safe.
-			p("%s bash %s", guestWrapper, guestDispatcher)
+			p("%s bash %s", guestpath.Wrapper, guestpath.Dispatcher)
 		}
 		if in.StartupWrapperBody != "" {
 			p("echo ::devm:stage:startup::")
 			// One timeout budget for the whole body, run as a single bash
 			// process — env exports / cd from an earlier line stay visible
 			// to a later one.
-			p("timeout %d %s bash -eo pipefail -c %s", stepTimeout, guestWrapper, shellSingleQuoted(in.StartupWrapperBody))
+			p("timeout %d %s bash -eo pipefail -c %s", stepTimeout, guestpath.Wrapper, shellquote.Quote(in.StartupWrapperBody))
 		}
 	}
 

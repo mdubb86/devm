@@ -4,9 +4,9 @@ across two `volumes:` entries.
 Under the mutagen-volumes model every mirrored entity (the primary
 repo and every `volumes:`/`repos:` entry) is keyed by its resolved
 mutagen sync LABEL, not by its `volumes:` map key or repo name --
-mirrorMacDir (internal/serviceapi/volumes.go) is
+MirrorMacDir (internal/host/volumes.go) is
 `<RuntimeDir>/<projectID>/<label>/`. A `volumes:` entry's default
-label is the leaf dir of its guest `path:` (resolveVolumeLabel);
+label is the leaf dir of its guest `path:` (schema.Volume.ResolveLabel);
 `devm volume ls` itself is not yet updated for this model (still
 prints the `volumes/<project>/<name>` shape -- see its
 TODO(Task 17) comment), so this test inspects mirror paths directly
@@ -34,42 +34,37 @@ def test_storage_naming_primary_and_secondary(devm, workspace):
         volumes={"mydata": "/mnt/mydata"},
     )
 
-    try:
-        r = subprocess.run(
-            [devm.path, "start"], cwd=str(workspace.path),
-            capture_output=True, timeout=300,
-        )
-        assert r.returncode == 0, f"cold-start failed:\n{r.stderr.decode()}"
+    devm.approve()
+    r = subprocess.run(
+        [devm.path, "start"], cwd=str(workspace.path),
+        capture_output=True, timeout=300,
+    )
+    assert r.returncode == 0, f"cold-start failed:\n{r.stderr.decode()}"
 
-        # Hello-World ships a `README` (no extension).
-        r = subprocess.run(
-            [devm.path, "shell", "--", "ls", f"/home/devm/{primary_label}"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
-        assert r.returncode == 0, r.stderr.decode()
-        assert "README" in r.stdout.decode(), (
-            f"primary tree missing README; got:\n{r.stdout.decode()}"
-        )
+    # Hello-World ships a `README` (no extension).
+    r = subprocess.run(
+        [devm.path, "shell", "--", "ls", f"/home/devm/{primary_label}"],
+        cwd=str(workspace.path), capture_output=True, timeout=60,
+    )
+    assert r.returncode == 0, r.stderr.decode()
+    assert "README" in r.stdout.decode(), (
+        f"primary tree missing README; got:\n{r.stdout.decode()}"
+    )
 
-        # Primary: mirror keyed by its resolved label (BareCloneName),
-        # not the Mac cwd basename or the `repos:` map key ("main").
-        primary_mirror = mirror_path(workspace.vm_name, primary_label)
-        assert (primary_mirror / "README").exists(), (
-            f"primary Mac mirror missing README at {primary_mirror}"
-        )
+    # Primary: mirror keyed by its resolved label (BareCloneName),
+    # not the Mac cwd basename or the `repos:` map key ("main").
+    primary_mirror = mirror_path(workspace.vm_name, primary_label)
+    assert (primary_mirror / "README").exists(), (
+        f"primary Mac mirror missing README at {primary_mirror}"
+    )
 
-        # Named volume: mirror keyed by the leaf dir of its guest path
-        # ("mydata"), not the `volumes:` map key -- here they happen to
-        # match, but the naming rule is path-leaf-derived, not key-derived.
-        secondary_mirror = mirror_path(workspace.vm_name, "mydata")
-        assert secondary_mirror.is_dir(), (
-            f"secondary volume mirror missing at {secondary_mirror}"
-        )
-    finally:
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
+    # Named volume: mirror keyed by the leaf dir of its guest path
+    # ("mydata"), not the `volumes:` map key -- here they happen to
+    # match, but the naming rule is path-leaf-derived, not key-derived.
+    secondary_mirror = mirror_path(workspace.vm_name, "mydata")
+    assert secondary_mirror.is_dir(), (
+        f"secondary volume mirror missing at {secondary_mirror}"
+    )
 
 
 @pytest.mark.timeout(60)
@@ -79,6 +74,7 @@ def test_volume_label_collision_rejected_then_resolved(devm, workspace):
     colliding = {"a": "/mnt/data", "b": "/srv/data"}
     workspace.write_devmyaml(no_repo=True, volumes=colliding)
 
+    devm.approve()
     r = subprocess.run(
         [devm.path, "reconcile"], cwd=str(workspace.path),
         capture_output=True, timeout=30,
@@ -97,14 +93,19 @@ def test_volume_label_collision_rejected_then_resolved(devm, workspace):
     resolved = {"a": "/mnt/data", "b": {"path": "/srv/data", "label": "data-b"}}
     workspace.write_devmyaml(no_repo=True, volumes=resolved)
 
+    devm.approve()
     r = subprocess.run(
         [devm.path, "reconcile"], cwd=str(workspace.path),
         capture_output=True, timeout=30,
     )
-    # rc=0: no changes; rc=2: pending changes need confirmation — both
-    # are validation-passed (validation-failed would be rc=1).
-    assert r.returncode in (0, 2), (
-        "reconcile should accept the config once the label collision is "
-        f"resolved: rc={r.returncode} stdout={r.stdout.decode()!r} "
-        f"stderr={r.stderr.decode()!r}"
+    # The project was never started, so it has no VM: reconcile applies
+    # nothing, offers no recreate, and exits 0 (internal/skills/
+    # lifecycle.md, "devm reconcile"). Validation failing would be rc=1
+    # with a schema error on stderr.
+    out = r.stdout.decode()
+    assert r.returncode == 0, (
+        "reconcile should accept the config once the label collision is resolved: "
+        f"rc={r.returncode} stdout={out!r} stderr={r.stderr.decode()!r}"
     )
+    assert "Sandbox stopped; config changes will apply on next `devm start`." in out, out
+    assert "recreate" not in out, out

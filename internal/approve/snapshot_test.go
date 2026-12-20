@@ -28,7 +28,7 @@ func TestStore_WriteReadRoundtripUserBothFiles(t *testing.T) {
 	s, _ := newTestStore(t)
 	dv := []byte("project:\n  name: p\n")
 	me := []byte("env:\n  DEBUG: 1\n")
-	require.NoError(t, s.Write("proj-1", dv, me, nil, nil, "user"))
+	require.NoError(t, s.Write("proj-1", dv, me, nil, nil, nil, "user"))
 	snap, ok, err := s.Read("proj-1")
 	require.NoError(t, err)
 	require.True(t, ok)
@@ -41,7 +41,7 @@ func TestStore_WriteReadRoundtripUserBothFiles(t *testing.T) {
 func TestStore_WriteReadRoundtripNoMeYAML(t *testing.T) {
 	s, _ := newTestStore(t)
 	dv := []byte("project:\n  name: p\n")
-	require.NoError(t, s.Write("proj-1", dv, nil, nil, nil, "guest"))
+	require.NoError(t, s.Write("proj-1", dv, nil, nil, nil, nil, "guest"))
 	snap, ok, err := s.Read("proj-1")
 	require.NoError(t, err)
 	require.True(t, ok)
@@ -55,7 +55,7 @@ func TestStore_WriteReadRoundtripScriptFiles(t *testing.T) {
 	dv := []byte("project:\n  name: p\n")
 	sh := []byte("install() { true; }\n")
 	meSH := []byte("me_override() { true; }\n")
-	require.NoError(t, s.Write("proj-1", dv, nil, sh, meSH, "user"))
+	require.NoError(t, s.Write("proj-1", dv, nil, sh, meSH, nil, "user"))
 	snap, ok, err := s.Read("proj-1")
 	require.NoError(t, err)
 	require.True(t, ok)
@@ -67,8 +67,8 @@ func TestStore_WriteIsAtomic(t *testing.T) {
 	// Write twice; the second must fully replace the first (no torn
 	// hybrid). Assert via re-Read matches the second write.
 	s, root := newTestStore(t)
-	require.NoError(t, s.Write("proj-1", []byte("first"), []byte("first-me"), []byte("first-sh"), []byte("first-me-sh"), "user"))
-	require.NoError(t, s.Write("proj-1", []byte("second"), nil, nil, nil, "guest"))
+	require.NoError(t, s.Write("proj-1", []byte("first"), []byte("first-me"), []byte("first-sh"), []byte("first-me-sh"), nil, "user"))
+	require.NoError(t, s.Write("proj-1", []byte("second"), nil, nil, nil, nil, "guest"))
 	snap, ok, err := s.Read("proj-1")
 	require.NoError(t, err)
 	require.True(t, ok)
@@ -89,7 +89,7 @@ func TestHashFile_DeterministicAndDifferent(t *testing.T) {
 
 func TestStore_WriteRejectsEmptyProjectID(t *testing.T) {
 	s, _ := newTestStore(t)
-	err := s.Write("", []byte("x"), nil, nil, nil, "user")
+	err := s.Write("", []byte("x"), nil, nil, nil, nil, "user")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "projectID")
 }

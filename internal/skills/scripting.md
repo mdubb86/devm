@@ -1,6 +1,6 @@
 ---
 name: scripting
-description: Author project scripts in devm.sh / devm.me.sh. Same functions run on both sides — in the guest via `gdevm run <fn>`, on the Mac via `devm run <fn>` — with $DEVM_SIDE telling the script which side it's on.
+description: Author project scripts in devm.sh / devm.me.sh. Same functions run on both sides with `devm run <fn>`, in the guest and on the Mac, with $DEVM_SIDE telling the script which side it's on.
 ---
 
 # Scripting with devm
@@ -15,11 +15,12 @@ Project tooling lives in two files at the project root:
 Both files are plain bash. Any top-level function defined in either file
 is runnable:
 
-- In the guest: `gdevm run <fn> [args]` — the standard guest-side
+- In the guest: `devm run <fn> [args]` — the standard guest-side
   runner. Also sourced automatically by `install()` and `startup()` at
   provisioning, and by any `services.<name>.exec: <fn>` scalar
   reference.
-- On the Mac: `devm run <fn> [args]` — the host-side runner.
+- On the Mac: `devm run <fn> [args]` — the host-side runner. It runs
+  only approved code (see **Approval** below).
 
 `devm.me.sh` is merged into the same function set as `devm.sh`. A name
 defined in both files is a validation error (ambiguous).
@@ -67,7 +68,7 @@ fetch it at run-time from wherever secrets live for that project.
 ## Behavior details
 
 - **Positional args** passed after `<fn>` reach the function as `$1`,
-  `$2`, … Flags that start with `-` go to `devm run` / `gdevm run`
+  `$2`, … Flags that start with `-` go to `devm run`
   itself; use `--` before the args if you need to pass flag-shaped
   values to the function.
 - **`cwd`** inside the function is the project root, regardless of
@@ -79,16 +80,22 @@ fetch it at run-time from wherever secrets live for that project.
 - **Signals** (Ctrl-C / SIGTERM) sent to `devm run` are forwarded to
   the bash child, so a long-running function (dev server, build) can
   be interrupted cleanly.
-- **No daemon required** for `devm run` — the Mac-side runner loads
-  `devm.yaml` directly from disk. It works even before the project's
-  VM has ever been created, which is the point: bootstrap scripts
-  should be the easy case.
+- **Approval.** `devm run` runs the approved `devm.sh` and
+  `devm.me.sh`, with the functions, `env:` and `path:` of the approved
+  `devm.yaml` and `devm.me.yaml`. If any of the four files differs from
+  what was last approved, or nothing was ever approved, it refuses and
+  runs nothing until `devm approve`. It asks the devm daemon, which
+  holds the approval, but works before the project's VM has ever been
+  created. While a `devm start` or `devm reconcile` of the project is
+  running, it prints a line saying so and waits for it to finish.
 - **VM state doesn't gate `devm run`.** Whether the VM is absent,
   stopped, or running, `devm run` executes. If a function wants to
   probe the VM it does so in its own body.
 
 ## Errors
 
+- "has changed since it was last approved" / "have not been approved
+  yet" — run `devm approve` to review the files, then run again.
 - `no devm.sh in <project>` — the project has no `devm.sh` and no
   `devm.me.sh` defining any function. Add one.
 - `function "X" not found; available: a, b, c` — the function name

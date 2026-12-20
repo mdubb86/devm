@@ -5,7 +5,6 @@
 package tart
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -14,7 +13,6 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -28,17 +26,8 @@ func New() *Tart { return &Tart{Path: "tart"} }
 
 // RunOpts controls `tart run`.
 type RunOpts struct {
-	NoGraphics bool       // adds --no-graphics
-	DirMounts  []DirMount // each becomes a --dir=<spec> arg
-	NetSoftnet bool       // adds --net-softnet
-}
-
-// DirMount is a virtio-fs shared directory.
-type DirMount struct {
-	HostPath string
-	Tag      string // virtio-fs mount tag; empty uses Tart default ("com.apple.virtio-fs.automount")
-	ReadOnly bool
-	Name     string // friendly name shown as subdirectory under the mount tag
+	NoGraphics bool // adds --no-graphics
+	NetSoftnet bool // adds --net-softnet
 }
 
 // ExecResult is the captured output + exit code from `tart exec`.
@@ -46,7 +35,67 @@ type ExecResult struct {
 	Stdout   string
 	Stderr   string
 	ExitCode int
+	// Err is an *OutputLimitError when the guest wrote more than the
+	// exec's limit on either stream; ExitCode is then -1 and the
+	// output is cut at the limit.
+	Err error
 }
+
+// ExecOutputLimit bounds what Exec and ExecStdin keep of each of a
+// guest command's two output streams. The guest controls what it
+// writes, and the host holds it in memory; every devm command whose
+// output Exec or ExecStdin buffers (an install's log, a probe, apt's
+// output) writes far less.
+const ExecOutputLimit = 16 << 20
+
+// OutputLimitError is a guest command that wrote more than Limit bytes
+// to Stream ("stdout" or "stderr").
+type OutputLimitError struct {
+	Stream string
+	Limit  int64
+}
+
+func (e *OutputLimitError) Error() string {
+	return fmt.Sprintf("the guest command wrote more than %d bytes to %s, the most devm keeps", e.Limit, e.Stream)
+}
+
+// LimitedBuffer is a bytes.Buffer that refuses, with an
+// *OutputLimitError, the write that would take it past its limit. A
+// guest command whose output it collects then fails instead of growing
+// the host's memory without bound.
+type LimitedBuffer struct {
+	stream string
+	limit  int64
+	buf    bytes.Buffer
+	over   *OutputLimitError
+}
+
+// NewLimitedBuffer returns an empty buffer for stream that holds at most
+// limit bytes.
+func NewLimitedBuffer(stream string, limit int64) *LimitedBuffer {
+	return &LimitedBuffer{stream: stream, limit: limit}
+}
+
+func (b *LimitedBuffer) Write(p []byte) (int, error) {
+	if int64(b.buf.Len())+int64(len(p)) > b.limit {
+		b.over = &OutputLimitError{Stream: b.stream, Limit: b.limit}
+		return 0, b.over
+	}
+	return b.buf.Write(p)
+}
+
+// Err is the *OutputLimitError of the write it refused, or nil. A
+// command whose output overflowed usually dies of the closed pipe, so
+// its exit status does not carry this error; check here.
+func (b *LimitedBuffer) Err() error {
+	if b.over == nil {
+		return nil
+	}
+	return b.over
+}
+
+// String returns what the buffer holds.
+func (b *LimitedBuffer) String() string { return b.buf.String() }
 
 // VM is one entry from `tart list`.
 type VM struct {
@@ -99,9 +148,6 @@ func (t *Tart) Run(ctx context.Context, name string, opts RunOpts) (*exec.Cmd, e
 	if opts.NoGraphics {
 		args = append(args, "--no-graphics")
 	}
-	for _, m := range opts.DirMounts {
-		args = append(args, t.formatDirArg(m))
-	}
 	if opts.NetSoftnet {
 		args = append(args, "--net-softnet")
 	}
@@ -141,23 +187,11 @@ func (t *Tart) IP(ctx context.Context, name string) (string, error) {
 }
 
 // Exec runs a command inside the VM via `tart exec`. Captures stdout,
-// stderr, and exit code. Does NOT retry — callers that want defense
-// against transient tart-guest-agent transport failures should use
-// ExecWithRetry.
+// stderr, and exit code, each stream up to ExecOutputLimit. Does NOT
+// retry — callers that want defense against transient
+// tart-guest-agent transport failures should use ExecWithRetry.
 func (t *Tart) Exec(ctx context.Context, name string, argv []string) ExecResult {
-	args := append([]string{"exec", name}, argv...)
-	cmd := exec.CommandContext(ctx, t.Path, args...)
-	var so, se bytes.Buffer
-	cmd.Stdout = &so
-	cmd.Stderr = &se
-	err := cmd.Run()
-	code := 0
-	if ee, ok := err.(*exec.ExitError); ok {
-		code = ee.ExitCode()
-	} else if err != nil {
-		code = -1
-	}
-	return ExecResult{Stdout: so.String(), Stderr: se.String(), ExitCode: code}
+	return t.execBuffered(ctx, append([]string{"exec", name}, argv...), nil, ExecOutputLimit)
 }
 
 // ExecStdin runs a command inside the VM via `tart exec -i`, piping
@@ -165,13 +199,29 @@ func (t *Tart) Exec(ctx context.Context, name string, argv []string) ExecResult 
 // semantics as Exec. Use for delivering large binary payloads that
 // would overflow an argv slot.
 func (t *Tart) ExecStdin(ctx context.Context, name string, stdin io.Reader, argv []string) ExecResult {
-	args := append([]string{"exec", "-i", name}, argv...)
+	return t.ExecStdinWithStdoutLimit(ctx, name, stdin, argv, ExecOutputLimit)
+}
+
+// ExecStdinWithStdoutLimit is ExecStdin keeping up to stdoutLimit bytes
+// of stdout, for a command whose stdout can legitimately be larger than
+// ExecOutputLimit. stderr is still bounded by ExecOutputLimit: it only
+// ever carries a command's messages.
+func (t *Tart) ExecStdinWithStdoutLimit(ctx context.Context, name string, stdin io.Reader, argv []string, stdoutLimit int64) ExecResult {
+	return t.execBuffered(ctx, append([]string{"exec", "-i", name}, argv...), stdin, stdoutLimit)
+}
+
+func (t *Tart) execBuffered(ctx context.Context, args []string, stdin io.Reader, stdoutLimit int64) ExecResult {
 	cmd := exec.CommandContext(ctx, t.Path, args...)
 	cmd.Stdin = stdin
-	var so, se bytes.Buffer
-	cmd.Stdout = &so
-	cmd.Stderr = &se
+	so, se := NewLimitedBuffer("stdout", stdoutLimit), NewLimitedBuffer("stderr", ExecOutputLimit)
+	cmd.Stdout = so
+	cmd.Stderr = se
 	err := cmd.Run()
+	for _, b := range []*LimitedBuffer{so, se} {
+		if over := b.Err(); over != nil {
+			return ExecResult{Stdout: so.String(), Stderr: se.String(), ExitCode: -1, Err: over}
+		}
+	}
 	code := 0
 	if ee, ok := err.(*exec.ExitError); ok {
 		code = ee.ExitCode()
@@ -184,8 +234,7 @@ func (t *Tart) ExecStdin(ctx context.Context, name string, stdin io.Reader, argv
 // ExecBinary runs `tart exec -i <name> <argv>`, piping stdin in and
 // streaming raw stdout/stderr bytes to the supplied writers unchanged
 // (no line scanning). stdout and stderr may be nil to discard. Returns
-// the guest command's exit code. Use for binary payloads; use
-// ExecStream for text output where line-level observation matters.
+// the guest command's exit code.
 func (t *Tart) ExecBinary(ctx context.Context, name string, stdin io.Reader, stdout, stderr io.Writer, argv []string) (int, error) {
 	args := append([]string{"exec", "-i", name}, argv...)
 	cmd := exec.CommandContext(ctx, t.Path, args...)
@@ -210,57 +259,6 @@ func (t *Tart) ExecBinary(ctx context.Context, name string, stdin io.Reader, std
 	return 0, nil
 }
 
-// ExecStream runs `tart exec -i <name> <argv>`, piping stdin in and streaming
-// stdout/stderr line-by-line to onLine ("stdout"/"stderr") as they arrive.
-// Returns the guest command's exit code. Unlike Exec, output is NOT buffered
-// into ExecResult — the caller drives progress live. onLine may be nil.
-//
-// onLine is invoked from two concurrent goroutines (one per stream) with no
-// serialization between them — if it touches shared state, the caller must
-// synchronize inside onLine.
-func (t *Tart) ExecStream(ctx context.Context, name string, stdin io.Reader,
-	argv []string, onLine func(stream, line string)) (int, error) {
-	args := append([]string{"exec", "-i", name}, argv...)
-	cmd := exec.CommandContext(ctx, t.Path, args...)
-	cmd.Stdin = stdin
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return -1, err
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return -1, err
-	}
-	if err := cmd.Start(); err != nil {
-		return -1, err
-	}
-
-	var wg sync.WaitGroup
-	scan := func(r io.Reader, stream string) {
-		defer wg.Done()
-		sc := bufio.NewScanner(r)
-		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-		for sc.Scan() {
-			if onLine != nil {
-				onLine(stream, sc.Text())
-			}
-		}
-	}
-	wg.Add(2)
-	go scan(stdout, "stdout")
-	go scan(stderr, "stderr")
-	wg.Wait()
-
-	err = cmd.Wait()
-	if ee, ok := err.(*exec.ExitError); ok {
-		return ee.ExitCode(), nil
-	}
-	if err != nil {
-		return -1, err
-	}
-	return 0, nil
-}
-
 // ExecWithRetry runs Exec, and if the result is the specific
 // "Transport became inactive" (gRPC unavailable (14)) tart-guest-agent
 // flake, sleeps 2s and retries once. Any other non-zero exit is
@@ -269,7 +267,7 @@ func (t *Tart) ExecStream(ctx context.Context, name string, stdin io.Reader,
 // Use this instead of Exec when the failure of a step would kill a
 // longer-running operation (e.g. provisioning, snapshot IO, apply-live
 // template installs). Do NOT use this in polling loops that already
-// have their own retry logic (e.g. waitVMReady) — you'd double-retry.
+// have their own retry logic — you'd double-retry.
 func (t *Tart) ExecWithRetry(ctx context.Context, name string, argv []string) ExecResult {
 	r := t.Exec(ctx, name, argv)
 	if IsTransportInactive(r) {
@@ -283,6 +281,15 @@ func (t *Tart) ExecWithRetry(ctx context.Context, name string, argv []string) Ex
 	return r
 }
 
+// transportFlakeMarkers must match e2e/helpers/tart.py's
+// _TRANSPORT_FLAKE_MARKERS (TestTransportFlakeMarkersMatchPythonHelper).
+var transportFlakeMarkers = []string{
+	"Transport became inactive",
+	"unavailable (14)",
+	"SendHeader called multiple times",
+	"internal error (13)",
+}
+
 // IsTransportInactive detects tart-guest-agent's gRPC transport flakes
 // — HTTP/2 GOAWAY, connection-drop, or header-send races on the
 // guest-side RPC channel. The gRPC codes are stable across versions:
@@ -290,19 +297,12 @@ func (t *Tart) ExecWithRetry(ctx context.Context, name string, argv []string) Ex
 //	"unavailable (14)"   — UNAVAILABLE
 //	"internal error (13)" — INTERNAL
 //
-// Manifests as a non-zero exit with one of the marker strings in stderr.
-// Keep in sync with e2e/helpers/tart.py's `_TRANSPORT_FLAKE_MARKERS`.
+// Manifests as a non-zero exit with one of transportFlakeMarkers in stderr.
 func IsTransportInactive(r ExecResult) bool {
 	if r.ExitCode == 0 {
 		return false
 	}
-	markers := []string{
-		"Transport became inactive",
-		"unavailable (14)",
-		"SendHeader called multiple times",
-		"internal error (13)",
-	}
-	for _, m := range markers {
+	for _, m := range transportFlakeMarkers {
 		if strings.Contains(r.Stderr, m) {
 			return true
 		}
@@ -317,21 +317,6 @@ func (t *Tart) List(ctx context.Context) ([]VM, error) {
 		return nil, r.err
 	}
 	return parseListJSON(r.stdout)
-}
-
-func (t *Tart) formatDirArg(m DirMount) string {
-	// Tart's --dir syntax: --dir=name:hostpath[:ro][:tag=customtag]
-	spec := m.HostPath
-	if m.ReadOnly {
-		spec += ":ro"
-	}
-	if m.Tag != "" {
-		spec += ":tag=" + m.Tag
-	}
-	if m.Name != "" {
-		spec = m.Name + ":" + spec
-	}
-	return "--dir=" + spec
 }
 
 type runResult struct {

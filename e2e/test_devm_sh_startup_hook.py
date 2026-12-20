@@ -19,49 +19,44 @@ def test_startup_hook_runs_every_boot(workspace, devm):
         '  echo "HELLO=${HELLO:-<unset>} TS=$(date +%s)" > /home/devm/startup-marker\n'
         "}\n"
     )
-    try:
-        first_start = subprocess.run(
-            [devm.path, "start"], cwd=str(workspace.path),
-            capture_output=True, timeout=180,
-        )
-        assert first_start.returncode == 0, first_start.stderr.decode()
+    devm.approve()
+    first_start = subprocess.run(
+        [devm.path, "start"], cwd=str(workspace.path),
+        capture_output=True, timeout=180,
+    )
+    assert first_start.returncode == 0, first_start.stderr.decode()
 
-        read_first = subprocess.run(
-            [devm.path, "shell", "--", "cat", "/home/devm/startup-marker"],
-            cwd=str(workspace.path), capture_output=True, timeout=30,
-        )
-        assert read_first.returncode == 0
-        first_content = read_first.stdout.decode()
-        assert "HELLO=world" in first_content
+    read_first = subprocess.run(
+        [devm.path, "shell", "--", "cat", "/home/devm/startup-marker"],
+        cwd=str(workspace.path), capture_output=True, timeout=30,
+    )
+    assert read_first.returncode == 0
+    first_content = read_first.stdout.decode()
+    assert "HELLO=world" in first_content
 
-        time.sleep(2)
+    time.sleep(2)
 
-        stop = subprocess.run(
-            [devm.path, "stop", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=120,
-        )
-        assert stop.returncode == 0, stop.stderr.decode()
+    stop = subprocess.run(
+        [devm.path, "stop"],
+        cwd=str(workspace.path), capture_output=True, timeout=120,
+    )
+    assert stop.returncode == 0, stop.stderr.decode()
 
-        second_start = subprocess.run(
-            [devm.path, "start"], cwd=str(workspace.path),
-            capture_output=True, timeout=180,
-        )
-        assert second_start.returncode == 0, second_start.stderr.decode()
+    second_start = subprocess.run(
+        [devm.path, "start"], cwd=str(workspace.path),
+        capture_output=True, timeout=180,
+    )
+    assert second_start.returncode == 0, second_start.stderr.decode()
 
-        read_second = subprocess.run(
-            [devm.path, "shell", "--", "cat", "/home/devm/startup-marker"],
-            cwd=str(workspace.path), capture_output=True, timeout=30,
-        )
-        assert read_second.returncode == 0
-        second_content = read_second.stdout.decode()
-        assert "HELLO=world" in second_content
+    read_second = subprocess.run(
+        [devm.path, "shell", "--", "cat", "/home/devm/startup-marker"],
+        cwd=str(workspace.path), capture_output=True, timeout=30,
+    )
+    assert read_second.returncode == 0
+    second_content = read_second.stdout.decode()
+    assert "HELLO=world" in second_content
 
-        assert first_content != second_content, (
-            "startup marker must be rewritten on every boot; "
-            f"first={first_content!r}, second={second_content!r}"
-        )
-    finally:
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
+    assert first_content != second_content, (
+        "startup marker must be rewritten on every boot; "
+        f"first={first_content!r}, second={second_content!r}"
+    )

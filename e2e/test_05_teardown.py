@@ -26,12 +26,12 @@ import time
 import pexpect
 import pytest
 
-from helpers import Shell
+from helpers import COLD_START_TEST_TIMEOUT, Shell
 
 pytestmark = pytest.mark.devm
 
 
-@pytest.mark.timeout(90)
+@pytest.mark.timeout(COLD_START_TEST_TIMEOUT)
 def test_teardown(workspace, devm, tart_sandbox):
     with Shell(devm, cwd=str(workspace.path)) as sh:
         sh.expect_prompt(timeout=60)

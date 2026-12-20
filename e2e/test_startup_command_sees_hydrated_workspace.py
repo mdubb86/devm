@@ -43,6 +43,7 @@ def test_multi_repo_startup_commands_see_hydrated(devm, workspace):
         f"  (cd /home/devm/{SECONDARY_LABEL} && check-secondary)\n"
         "}\n"
     )
+    devm.approve()
     r = subprocess.run([devm.path, "start"], cwd=str(workspace.path),
                        capture_output=True, timeout=300)
     assert r.returncode == 0, r.stderr.decode()

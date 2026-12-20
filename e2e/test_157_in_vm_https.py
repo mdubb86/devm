@@ -24,35 +24,35 @@ What this pins (design: docs/superpowers/specs/2026-08-05-in-vm-https-design.md)
     resolver intercepts it); `getent hosts <db-hostname>` (direct)
     answers `127.0.0.1`.
   - `curl -fsS https://<api-hostname>/` succeeds with NO `-k` — the
-    guest already trusts the devm CA, so the guest-origin listener's
+    guest already trusts the guest CA, so the guest-origin listener's
     leaf verifies. This is the headline assertion the whole feature
     exists for.
   - `curl -fsS http://<api-hostname>/` also succeeds — scheme parity
     with the Mac, which serves both from the same ProxyServer.
-  - cert-identity parity: the issuer of the leaf served in-guest (via
-    the daemon's guest-origin listener) equals the issuer of the leaf
-    the Mac serves for the *same* hostname (via the browser-facing
-    listener) — both draw from the same `*CA` instance, standing in for
-    design spec contract test #4.
+  - CA split: for the *same* hostname, the leaf served in-guest (via the
+    daemon's guest-origin listener) is issued by the guest CA, and the
+    leaf the Mac gets (via the browser-facing listener) is issued by the
+    browser CA.
   - the `direct: true` service is reachable in-guest on its own port via
     raw TCP (loopback, no HTTP framing) — traffic never left the guest.
   - `pgrep -x caddy` exits non-zero — no in-guest Caddy process; the
     guest's HTTP router was deleted, not just unconfigured.
   - an unregistered `.test` hostname still hairpins to the guest-origin
     listener (TLS handshake succeeds — the CA signs a leaf for any SNI)
-    but gets a 502 with a "no route configured" body from `Routes.Lookup`
-    failing — the unknown-host path, same body the Mac-facing listener
-    would give (`write502NoRoute`, internal/serviceapi/proxy.go).
+    but gets a 421 "misdirected request": the listener's Host mux
+    matches neither this project nor a declared peer
+    (`guestOriginHandler.ServeHTTP`, internal/host/guestorigin.go).
 
 What it doesn't cover (pinned elsewhere per the design doc):
   - The pure `egress.target()` dstIP-branch table — `internal/softnet/egress_test.go`.
-  - The guest-origin backend-pin (route-local must not leak a Mac
-    localhost backend) — a pure test alongside `guestorigin.go`.
+  - The guest-origin backend-pin (a route's BackendHost must not leak a
+    Mac localhost backend) — a pure test alongside `guestorigin.go`.
   - The softnet `.test` answer table itself (hairpin/loopback/pass-through
     per name shape, under every policy) — `internal/softnet/dns_test.go`.
 """
 from __future__ import annotations
 
+import re
 import subprocess
 import time
 
@@ -81,6 +81,18 @@ _API_RESPONSE = (
     "\\r\\n"
     f"{API_BODY}"
 )
+
+
+GUEST_CA_CN = "devm-e2e Guest CA"
+BROWSER_CA_CN = "devm-e2e Browser CA"
+
+
+def _issuer_cn(issuer_line: str) -> str:
+    """CN from `openssl x509 -noout -issuer` output. The Mac side may run
+    OpenSSL (`issuer=O=x, CN=y`) or LibreSSL (`issuer= /O=x/CN=y`)."""
+    m = re.search(r"CN\s*=\s*([^,/\n]+)", issuer_line)
+    assert m, f"no CN in issuer line {issuer_line!r}"
+    return m.group(1).strip()
 
 
 @pytest.mark.slow
@@ -118,6 +130,7 @@ def test_in_vm_https(workspace, devm, sandbox_name):
         },
     )
 
+    devm.approve()
     shell = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=480,
@@ -191,10 +204,10 @@ def test_in_vm_https(workspace, devm, sandbox_name):
         f"unexpected body over http: {http_result.stdout.decode()!r}"
     )
 
-    # ---- Assertion 4: cert-identity parity — same issuer in-guest
-    # ---- (via the guest-origin listener) and on the Mac (via the
-    # ---- browser-facing ProxyServer listener) for the same hostname.
-    # ---- Both draw from the same *CA instance. ----
+    # ---- Assertion 4: CA split — for the same hostname, the in-guest
+    # ---- leaf (guest-origin listener) is issued by the guest CA and the
+    # ---- Mac leaf (browser-facing ProxyServer listener) by the browser
+    # ---- CA. ----
     issuer_cmd = (
         "openssl s_client -connect {host}:443 -servername {sni} "
         "</dev/null 2>/dev/null | openssl x509 -noout -issuer"
@@ -222,9 +235,13 @@ def test_in_vm_https(workspace, devm, sandbox_name):
     )
     mac_issuer_str = mac_issuer.stdout.decode().strip()
 
-    assert guest_issuer_str == mac_issuer_str, (
-        f"cert issuer mismatch for {api_hostname!r}: "
-        f"guest={guest_issuer_str!r} mac={mac_issuer_str!r}"
+    assert _issuer_cn(guest_issuer_str) == GUEST_CA_CN, (
+        f"in-guest leaf for {api_hostname!r} must be issued by the guest CA; "
+        f"got issuer {guest_issuer_str!r}"
+    )
+    assert _issuer_cn(mac_issuer_str) == BROWSER_CA_CN, (
+        f"Mac leaf for {api_hostname!r} must be issued by the browser CA; "
+        f"got issuer {mac_issuer_str!r}"
     )
 
     # ---- Assertion 5: the direct service answers on its own port
@@ -263,8 +280,8 @@ def test_in_vm_https(workspace, devm, sandbox_name):
     )
 
     # ---- Assertion 7: unknown hostname — TLS still terminates (the CA
-    # ---- signs a leaf for any SNI) but the daemon's guest-origin
-    # ---- listener has no route for it: 502, body mentions "no route".
+    # ---- signs a leaf for any SNI) but the guest-origin listener's Host
+    # ---- mux matches neither this project nor a peer: 421.
     # ---- No -f here (it would suppress the body we need to inspect). ----
     nope = devm_exec_with_retry(
         devm.path,
@@ -273,10 +290,7 @@ def test_in_vm_https(workspace, devm, sandbox_name):
         cwd=str(workspace.path), timeout=15,
     )
     nope_out = nope.stdout.decode()
-    assert "HTTP_STATUS:502" in nope_out, (
-        f"unknown hostname {nope_hostname!r} should 502; full output: {nope_out!r}"
-    )
-    assert "no route" in nope_out, (
-        f"502 body for unknown hostname {nope_hostname!r} should mention "
-        f"'no route'; full output: {nope_out!r}"
+    assert nope_out == "misdirected request\n\nHTTP_STATUS:421", (
+        f"unknown hostname {nope_hostname!r} should get 421 'misdirected "
+        f"request'; full output: {nope_out!r}"
     )

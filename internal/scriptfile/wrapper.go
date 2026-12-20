@@ -11,19 +11,30 @@ import (
 // no PATH prepend, no cd). DevmShPath / DevmMeShPath default to the
 // guest install paths when empty, so guest callers don't need to set
 // them; host-side callers pass the Mac project root's devm.sh /
-// devm.me.sh instead.
+// devm.me.sh instead. ScriptsDirArg, when set, takes both from the
+// directory the script's first argument names instead, shifting it off
+// before the function's: a script rendered on one machine and run on
+// another names no path on either.
 type WrapperInput struct {
-	FunctionName string
-	Env          map[string]string
-	PathPrepend  []string
-	Cwd          string
-	DevmShPath   string
-	DevmMeShPath string
+	FunctionName  string
+	Env           map[string]string
+	PathPrepend   []string
+	Cwd           string
+	DevmShPath    string
+	DevmMeShPath  string
+	ScriptsDirArg bool
 }
 
+// DevmSH and DevmMeSH are the scripts' file names, which a
+// ScriptsDirArg script sources from its directory.
 const (
-	guestDevmSH   = "/home/devm/devm.sh"
-	guestDevmMeSH = "/home/devm/devm.me.sh"
+	DevmSH   = "devm.sh"
+	DevmMeSH = "devm.me.sh"
+)
+
+const (
+	guestDevmSH   = "/home/devm/" + DevmSH
+	guestDevmMeSH = "/home/devm/" + DevmMeSH
 )
 
 // RenderWrapper produces a bash script body that sources the project's
@@ -48,22 +59,30 @@ func RenderWrapper(in WrapperInput) (string, error) {
 		}
 	}
 	if len(in.PathPrepend) > 0 {
-		fmt.Fprintf(&b, "export PATH=\"%s:$PATH\"\n", strings.Join(in.PathPrepend, ":"))
+		fmt.Fprintf(&b, "export PATH=\"%s:$PATH\"\n", bashEscape(strings.Join(in.PathPrepend, ":")))
 	}
 
-	devmSh := in.DevmShPath
-	if devmSh == "" {
-		devmSh = guestDevmSH
+	if in.ScriptsDirArg {
+		b.WriteString("__devm_scripts=$1\n")
+		b.WriteString("shift\n")
+		fmt.Fprintf(&b, "source \"$__devm_scripts/%s\"\n", DevmSH)
+		fmt.Fprintf(&b, "[ -f \"$__devm_scripts/%[1]s\" ] && source \"$__devm_scripts/%[1]s\"\n", DevmMeSH)
+		b.WriteString("unset __devm_scripts\n")
+	} else {
+		devmSh := in.DevmShPath
+		if devmSh == "" {
+			devmSh = guestDevmSH
+		}
+		devmMeSh := in.DevmMeShPath
+		if devmMeSh == "" {
+			devmMeSh = guestDevmMeSH
+		}
+		fmt.Fprintf(&b, "source \"%s\"\n", bashEscape(devmSh))
+		fmt.Fprintf(&b, "[ -f \"%[1]s\" ] && source \"%[1]s\"\n", bashEscape(devmMeSh))
 	}
-	devmMeSh := in.DevmMeShPath
-	if devmMeSh == "" {
-		devmMeSh = guestDevmMeSH
-	}
-	fmt.Fprintf(&b, "source %s\n", devmSh)
-	fmt.Fprintf(&b, "[ -f %s ] && source %s\n", devmMeSh, devmMeSh)
 
 	if in.Cwd != "" {
-		fmt.Fprintf(&b, "cd \"%s\"\n", in.Cwd)
+		fmt.Fprintf(&b, "cd \"%s\"\n", bashEscape(in.Cwd))
 	}
 
 	fmt.Fprintf(&b, "%s \"$@\"\n", in.FunctionName)
@@ -71,11 +90,13 @@ func RenderWrapper(in WrapperInput) (string, error) {
 }
 
 // bashEscape prepares a value for a double-quoted bash string literal:
-// backslash-escape `\`, `"`, and `$`. That's enough for env values that
-// hold arbitrary bytes; there is no shell-command interpretation intended.
+// backslash-escape `\`, `"`, `$` and the backtick, the characters bash
+// interprets inside double quotes, so the value is data and nothing in
+// it runs.
 func bashEscape(v string) string {
 	v = strings.ReplaceAll(v, `\`, `\\`)
 	v = strings.ReplaceAll(v, `"`, `\"`)
 	v = strings.ReplaceAll(v, `$`, `\$`)
+	v = strings.ReplaceAll(v, "`", "\\`")
 	return v
 }

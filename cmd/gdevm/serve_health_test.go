@@ -41,7 +41,7 @@ func TestServeHealth_Returns200WithUptime(t *testing.T) {
 // serveMain actually serves /v1/health, not just healthHandler in
 // isolation.
 func TestServeMain_RegistersHealthEndpoint(t *testing.T) {
-	t.Setenv("DEVM_GDEVM_SERVE_ADDR", "127.0.0.1:0")
+	t.Setenv("DEVM_SERVE_ADDR", "127.0.0.1:0")
 	t.Cleanup(func() { signal.Reset(syscall.SIGTERM, syscall.SIGINT) })
 
 	done := make(chan int)

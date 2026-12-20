@@ -1,4 +1,4 @@
-"""Contract e2e: the PRODUCTION `devm` binary, exec'd as `softnet` (via a
+"""e2e: the PRODUCTION `devm` binary, exec'd as `softnet` (via a
 symlink, exactly as tart resolves `--net-softnet` on $PATH), driven purely
 through the control-socket protocol.
 
@@ -92,7 +92,7 @@ def _cleanup(name: str, proc, softnet_bin: Path):
     subprocess.run(["tart", "delete", name], capture_output=True, timeout=15)
 
 
-@pytest.mark.contract
+@pytest.mark.devm
 def test_softnet_production_egress_locked_then_enforced():
     # --- build the PRODUCTION binary and symlink it as `softnet` on $PATH ---
     bindir = Path(

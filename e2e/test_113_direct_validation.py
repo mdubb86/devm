@@ -20,8 +20,8 @@ What this pins:
 
 What it doesn't cover (tested elsewhere, requires a VM):
   - Everything downstream of a valid `direct: true` config — DNS
-    answering VM_IP, the `svc_ingress` firewall rule, Caddyfile
-    exclusion, live reconcile — see test_110/111/112.
+    answering VM_IP, the `svc_ingress` firewall rule, live
+    reconcile — see test_110/111/112.
 """
 from __future__ import annotations
 

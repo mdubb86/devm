@@ -8,8 +8,16 @@
 //	{"op":"bind","ip":"127.42.0.5","port":80,"proto":"tcp"}
 //
 // The helper binds the requested socket and hands the FD back via
-// SCM_RIGHTS. Access control: UDS mode 0660, group _devm; requesting
-// process EUID must be a member of _devm.
+// SCM_RIGHTS. Access control is the socket file's mode and owner alone:
+// mode 0660, owner root, group _devm, so only root and _devm members can
+// connect. There is no per-connection credential check. If the group
+// cannot be set the socket keeps the group it was created with, not
+// _devm, so the devm daemon cannot connect: it fails closed.
+//
+// With --log-store DIR (the installer passes
+// identity.Config.HelperLogStoreDir, under /Library/Logs) it logs into
+// that store, readable by the user so `devm logs` can show it; without
+// it, to stderr.
 //
 // (prod identity values shown above; e2e install uses
 // com.devm.e2e.helper, /var/run/devm-e2e-helper.sock, _devm-e2e, and
@@ -22,7 +30,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -33,34 +43,76 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/mdubb86/devm/internal/daemonlog"
+	"github.com/mdubb86/devm/internal/helper/helperwire"
 	"github.com/mdubb86/devm/internal/identity"
+	"github.com/mdubb86/devm/internal/logstore"
 )
 
 // cfg is this binary's compiled-in daemon identity (prod vs. e2e),
 // loaded once at package init via the -X identity.Profile ldflag.
 var cfg = identity.Load()
 
-// poolFmt is a devm-wide convention (not per-profile identity).
-const poolFmt = "127.42.0.%d"
-
-type request struct {
-	Op    string `json:"op"`
-	IP    string `json:"ip"`
-	Port  int    `json:"port"`
-	Proto string `json:"proto"`
-}
-
-type response struct {
-	OK    bool   `json:"ok"`
-	Error string `json:"error,omitempty"`
-}
+const usage = "usage: devm-helper [--" + helperwire.LogStoreFlag + " DIR]"
 
 func main() {
 	log.SetPrefix("devm-helper: ")
 	log.SetFlags(log.LstdFlags)
-	if err := run(); err != nil {
-		log.Fatal(err)
+	store, err := parseArgs(os.Args[1:])
+	if err != nil {
+		log.Fatalf("%v\n%s", err, usage)
 	}
+	if store != nil {
+		// A helper that cannot log to its store still serves binds,
+		// which every project's ports depend on; its log stays on
+		// stderr, which launchd keeps in the helper's err file.
+		if _, err := logToStore(*store); err != nil {
+			daemonlog.Errorf(context.Background(), "%v; logging to stderr instead", err)
+		}
+	}
+	if err := run(); err != nil {
+		daemonlog.Errorf(context.Background(), "%v", err)
+		os.Exit(1)
+	}
+}
+
+// parseArgs returns the log store the helper writes to, nil when it
+// was not given one, in which case it logs to stderr.
+func parseArgs(args []string) (*string, error) {
+	fs := flag.NewFlagSet("devm-helper", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	store := fs.String(helperwire.LogStoreFlag, "", "")
+	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+	if fs.NArg() > 0 {
+		return nil, fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
+	set := false
+	fs.Visit(func(f *flag.Flag) { set = set || f.Name == helperwire.LogStoreFlag })
+	if !set {
+		return nil, nil
+	}
+	if *store == "" {
+		return nil, fmt.Errorf("--%s is empty", helperwire.LogStoreFlag)
+	}
+	return store, nil
+}
+
+// logToStore makes the store at dir the destination of the helper's
+// log: each line one JSON record with source daemonlog.SourceHelper, as
+// the daemon writes its own. The store and its segments are readable by
+// their group, which they take from the dir above (devm's group, so the
+// user's `devm logs` can read them), and by no one else.
+func logToStore(dir string) (*logstore.Writer, error) {
+	w, err := logstore.OpenWriterWith(dir, logstore.Options{Limits: logstore.ChildLimits, DirMode: 0o750, FileMode: 0o640})
+	if err != nil {
+		return nil, err
+	}
+	// The record's source names the helper; the prefix would repeat it.
+	log.SetPrefix("")
+	daemonlog.Install(w, daemonlog.SourceHelper)
+	return w, nil
 }
 
 func run() error {
@@ -73,8 +125,7 @@ func run() error {
 // provisionAliases adds each pool address as an lo0 alias. Idempotent:
 // re-adding an existing alias succeeds with no output on macOS.
 func provisionAliases() error {
-	for n := cfg.PoolStart; n <= cfg.PoolEnd; n++ {
-		ip := fmt.Sprintf(poolFmt, n)
+	for _, ip := range cfg.PoolIPs() {
 		cmd := exec.Command("/sbin/ifconfig", "lo0", "alias", ip, "up")
 		out, err := cmd.CombinedOutput()
 		if err != nil {
@@ -111,13 +162,16 @@ func serve() error {
 
 	// Chmod to 0660; chown to root:cfg.GroupName() (root is default; only
 	// chgrp needed). The group is created at install time; if it doesn't
-	// exist, chmod still applies and the UDS is root-only until install
-	// completes.
+	// exist, chmod still applies and the devm daemon cannot connect until
+	// install completes.
 	if err := os.Chmod(socketPath, 0o660); err != nil {
 		return fmt.Errorf("chmod %s: %w", socketPath, err)
 	}
-	if grp, gerr := lookupDevmGroup(); gerr == nil {
-		_ = os.Chown(socketPath, 0, grp)
+	grp, err := lookupDevmGroup()
+	if err != nil {
+		log.Printf("group %s not found (%v); the devm daemon cannot connect to %s until install creates it", cfg.GroupName(), err, socketPath)
+	} else if err := os.Chown(socketPath, 0, grp); err != nil {
+		log.Printf("chgrp %s to %s: %v; the devm daemon cannot connect to it", socketPath, cfg.GroupName(), err)
 	}
 
 	for {
@@ -163,12 +217,13 @@ func handle(conn net.Conn) {
 
 	fd, err := bindTCP(req.IP, req.Port)
 	if err != nil {
-		writeErr(uc, err.Error())
+		resp, _ := json.Marshal(bindErrorReply(err))
+		_, _ = uc.Write(resp)
 		return
 	}
 
 	// Reply payload = JSON status; FD rides SCM_RIGHTS on the same write.
-	resp, _ := json.Marshal(response{OK: true})
+	resp, _ := json.Marshal(helperwire.Reply{OK: true})
 	oob := syscall.UnixRights(fd)
 	if _, _, err := uc.WriteMsgUnix(resp, oob, nil); err != nil {
 		log.Printf("write reply: %v", err)
@@ -187,13 +242,19 @@ func handle(conn net.Conn) {
 }
 
 func writeErr(uc *net.UnixConn, msg string) {
-	resp, _ := json.Marshal(response{OK: false, Error: msg})
+	resp, _ := json.Marshal(helperwire.Reply{OK: false, Error: msg})
 	_, _ = uc.Write(resp)
 }
 
+// bindErrorReply is the reply to a failed bind. It says when another
+// socket holds the address, which the daemon's pool-IP check relies on.
+func bindErrorReply(err error) helperwire.Reply {
+	return helperwire.Reply{OK: false, Error: err.Error(), InUse: errors.Is(err, syscall.EADDRINUSE)}
+}
+
 // parseRequest decodes a bind request. Rejects unknown ops early.
-func parseRequest(raw []byte) (request, error) {
-	var req request
+func parseRequest(raw []byte) (helperwire.Request, error) {
+	var req helperwire.Request
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return req, err
 	}
@@ -209,8 +270,8 @@ func parseRequest(raw []byte) (request, error) {
 // validateIPInPool returns nil iff ip is exactly a devm pool address
 // (127.42.0.N for N in cfg.PoolStart..cfg.PoolEnd).
 func validateIPInPool(ip string) error {
-	for n := cfg.PoolStart; n <= cfg.PoolEnd; n++ {
-		if ip == fmt.Sprintf(poolFmt, n) {
+	for _, pooled := range cfg.PoolIPs() {
+		if ip == pooled {
 			return nil
 		}
 	}

@@ -22,6 +22,7 @@ def test_failed_service_makes_devm_shell_exit_nonzero(workspace, devm):
         exec=["/bin/sh", "-c", "echo intentional fail >&2; exit 1"],
         restart="no",
     )
+    devm.approve()
     proc = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path),

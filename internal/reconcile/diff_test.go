@@ -611,8 +611,8 @@ func TestComputeTemplateChanges_ContentChanged_SurfacesAsChangeNotAdd(t *testing
 	assert.Equal(t, KindTemplateChange, got[0].Kind)
 	assert.Equal(t, "a", got[0].Service)
 	assert.Equal(t, "/etc/foo", got[0].Detail)
-	// Change, not add: Old and New both set → formatChange renders "~",
-	// not "+" (see internal/orchestrator/format.go's KindTemplateChange case).
+	// Change, not add: Old and New both set → Change.Summary renders
+	// "~", not "+".
 	assert.NotEmpty(t, got[0].Old)
 	assert.NotEmpty(t, got[0].New)
 }
@@ -1110,4 +1110,165 @@ func TestComputeAllChanges_SnapshotFieldDeltas(t *testing.T) {
 			assert.Equal(t, "pg", changes[0].Key)
 		})
 	}
+}
+
+// TestComputeAllChanges_GuestGateChange pins that a change to a guest:
+// gate's effective value is a live change, one per gate, and that an
+// unset gate equals an explicit true (its default).
+func TestComputeAllChanges_GuestGateChange(t *testing.T) {
+	off, on := false, true
+	old := schema.Config{Project: schema.Project{Name: "p"}, Guest: schema.Guest{Passthrough: &off}}
+	new := schema.Config{Project: schema.Project{Name: "p"}, Guest: schema.Guest{Propose: &on, Passthrough: &on}}
+
+	changes, err := ComputeAllChanges(old, new, t.TempDir(), t.TempDir(), nil, nil, nil, "", "")
+	require.NoError(t, err)
+	require.Len(t, changes, 1)
+	assert.Equal(t, Change{Kind: KindGuestGateChange, Key: "passthrough", Old: "false", New: "true"}, changes[0])
+	assert.Equal(t, BucketLive, changes[0].Bucket())
+}
+
+// TestComputeAllChanges_ScriptChanges pins that the approved devm.sh and
+// devm.me.sh are compared byte for byte, so an edit that keeps every
+// function name is still a change, and that each change is live and
+// pipes the bundle that carries the scripts.
+func TestComputeAllChanges_ScriptChanges(t *testing.T) {
+	files := func(sh, meSh string) schema.Config {
+		cfg := schema.Config{Project: schema.Project{Name: "p"}}
+		if sh != "" {
+			cfg.Files.DevmSH = []byte(sh)
+		}
+		if meSh != "" {
+			cfg.Files.DevmMeSH = []byte(meSh)
+		}
+		return cfg
+	}
+	cases := []struct {
+		name     string
+		old, new schema.Config
+		want     []Change
+	}{
+		{
+			name: "a body-only edit is a change",
+			old:  files("install() { touch a; }\n", ""),
+			new:  files("install() { touch b; }\n", ""),
+			want: []Change{{Kind: KindScriptChange, Key: "devm.sh"}},
+		},
+		{
+			name: "a deleted devm.me.sh is a removal",
+			old:  files("x() { :; }\n", "y() { :; }\n"),
+			new:  files("x() { :; }\n", ""),
+			want: []Change{{Kind: KindScriptRemove, Key: "devm.me.sh"}},
+		},
+		{
+			name: "a baseline recorded without the files gets them",
+			old:  files("", ""),
+			new:  files("x() { :; }\n", "y() { :; }\n"),
+			want: []Change{{Kind: KindScriptAdd, Key: "devm.sh"}, {Kind: KindScriptAdd, Key: "devm.me.sh"}},
+		},
+		{
+			name: "the same bytes are no change",
+			old:  files("x() { :; }\n", "y() { :; }\n"),
+			new:  files("x() { :; }\n", "y() { :; }\n"),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			changes, err := ComputeAllChanges(tc.old, tc.new, t.TempDir(), t.TempDir(), nil, nil, nil, "", "")
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, changes)
+			for _, c := range changes {
+				assert.Equal(t, BucketLive, c.Bucket())
+			}
+			assert.Equal(t, len(tc.want) > 0, PipesBundle(changes), "a script change pipes the bundle")
+		})
+	}
+}
+
+// A baseline recorded before it held its config files is repaired by
+// the next reconcile even when nothing else differs (no devm.sh, and a
+// current bundle fingerprint): the bundle pipe records the files.
+func TestComputeAllChanges_BaselineWithoutFilesPipesTheBundle(t *testing.T) {
+	old := schema.Config{Project: schema.Project{Name: "p"}}
+	new := schema.Config{Project: schema.Project{Name: "p"}, Files: schema.ConfigFiles{DevmYAML: []byte("project:\n  name: p\n")}}
+	changes, err := ComputeAllChanges(old, new, t.TempDir(), t.TempDir(), nil, nil, nil, "fp", "fp")
+	require.NoError(t, err)
+	assert.Equal(t, []Change{{Kind: KindBundleRefresh}}, changes)
+
+	old.Files = new.Files
+	changes, err = ComputeAllChanges(old, new, t.TempDir(), t.TempDir(), nil, nil, nil, "fp", "fp")
+	require.NoError(t, err)
+	assert.Empty(t, changes, "a baseline with its files needs nothing")
+}
+
+// TestComputeAllChanges_OriginChanges pins that a re-approved git origin
+// is a live change for each url-less repo the old config applied,
+// naming that repo's entry, and that nothing is emitted when the old
+// config has no such repo or the new one approves no origin.
+func TestComputeAllChanges_OriginChanges(t *testing.T) {
+	gh, gl := "https://github.com/acme/proj.git", "https://gitlab.example.com/acme/proj.git"
+	withOrigin := func(origin *string, repos map[string]schema.RepoConfig) schema.Config {
+		cfg := schema.Config{Project: schema.Project{Name: "p"}, Repos: repos}
+		cfg.Files.Origin = origin
+		return cfg
+	}
+	urlLess := map[string]schema.RepoConfig{"main": {Secret: "gh"}}
+	urlLessEntry := urlLess["main"]
+	withURL := map[string]schema.RepoConfig{"main": {URL: &gh, Secret: "gh"}}
+	cases := []struct {
+		name     string
+		old, new schema.Config
+		want     []Change
+	}{
+		{
+			name: "a re-approved origin",
+			old:  withOrigin(&gh, urlLess),
+			new:  withOrigin(&gl, urlLess),
+			want: []Change{{Kind: KindOriginChange, Key: "main", Old: gh, New: gl, RepoBefore: &urlLessEntry}},
+		},
+		{
+			name: "a baseline that records no origin",
+			old:  withOrigin(nil, urlLess),
+			new:  withOrigin(&gh, urlLess),
+			want: []Change{{Kind: KindOriginChange, Key: "main", New: gh, RepoBefore: &urlLessEntry}},
+		},
+		{
+			name: "the same origin is no change",
+			old:  withOrigin(&gh, urlLess),
+			new:  withOrigin(&gh, urlLess),
+		},
+		{
+			name: "no url-less repo applied: the repo change carries it",
+			old:  withOrigin(nil, withURL),
+			new:  withOrigin(&gh, urlLess),
+		},
+		{
+			name: "no origin approved: the repo change carries it",
+			old:  withOrigin(&gh, urlLess),
+			new:  withOrigin(nil, withURL),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, computeOriginChanges(tc.old, tc.new))
+			changes, err := ComputeAllChanges(tc.old, tc.new, t.TempDir(), t.TempDir(), nil, nil, nil, "", "")
+			require.NoError(t, err)
+			for _, c := range changes {
+				if c.Kind == KindOriginChange {
+					assert.Equal(t, BucketLive, c.Bucket())
+					assert.False(t, PipesBundle([]Change{c}), "an origin change pipes no bundle")
+				}
+			}
+			assert.Len(t, filterKind(changes, KindOriginChange), len(tc.want), "ComputeAllChanges emits the origin changes")
+		})
+	}
+}
+
+func filterKind(changes []Change, k ChangeKind) []Change {
+	var out []Change
+	for _, c := range changes {
+		if c.Kind == k {
+			out = append(out, c)
+		}
+	}
+	return out
 }

@@ -3,8 +3,8 @@ raw-TCP service, plus persistence across `devm stop`/`devm shell`.
 
 Modeled on test_91_docker.py — reuses its already-proven docker-in-VM
 scaffold (`docker: true`, `devm exec docker run`,
-`helpers.exec_retry.devm_exec_with_retry`) — and test_37_route_vm.py
-(the daemon's Unix-socket `/routes` HTTP probe). A real CONTAINER is
+`helpers.exec_retry.devm_exec_with_retry`) — and probes the daemon's
+Unix-socket `/routes` HTTP endpoint. A real CONTAINER is
 required here (not a host process): only a container-published port
 traverses Docker's own forward-hook DNAT, so this is the only way to
 actually exercise softnet's direct-service ingress path end to end.
@@ -31,8 +31,6 @@ What this pins:
   - a Mac-side DNS query for the hostname resolves the project's pool
     IP (`127.42.0.N`, the single Mac-side address for both direct and
     non-direct services post-B3), NOT `127.0.0.1`;
-  - the in-VM `/etc/caddy/Caddyfile` has NO block for the hostname —
-    direct services are never HTTP-fronted;
   - `<pool_ip>:<port>` is reachable from the Mac AND the banner the
     container emits round-trips correctly (proves the firewall accept
     + Docker's prerouting DNAT let an EXTERNAL connection's data
@@ -95,6 +93,7 @@ def test_direct_cold_start_split_horizon_and_persist(workspace, devm, sandbox_na
         },
     )
 
+    devm.approve()
     shell = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=480,
@@ -155,21 +154,7 @@ def test_direct_cold_start_split_horizon_and_persist(workspace, devm, sandbox_na
     )
 
     try:
-        # ---- Assertion 4: the in-VM Caddyfile has NO block for the
-        # ---- direct hostname. ----
-        caddyfile = devm_exec_with_retry(
-            devm.path, ["cat", "/etc/caddy/Caddyfile"],
-            cwd=str(workspace.path), timeout=30,
-        )
-        assert caddyfile.returncode == 0, (
-            f"reading in-VM Caddyfile failed: {caddyfile.stderr.decode()!r}"
-        )
-        assert hostname not in caddyfile.stdout.decode(), (
-            f"direct service {hostname!r} must not get a Caddy block:\n"
-            f"{caddyfile.stdout.decode()}"
-        )
-
-        # ---- Assertion 5: reachable from the Mac at VM_IP:port, AND
+        # ---- Assertion 3: reachable from the Mac at VM_IP:port, AND
         # ---- the banner round-trips — proves softnet's Mac-side direct
         # ---- listener + Docker's forward-hook DNAT actually carry real
         # ---- data through, not just a bare SYN/ACK. ----
@@ -187,7 +172,7 @@ def test_direct_cold_start_split_horizon_and_persist(workspace, devm, sandbox_na
             f"connection through"
         )
 
-        # ---- Assertion 6: split-horizon — the SAME port, with the
+        # ---- Assertion 4: split-horizon — the SAME port, with the
         # ---- SAME banner, is reachable from INSIDE the VM via
         # ---- loopback. `/dev/tcp` is a bash builtin (base image has
         # ---- bash — test_50), so this needs no extra installed
@@ -223,7 +208,7 @@ def test_direct_cold_start_split_horizon_and_persist(workspace, devm, sandbox_na
             f"stderr={reshell.stderr.decode()!r}"
         )
 
-        # ---- Assertion: still reachable (container came back via its
+        # ---- Assertion 5: still reachable (container came back via its
         # ---- restart policy once docker re-enabled post-boot). ----
         assert _wait_reachable(pool, DIRECT_PORT, timeout=60), (
             f"{pool}:{DIRECT_PORT} not reachable after stop/shell "

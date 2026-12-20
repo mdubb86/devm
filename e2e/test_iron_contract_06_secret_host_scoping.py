@@ -29,7 +29,7 @@ def _generate_ca(tmp_path):
     return ca_cert, ca_key
 
 
-@pytest.mark.devm
+@pytest.mark.contract
 def test_secret_scoped_to_bound_host(tmp_path):
     """Secret bound to api.allowed.test must NOT inject into a request to
     the local echo backend (127.0.0.1), even though allow_domains=["*"].

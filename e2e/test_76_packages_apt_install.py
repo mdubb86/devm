@@ -42,6 +42,7 @@ def test_packages_installs_apt_binary(workspace, devm, sandbox_name):
         },
     )
 
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=300,

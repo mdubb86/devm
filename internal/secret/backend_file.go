@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
 )
 
 // NewFileBackend returns a Backend that stores each secret as a
@@ -125,7 +126,7 @@ func (f *fileBackend) pathFor(account string) string {
 // Every "/"-separated segment goes through validateAccountSegment.
 func validateAccount(account string) error {
 	if account == "" {
-		return fmt.Errorf("secret: account name is empty")
+		return &InvalidAccountError{Reason: "account name is empty"}
 	}
 	for _, seg := range strings.Split(account, "/") {
 		if err := validateAccountSegment(seg); err != nil {
@@ -135,18 +136,34 @@ func validateAccount(account string) error {
 	return nil
 }
 
+// Account is the account that holds project's secret name. Each is one
+// segment, so a name never reaches into a nested directory.
+func Account(project, name string) (string, error) {
+	for _, seg := range []string{project, name} {
+		if err := validateAccountSegment(seg); err != nil {
+			return "", err
+		}
+	}
+	return project + "/" + name, nil
+}
+
 func validateAccountSegment(seg string) error {
 	if seg == "" {
-		return fmt.Errorf("secret: empty segment in account")
+		return &InvalidAccountError{Reason: "empty segment in account"}
 	}
 	if seg == "." || seg == ".." {
-		return fmt.Errorf("secret: account segment %q would escape the secrets dir", seg)
+		return &InvalidAccountError{Reason: fmt.Sprintf("account segment %q would escape the secrets dir", seg)}
 	}
 	if strings.ContainsAny(seg, `/\`+"\x00") {
-		return fmt.Errorf("secret: account segment %q contains invalid characters", seg)
+		return &InvalidAccountError{Reason: fmt.Sprintf("account segment %q contains invalid characters", seg)}
+	}
+	// Names reach the daemon's log, where a control character could
+	// forge or hide lines.
+	if strings.IndexFunc(seg, unicode.IsControl) >= 0 {
+		return &InvalidAccountError{Reason: fmt.Sprintf("account segment %q contains a control character", seg)}
 	}
 	if strings.HasPrefix(seg, ".tmp-") {
-		return fmt.Errorf("secret: account segment %q collides with the atomic-write scratch prefix", seg)
+		return &InvalidAccountError{Reason: fmt.Sprintf("account segment %q collides with the atomic-write scratch prefix", seg)}
 	}
 	return nil
 }

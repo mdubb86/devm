@@ -23,29 +23,26 @@ from __future__ import annotations
 
 import subprocess
 import time
-from pathlib import Path
 
 import pytest
 
+from helpers.slot import RUNTIME_DIR, SSH_CONFIG
+
 pytestmark = pytest.mark.devm
-
-
-def _get_runtime_dir() -> Path:
-    """The bootstrapped devm-e2e daemon's runtime directory."""
-    return Path.home() / "Library/Application Support/devm-e2e"
 
 
 @pytest.mark.slow
 @pytest.mark.timeout(900)
 def test_ssh_access_end_to_end(devm, workspace):
     """Test SSH access lifecycle: emission, connection, stop/destroy/re-emission."""
-    runtime_dir = _get_runtime_dir()
-    ssh_config = runtime_dir / "ssh_config"
+    runtime_dir = RUNTIME_DIR
+    ssh_config = SSH_CONFIG
 
     # --- Step 1-2: Cold-start and verify ssh_config file + Host block exist ---
     workspace.write_devmyaml()
 
     # Cold-start via shell (no-op exit, triggers full provisioning)
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path),
@@ -95,7 +92,7 @@ def test_ssh_access_end_to_end(devm, workspace):
     )
 
     # --- Step 5: Stop removes the Host block ---
-    devm.stop(yes=True)
+    devm.stop()
     # Small settle to ensure file is written
     time.sleep(1)
     body = ssh_config.read_text()

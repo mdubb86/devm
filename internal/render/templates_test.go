@@ -190,3 +190,94 @@ func mapKeys[K comparable, V any](m map[K]V) []K {
 	}
 	return ks
 }
+
+// renderOneTemplate renders a single template whose source is src
+// (relative to root) for cfg, returning the rendered content.
+func renderOneTemplate(t *testing.T, root, src string, files schema.ConfigFiles) (string, error) {
+	t.Helper()
+	cfg := schema.Config{
+		Project: schema.Project{Name: "myapp"},
+		Services: schema.OrderedMapOf(map[string]schema.Service{
+			"api": {Port: 8080, Templates: []schema.Template{{Source: src, Output: "/etc/out"}}},
+		}),
+		Files: files,
+	}
+	got, err := RenderTemplates(cfg, root, t.TempDir(), "myapp")
+	if err != nil {
+		return "", err
+	}
+	for _, v := range got {
+		return v, nil
+	}
+	return "", nil
+}
+
+// A template whose source is one of the four config files the guest
+// syncs renders from the config's own bytes (the approval), never the
+// working copy the guest rewrote after it.
+func TestRenderTemplates_SyncedSourceRendersFromTheConfigsBytes(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "devm.sh"), []byte("guest wrote {{.Project.Name}}\n"), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "tmpl"), 0o755))
+	require.NoError(t, os.Symlink(filepath.Join(root, "devm.sh"), filepath.Join(root, "tmpl", "conf.tmpl")))
+	files := schema.ConfigFiles{DevmSH: []byte("approved {{.Project.Name}}\n")}
+
+	for _, src := range []string{"devm.sh", "./devm.sh", "DEVM.SH", "tmpl/conf.tmpl"} {
+		got, err := renderOneTemplate(t, root, src, files)
+		require.NoError(t, err, src)
+		assert.Contains(t, got, "approved myapp", src)
+		assert.NotContains(t, got, "guest wrote", src)
+	}
+}
+
+// A synced file the approval does not have cannot be a template
+// source: what is in the folder is the guest's.
+func TestRenderTemplates_SyncedSourceAbsentFromTheApprovalIsRefused(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "devm.me.sh"), []byte("guest wrote\n"), 0o644))
+	_, err := renderOneTemplate(t, root, "devm.me.sh", schema.ConfigFiles{DevmYAML: []byte("project: {name: myapp}\n")})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "devm.me.sh")
+	assert.Contains(t, err.Error(), "not in the approved config")
+}
+
+// The config sync carries a file with one of the four names at any
+// depth, and none but the top-level ones is approved: such a source is
+// refused.
+func TestRenderTemplates_NestedSyncedNameIsRefused(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "sub"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "sub", "devm.yaml"), []byte("guest wrote\n"), 0o644))
+	_, err := renderOneTemplate(t, root, "sub/devm.yaml", schema.ConfigFiles{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "the guest can write it")
+}
+
+// A template that calls itself, directly or through another, is
+// refused before it runs.
+func TestRenderTemplates_RecursiveTemplateIsRefused(t *testing.T) {
+	for name, src := range map[string]string{
+		"direct":  `{{define "a"}}{{range 1000}}{{template "a"}}{{end}}{{end}}{{template "a"}}`,
+		"through": `{{define "a"}}{{template "b"}}{{end}}{{define "b"}}{{if true}}{{template "a"}}{{end}}{{end}}{{template "a"}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(root, "r.tmpl"), []byte(src), 0o644))
+			_, err := renderOneTemplate(t, root, "r.tmpl", schema.ConfigFiles{})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "calls itself")
+		})
+	}
+}
+
+// Ordinary templates, defines and printf included, render.
+func TestRenderTemplates_OrdinaryTemplates(t *testing.T) {
+	root := t.TempDir()
+	src := `{{range $k, $v := .Env}}{{printf "%-8s=%q" $k $v}}
+{{end}}{{if .Project.Name}}{{html "<a&b>"}}{{end}} {{printf "%5.2f" 3.14159}}`
+	require.NoError(t, os.WriteFile(filepath.Join(root, "ok.tmpl"), []byte(src), 0o644))
+	got, err := renderOneTemplate(t, root, "ok.tmpl", schema.ConfigFiles{})
+	require.NoError(t, err)
+	assert.Contains(t, got, "&lt;a&amp;b&gt;")
+	assert.Contains(t, got, " 3.14")
+}

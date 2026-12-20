@@ -29,38 +29,33 @@ def test_purge_skips_live_projects(devm, workspace, sandbox_name):
         "  true\n"
         "}\n"
     )
-    try:
-        # Cold-start creates the VM + the Mac-side volume dir.
-        r = subprocess.run(
-            [devm.path, "start"],
-            cwd=str(workspace.path), capture_output=True, timeout=300,
-        )
-        assert r.returncode == 0, f"cold-start failed:\n{r.stderr.decode()}"
+    # Cold-start creates the VM + the Mac-side volume dir.
+    devm.approve()
+    r = subprocess.run(
+        [devm.path, "start"],
+        cwd=str(workspace.path), capture_output=True, timeout=300,
+    )
+    assert r.returncode == 0, f"cold-start failed:\n{r.stderr.decode()}"
 
-        r = subprocess.run(
-            [devm.path, "shell", "--", "sudo", "sh", "-c",
-             "echo alive > /var/lib/scratch/sentinel"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
-        assert r.returncode == 0, f"sentinel write failed:\n{r.stderr.decode()}"
+    r = subprocess.run(
+        [devm.path, "shell", "--", "sudo", "sh", "-c",
+         "echo alive > /var/lib/scratch/sentinel"],
+        cwd=str(workspace.path), capture_output=True, timeout=60,
+    )
+    assert r.returncode == 0, f"sentinel write failed:\n{r.stderr.decode()}"
 
-        # Run purge from OUTSIDE the project dir.
-        r = subprocess.run(
-            [devm.path, "purge", "--yes"],
-            cwd=os.path.expanduser("~"), capture_output=True, timeout=30,
-        )
-        assert r.returncode == 0
-        out = r.stdout.decode()
-        assert f"skipped '{workspace.slug}'" in out, (
-            f"purge should have skipped live project. Output:\n{out}"
-        )
+    # Run purge from OUTSIDE the project dir.
+    r = subprocess.run(
+        [devm.path, "purge", "--yes"],
+        cwd=os.path.expanduser("~"), capture_output=True, timeout=30,
+    )
+    assert r.returncode == 0
+    out = r.stdout.decode()
+    assert f"skipped '{workspace.slug}'" in out, (
+        f"purge should have skipped live project. Output:\n{out}"
+    )
 
-        # Volume dir still there + sentinel intact.
-        mac_dir = workspace.volume_path("scratch")
-        assert mac_dir.exists(), f"purge wiped a live project's volume dir!"
-        assert (mac_dir / "sentinel").read_text().strip() == "alive"
-    finally:
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
+    # Volume dir still there + sentinel intact.
+    mac_dir = workspace.volume_path("scratch")
+    assert mac_dir.exists(), f"purge wiped a live project's volume dir!"
+    assert (mac_dir / "sentinel").read_text().strip() == "alive"

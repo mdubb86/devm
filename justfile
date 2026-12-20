@@ -1,5 +1,8 @@
 # justfile
 
+# Recipes for the private repo only; the file is removed from every publish.
+import? 'scripts/private.just'
+
 # Identity to sign local builds with. macOS keychain ACL is keyed by
 # the signing identity, so signing each build with the SAME identity
 # means one "Always Allow" click ever (vs. one per build with no
@@ -23,6 +26,15 @@
 # instead of self-signed — so TCC entries still collapse to one.
 SIGN_IDENTITY := "devm-dev"
 
+# Where `just e2e-bootstrap` installs the e2e binary. `devm install`
+# installs its helper beside it with a "-helper" suffix
+# (internal/installer/service.go: helperSourcePath), and both launchd
+# plists point at what os.Executable() found. Exported to every recipe:
+# e2e/scripts, scripts/assert-e2e-*.sh and pytest (e2e/helpers/slot.py)
+# read them.
+export DEVM_E2E_BIN := "/usr/local/bin/devm-e2e"
+export DEVM_E2E_HELPER_BIN := DEVM_E2E_BIN + "-helper"
+
 # ldflags injected into every dev build:
 #
 #  - main.Commit — git rev + `-dirty` when the working tree has
@@ -37,7 +49,7 @@ SIGN_IDENTITY := "devm-dev"
 #    Cheap runtime check — string equality against a compiled-in
 #    constant — but only meaningful if EVERY build injects a fresh
 #    Fingerprint, hence the injection here, in .goreleaser.yaml, and
-#    in e2e/scripts/run.sh's `go build` too.
+#    in e2e test_272's drift build too.
 DEV_LDFLAGS := "-X main.Commit=$(git rev-parse --short=12 HEAD)$(git diff-index --quiet HEAD -- || echo -dirty) -X main.Fingerprint=$(head -c 8 /dev/urandom | xxd -p)"
 
 # Private: build both binaries for the given profile.
@@ -54,8 +66,8 @@ _build PROFILE:
         *)    echo "unknown profile: {{PROFILE}}" >&2; exit 1 ;; \
     esac; \
     ldflags="{{DEV_LDFLAGS}} -X github.com/mdubb86/devm/internal/identity.Profile={{PROFILE}}"; \
-    go build -ldflags "$ldflags" -o "$daemon_out" ./cmd/devm && \
-    go build -ldflags "$ldflags" -o "$helper_out" ./cmd/devm-helper || exit 1; \
+    CGO_ENABLED=0 go build -ldflags "$ldflags" -o "$daemon_out" ./cmd/devm && \
+    CGO_ENABLED=0 go build -ldflags "$ldflags" -o "$helper_out" ./cmd/devm-helper || exit 1; \
     if security find-certificate -c '{{SIGN_IDENTITY}}' >/dev/null 2>&1; then \
         codesign --sign '{{SIGN_IDENTITY}}' --force --options=runtime --identifier com.mdubb86.devm        "$daemon_out" && \
         codesign --sign '{{SIGN_IDENTITY}}' --force --options=runtime --identifier com.mdubb86.devm.helper "$helper_out" && \
@@ -83,7 +95,7 @@ mac-webview-test:
 # the harness points api.ts's __DEVM_API_BASE__ at this proxy's
 # loopback port. Not part of the release; test tooling only.
 build-testproxy:
-    go build -o bin/devm-testproxy ./cmd/devm-testproxy
+    CGO_ENABLED=0 go build -o bin/devm-testproxy ./cmd/devm-testproxy
 
 # Run the mac/webview Playwright e2e suite against the real e2e daemon.
 # Drives the actual gui.html + gui.js bundle in a real Chromium page,
@@ -159,10 +171,10 @@ mac-build-e2e: mac-webview-build
 _build-helper-embed PROFILE:
     @mkdir -p internal/helper/embed
     @raw="$(mktemp -t devm-helper-raw.XXXXXX)" && \
-      GOOS=darwin GOARCH=arm64 go build \
+      GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build \
           -ldflags "-X github.com/mdubb86/devm/internal/identity.Profile={{PROFILE}}" \
           -o "$raw" ./cmd/devm-helper && \
-      gzip -c "$raw" > internal/helper/embed/devm-helper.gz && \
+      gzip -n -c "$raw" > internal/helper/embed/devm-helper.gz && \
       rm "$raw"
     @echo "devm-helper ({{PROFILE}}) embedded at internal/helper/embed/devm-helper.gz"
 
@@ -173,8 +185,8 @@ _build-helper-embed PROFILE:
 _build-setsid-shim-embed:
     @mkdir -p internal/setsidshim/embed
     @raw="$(mktemp -t devm-setsid-shim-raw.XXXXXX)" && \
-      GOOS=darwin GOARCH=arm64 go build -o "$raw" ./cmd/devm-setsid-shim && \
-      gzip -c "$raw" > internal/setsidshim/embed/devm-setsid-shim.gz && \
+      GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -o "$raw" ./cmd/devm-setsid-shim && \
+      gzip -n -c "$raw" > internal/setsidshim/embed/devm-setsid-shim.gz && \
       rm "$raw"
     @echo "devm-setsid-shim embedded at internal/setsidshim/embed/devm-setsid-shim.gz"
 
@@ -192,14 +204,14 @@ _build-docker-shims-embed:
     GOOS=linux GOARCH=arm64 go build -o internal/docker/embed/devm-runc-shim   ./cmd/devm-runc-shim
     GOOS=linux GOARCH=arm64 go build -o internal/docker/embed/devm-docker-shim ./cmd/devm-docker-shim
 
-# Build the guest-side gdevm dispatcher (linux-arm64) into the
+# Build the guest-side devm dispatcher (linux-arm64) into the
 # guestbin embed directory. `just embeds` and `build`/`build-e2e`
 # depend on this so //go:embed can compile. Single binary, three
 # subcommands (pop, propose, run) — see cmd/gdevm.
-_build-gdevm-embed:
+_build-guest-devm-embed:
     @mkdir -p internal/guestbin/embed
-    GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o internal/guestbin/embed/gdevm ./cmd/gdevm
-    @echo "gdevm embedded at internal/guestbin/embed/gdevm"
+    GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o internal/guestbin/embed/devm ./cmd/gdevm
+    @echo "devm embedded at internal/guestbin/embed/devm"
 
 # Build the Mac-side tart-mutagen-ssh binary (darwin-arm64) into the
 # tartmutagenssh embed dir. Shim replaces ssh in mutagen's transport path.
@@ -216,7 +228,7 @@ _build-tart-mutagen-ssh-embed:
 # (which runs `go test ./...` as a pre-tag guard). `_build-helper-embed`
 # uses the prod identity here; `build-e2e` overrides with an "e2e"
 # helper build afterwards for local e2e installs.
-embeds: fetch-iron-proxy fetch-mutagen (_build-helper-embed "prod") _build-setsid-shim-embed _build-docker-shims-embed _build-gdevm-embed _build-tart-mutagen-ssh-embed
+embeds: fetch-iron-proxy fetch-mutagen (_build-helper-embed "prod") _build-setsid-shim-embed _build-docker-shims-embed _build-guest-devm-embed _build-tart-mutagen-ssh-embed
 
 # Build the devm + devm-helper binaries into ./bin with prod identity,
 # and codesign with the local self-signed identity if available. The
@@ -226,16 +238,22 @@ embeds: fetch-iron-proxy fetch-mutagen (_build-helper-embed "prod") _build-setsi
 #
 # fetch-iron-proxy runs first: the ironproxy package's //go:embed
 # needs internal/ironproxy/embed/iron-proxy.gz to exist at compile time.
-build: fetch-iron-proxy (_build-helper-embed "prod") (_build-setsid-shim-embed) (_build-gdevm-embed) (_build-tart-mutagen-ssh-embed) (_build "prod")
+build: fetch-iron-proxy (_build-helper-embed "prod") (_build-setsid-shim-embed) (_build-guest-devm-embed) (_build-tart-mutagen-ssh-embed) (_build "prod")
 
 # Build the devm-e2e + devm-e2e-helper binaries into ./bin with e2e
 # identity, so they run alongside — not clobber — a live prod install
 # (separate runtime dir, socket, LaunchDaemon label; see internal/identity).
-build-e2e: fetch-iron-proxy (_build-helper-embed "e2e") (_build-setsid-shim-embed) (_build-gdevm-embed) (_build-tart-mutagen-ssh-embed) (_build "e2e")
+build-e2e: fetch-iron-proxy (_build-helper-embed "e2e") (_build-setsid-shim-embed) (_build-guest-devm-embed) (_build-tart-mutagen-ssh-embed) (_build "e2e")
 
 # Run Go unit tests.
 test:
     go test ./...
+
+# Regenerate the host gRPC code in internal/hostapi/hostv1. buf comes from
+# its own module (tools/buf) and is run from there so Go switches to the
+# toolchain that module needs; TestGeneratedCodeIsCurrent runs it the same way.
+proto:
+    cd internal/hostapi && "$(go -C ../../tools/buf tool -n buf)" generate
 
 # Remove build artifacts.
 clean:
@@ -244,8 +262,10 @@ clean:
 # Test groups by pytest marker. Pick one when you only care about a slice:
 #   - devm:      exercises devm's features (using devm)
 #   - install:   exercises devm's install lifecycle (installing devm)
-#   - contract:  declarative tart + iron-proxy invariants devm depends on
+#   - contract:  upstream behaviour devm relies on: tart, iron-proxy,
+#                mutagen, macOS, OpenSSH, the Debian image
 #   - recipe:    end-to-end pins for a specific recipe (Docker, etc.)
+#   - selftest:  the e2e harness's own offline tests (e2e-selftest)
 #
 # Both recipes below accept zero or more test-name patterns: no args
 # runs the full marker slice, one or more args become a pytest -k
@@ -260,30 +280,41 @@ e2e *NAMES:
         echo "e2e state not bootstrapped. Run: just e2e-bootstrap"
         exit 1
     }
-    args=(-m "devm and not install")
-    [ -n "{{NAMES}}" ] && args+=(-k "$(echo '{{NAMES}}' | sed 's/ / or /g')")
+    sel=$(e2e/scripts/marker-args.sh devm {{NAMES}}) || exit 1
+    args=(); while IFS= read -r a; do args+=("$a"); done <<<"$sel"
     e2e/scripts/run.sh "${args[@]}"
-    rc=$?
-    if [ $rc -eq 5 ] && [ -n "{{NAMES}}" ]; then
-        echo "no tests matched: {{NAMES}}" >&2; exit 1
-    fi
-    exit $rc
 
-# Run contract-marker e2e tests: pin upstream tool invariants (tart,
-# iron-proxy, mutagen) devm depends on. No devm daemon needed; contract
-# tests run the upstream binary directly against their own tmp state.
+# Run contract-marker e2e tests: pin upstream behaviour devm relies on
+# (tart, iron-proxy, mutagen, macOS, OpenSSH, the Debian image). No devm
+# daemon needed; contract tests run the upstream binary directly against
+# their own tmp state. Leaves out the sudo pins (e2e-contract-system).
+# Builds bin/devm-e2e first: the tart contract tests boot their VMs on its
+# softnet.
 # Hard-fails if NAMES match nothing.
-e2e-contract *NAMES:
+e2e-contract *NAMES: build-e2e
     #!/usr/bin/env bash
     set -uo pipefail
-    args=(-m contract)
-    [ -n "{{NAMES}}" ] && args+=(-k "$(echo '{{NAMES}}' | sed 's/ / or /g')")
+    sel=$(e2e/scripts/marker-args.sh contract {{NAMES}}) || exit 1
+    args=(); while IFS= read -r a; do args+=("$a"); done <<<"$sel"
     e2e/scripts/run.sh "${args[@]}"
-    rc=$?
-    if [ $rc -eq 5 ] && [ -n "{{NAMES}}" ]; then
-        echo "no tests matched: {{NAMES}}" >&2; exit 1
-    fi
-    exit $rc
+
+# Run contract_system-marker e2e tests: macOS pins that change system
+# state (keychain trust, /etc/resolver, launchd, root-owned sockets) and
+# so need sudo. Primes sudo once and keeps it warm like e2e-install; the
+# tests call `sudo -n`. The keychain pin also asks for approval at the
+# screen, so run this suite locally, not over ssh. No devm
+# daemon needed. run.sh removes their leftovers (sweep.sh:
+# purge_contract_system_leftovers) before and after the run.
+e2e-contract-system *NAMES:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    sudo -v || exit 1
+    ( while true; do sudo -n -v 2>/dev/null || exit; sleep 60; done ) &
+    sudo_pid=$!
+    trap 'kill "$sudo_pid" 2>/dev/null || true' EXIT INT TERM
+    sel=$(e2e/scripts/marker-args.sh contract-system {{NAMES}}) || exit 1
+    args=(); while IFS= read -r a; do args+=("$a"); done <<<"$sel"
+    e2e/scripts/run.sh "${args[@]}"
 
 # Run recipe-marker e2e tests (exercises devm's recipes end-to-end:
 # installs the tool, brings up a real workload, asserts the recipe's
@@ -297,14 +328,9 @@ e2e-recipe *NAMES:
         echo "e2e state not bootstrapped. Run: just e2e-bootstrap"
         exit 1
     }
-    args=(-m recipe)
-    [ -n "{{NAMES}}" ] && args+=(-k "$(echo '{{NAMES}}' | sed 's/ / or /g')")
+    sel=$(e2e/scripts/marker-args.sh recipe {{NAMES}}) || exit 1
+    args=(); while IFS= read -r a; do args+=("$a"); done <<<"$sel"
     e2e/scripts/run.sh "${args[@]}"
-    rc=$?
-    if [ $rc -eq 5 ] && [ -n "{{NAMES}}" ]; then
-        echo "no tests matched: {{NAMES}}" >&2; exit 1
-    fi
-    exit $rc
 
 # Run install-marker tests. Each test exercises `devm-e2e install`/
 # `devm-e2e uninstall` themselves; those invocations need sudo. Prime
@@ -314,42 +340,80 @@ e2e-recipe *NAMES:
 # swallows the resulting `Password:` prompt with no way to type at it.
 # The refresher is killed on any exit path (normal, error, ^C via
 # trap).
-e2e-install *NAMES: (_build-helper-embed "e2e") (_build-setsid-shim-embed) mac-build-e2e (_build "e2e")
+e2e-install *NAMES: _e2e-artifacts
     #!/usr/bin/env bash
     set -uo pipefail
-    sudo -v
+    sudo -v || exit 1
     ( while true; do sudo -n -v 2>/dev/null || exit; sleep 60; done ) &
     sudo_pid=$!
     trap 'kill "$sudo_pid" 2>/dev/null || true' EXIT INT TERM
-    args=(-m install)
-    [ -n "{{NAMES}}" ] && args+=(-k "$(echo '{{NAMES}}' | sed 's/ / or /g')")
+    sel=$(e2e/scripts/marker-args.sh install {{NAMES}}) || exit 1
+    args=(); while IFS= read -r a; do args+=("$a"); done <<<"$sel"
     e2e/scripts/run.sh "${args[@]}"
-    rc=$?
-    if [ $rc -eq 5 ] && [ -n "{{NAMES}}" ]; then
-        echo "no tests matched: {{NAMES}}" >&2; exit 1
-    fi
-    exit $rc
+
+# Run the e2e harness's own tests (selftest marker: helpers, the run
+# lock, the leftover sweep, the sudo wrapper) over stubs and temp paths.
+# No devm daemon, VM or sudo, and not through run.sh, so it neither takes
+# the run lock nor sweeps. macOS only: the lock and sweep use BSD lockf
+# and ps.
+#
+# It runs with HOME and TMPDIR set to fresh temp dirs, so the e2e slot
+# every helper resolves (tools/e2e-slot) and the temp dirs the sweep looks
+# at are theirs, never the real ones; the Go, uv and Playwright caches stay
+# where they are. E2E_SELFTEST lets the sweep honour its
+# selftest-only hooks (sweep.sh: _e2e_slot).
+e2e-selftest:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    home=$(mktemp -d -t devm-selftest-home)
+    # Short: AF_UNIX socket paths the selftests bind under it are capped at
+    # 104 bytes.
+    tmp=$(mktemp -d /tmp/devm-st.XXXXXX)
+    trap 'chmod -R u+w "$home" "$tmp"; rm -rf "$home" "$tmp"' EXIT
+    export GOCACHE="$(go env GOCACHE)" GOMODCACHE="$(go env GOMODCACHE)" GOPATH="$(go env GOPATH)"
+    export UV_CACHE_DIR="$(uv cache dir)" UV_PYTHON_INSTALL_DIR="$(uv python dir)"
+    export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-$HOME/Library/Caches/ms-playwright}"
+    export E2E_SELFTEST=1
+    cd e2e && HOME="$home" TMPDIR="$tmp" uv run pytest tests -m selftest -p no:xdist -q
+
+# Everything an e2e slot install needs in bin/: the e2e binaries and the
+# e2e menu-bar app.
+_e2e-artifacts: build-e2e mac-build-e2e
 
 # Build & install the parallel e2e devm. Idempotent-forward: always
 # ends in installed-and-running. First run prompts for TouchID (plist,
 # resolver file, keychain, lo0 aliases, group, base image build).
 # Doubles as the canonical single-scenario install test.
-e2e-bootstrap: (_build-helper-embed "e2e") (_build-setsid-shim-embed) (_build-gdevm-embed) (_build-tart-mutagen-ssh-embed) mac-build-e2e (_build "e2e")
-    @sudo -v
-    e2e/scripts/purge-leftovers.sh
-    @sudo install -m 755 bin/devm-e2e /usr/local/bin/devm-e2e
-    /usr/local/bin/devm-e2e install
-    @scripts/assert-e2e-installed.sh
+# Holds the e2e run lock from the sweep to the assertion, so no run
+# starts on the slot while its daemon is replaced.
+e2e-bootstrap: _e2e-artifacts
+    #!/usr/bin/env bash
+    # No -e: sweep.sh's functions report failure through their status.
+    set -uo pipefail
+    sudo -v || exit 1
+    source e2e/scripts/sweep.sh
+    e2e_run_lock_acquire || exit 1
+    trap e2e_run_lock_release EXIT
+    E2E_RUN_LOCK_HELD_BY=$(readlink "$E2E_RUN_LOCK") e2e/scripts/purge-leftovers.sh || exit 1
+    sudo install -m 755 bin/devm-e2e "$DEVM_E2E_BIN" || exit 1
+    "$DEVM_E2E_BIN" install || exit 1
+    scripts/assert-e2e-installed.sh
 
 # Uninstall the parallel e2e devm and assert every trace is gone.
-# Doubles as the canonical single-scenario uninstall test.
+# Doubles as the canonical single-scenario uninstall test. Holds the e2e
+# run lock throughout, as e2e-bootstrap does.
 e2e-teardown:
-    @sudo -v
-    @if [ -x /usr/local/bin/devm-e2e ]; then \
-        /usr/local/bin/devm-e2e uninstall; \
+    #!/usr/bin/env bash
+    set -uo pipefail
+    sudo -v || exit 1
+    source e2e/scripts/sweep.sh
+    e2e_run_lock_acquire || exit 1
+    trap e2e_run_lock_release EXIT
+    if [ -x "$DEVM_E2E_BIN" ]; then
+        "$DEVM_E2E_BIN" uninstall || exit 1
     fi
-    @sudo rm -f /usr/local/bin/devm-e2e /usr/local/bin/devm-e2e-helper
-    @scripts/assert-e2e-uninstalled.sh
+    sudo rm -f "$DEVM_E2E_BIN" "$DEVM_E2E_HELPER_BIN" || exit 1
+    scripts/assert-e2e-uninstalled.sh
 
 # List discovered tests without running them.
 e2e-list:
@@ -388,7 +452,7 @@ fetch-iron-proxy:
       curl -fsSL -o /tmp/iron-proxy.tar.gz \
         "https://github.com/paradigmxyz/iron-proxy/releases/download/{{IRON_PROXY_VERSION}}/iron-proxy_${ver}_darwin_arm64.tar.gz" ; \
       tar -xzf /tmp/iron-proxy.tar.gz -C /tmp iron-proxy ; \
-      gzip -c /tmp/iron-proxy > internal/ironproxy/embed/iron-proxy.gz ; \
+      gzip -n -c /tmp/iron-proxy > internal/ironproxy/embed/iron-proxy.gz ; \
       rm /tmp/iron-proxy.tar.gz /tmp/iron-proxy ; \
     fi
     @echo "iron-proxy embedded at internal/ironproxy/embed/iron-proxy.gz"
@@ -397,7 +461,7 @@ fetch-iron-proxy:
     @chmod +x bin/iron-proxy
     @echo "iron-proxy binary extracted to bin/iron-proxy"
 
-# Fetch mutagen binary + agents bundle for embed. Pinned to v0.18.1.
+# Fetch mutagen binary + agents bundle for embed, at the release VER names.
 # The agents tarball ships every guest-platform agent binary mutagen
 # knows how to install; the CLI looks for it alongside the mutagen
 # binary and fails 'unable to locate agent bundle' without it.
@@ -413,10 +477,13 @@ fetch-mutagen:
     trap "rm -rf $tmp" EXIT
     curl -fsSL "$URL" -o "$tmp/mutagen.tar.gz"
     tar -xzf "$tmp/mutagen.tar.gz" -C "$tmp" mutagen mutagen-agents.tar.gz
-    gzip -c "$tmp/mutagen" > "$DEST/mutagen.gz"
+    gzip -n -c "$tmp/mutagen" > "$DEST/mutagen.gz"
     cp "$tmp/mutagen-agents.tar.gz" "$DEST/mutagen-agents.tar.gz"
+    tar -xzf "$tmp/mutagen-agents.tar.gz" -C "$tmp" linux_arm64
+    gzip -n -c "$tmp/linux_arm64" > "$DEST/mutagen-agent-linux-arm64.gz"
     echo "wrote $DEST/mutagen.gz ($(wc -c < $DEST/mutagen.gz) bytes)"
     echo "wrote $DEST/mutagen-agents.tar.gz ($(wc -c < $DEST/mutagen-agents.tar.gz) bytes)"
+    echo "wrote $DEST/mutagen-agent-linux-arm64.gz ($(wc -c < $DEST/mutagen-agent-linux-arm64.gz) bytes)"
     # Also stage runnable copies under bin/ for contract tests, mirroring
     # bin/iron-proxy. Not used by production (production reads the embed
     # blob via internal/mutagen.Ensure); contract tests need an executable

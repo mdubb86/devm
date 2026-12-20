@@ -1,6 +1,8 @@
 package snapshot
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/mdubb86/devm/internal/identity"
+	"github.com/mdubb86/devm/internal/wire"
 )
 
 // timestampLayout is the devm snapshot archive filename stamp — a
@@ -26,9 +29,25 @@ func NewTimestamp(now time.Time) string {
 	return now.UTC().Format(timestampLayout)
 }
 
+// CheckTS reports whether ts is a snapshot timestamp. A ts from a
+// request becomes part of an archive or sidecar path, so it is parsed
+// before any path is built from it.
+// It must also be the canonical spelling: Go's parser accepts a
+// fractional-seconds tail, which would give one instant several names.
+func CheckTS(ts string) error {
+	t, err := time.Parse(timestampLayout, ts)
+	if err != nil || t.Format(timestampLayout) != ts {
+		return fmt.Errorf("%q is not a snapshot timestamp (want the form %s)", ts, timestampLayout)
+	}
+	return nil
+}
+
 // EnsureEntryDir mkdirs the per-entry directory with 0755.
 func EnsureEntryDir(ident identity.Config, projectID, entryName string) error {
-	dir := EntryDir(ident, projectID, entryName)
+	dir, err := EntryDir(ident, projectID, entryName)
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("mkdir snapshot entry dir %s: %w", dir, err)
 	}
@@ -38,7 +57,7 @@ func EnsureEntryDir(ident identity.Config, projectID, entryName string) error {
 // WriteMeta encodes m as JSON and writes <dir>/<ts>.meta.json
 // atomically (temp + rename). The archive's own fsync (upstream)
 // orders the surrounding write; losing the sidecar on crash is
-// tolerable because ReadMeta returns SourceUnknown on missing.
+// tolerable because ReadMeta returns wire.SnapshotSourceUnknown on missing.
 func WriteMeta(dir, ts string, m Meta) error {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("mkdir meta dir %s: %w", dir, err)
@@ -60,13 +79,16 @@ func WriteMeta(dir, ts string, m Meta) error {
 }
 
 // ReadMeta returns the sidecar for <ts>. When the sidecar is missing
-// the archive may still exist; return Meta{Source: SourceUnknown},
+// the archive may still exist; return Meta{Source: wire.SnapshotSourceUnknown},
 // nil so the caller can decide how to proceed.
 func ReadMeta(dir, ts string) (Meta, error) {
+	if err := CheckTS(ts); err != nil {
+		return Meta{}, fmt.Errorf("read meta: %w", err)
+	}
 	b, err := os.ReadFile(filepath.Join(dir, ts+".meta.json"))
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return Meta{Source: SourceUnknown}, nil
+			return Meta{Source: wire.SnapshotSourceUnknown}, nil
 		}
 		return Meta{}, fmt.Errorf("read meta: %w", err)
 	}
@@ -78,26 +100,27 @@ func ReadMeta(dir, ts string) (Meta, error) {
 	// value on read so downstream code never has to branch on "" vs
 	// "ok". Mode stays empty on disk — EffectiveMode() resolves it.
 	if m.Status == "" {
-		m.Status = StatusOk
+		m.Status = wire.SnapshotStatusOk
 	}
 	return m, nil
 }
 
 // UpdateLatest points <dir>/latest at <ts>.zst via symlink,
-// atomically (symlink to a temp name + rename). The temp name
-// avoids a race between two concurrent updaters; upstream callers
-// hold the flock during lifecycle writes, but belt-and-suspenders
-// here is cheap.
+// atomically (symlink to a temp name + rename). Each call's temp name is
+// its own, so concurrent updaters never remove each other's symlink;
+// upstream callers hold the flock during lifecycle writes.
 func UpdateLatest(dir, ts string) error {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("mkdir latest dir %s: %w", dir, err)
 	}
 	final := filepath.Join(dir, "latest")
-	tmp := filepath.Join(dir, "latest.tmp")
-	// Clear stale tmp from a prior crash so Symlink does not EEXIST.
-	_ = os.Remove(tmp)
+	suffix := make([]byte, 8)
+	if _, err := rand.Read(suffix); err != nil {
+		return fmt.Errorf("latest temp name: %w", err)
+	}
+	tmp := filepath.Join(dir, "latest.tmp-"+hex.EncodeToString(suffix))
 	if err := os.Symlink(ts+".zst", tmp); err != nil {
-		return fmt.Errorf("symlink latest.tmp: %w", err)
+		return fmt.Errorf("symlink %s: %w", tmp, err)
 	}
 	if err := os.Rename(tmp, final); err != nil {
 		_ = os.Remove(tmp)
@@ -130,7 +153,7 @@ func ListTimestamps(dir string) ([]string, error) {
 			continue
 		}
 		stem := strings.TrimSuffix(name, ".zst")
-		if _, err := time.Parse(timestampLayout, stem); err != nil {
+		if CheckTS(stem) != nil {
 			continue
 		}
 		stamps = append(stamps, stem)
@@ -139,14 +162,14 @@ func ListTimestamps(dir string) ([]string, error) {
 }
 
 // SelectLatest returns the ts the latest symlink should point at:
-// the newest archive whose Meta.Status is StatusOk, falling back to
-// the newest StatusPostFailed only when no ok archive exists.
+// the newest archive whose Meta.Status is wire.SnapshotStatusOk, falling back to
+// the newest wire.SnapshotStatusPostFailed only when no ok archive exists.
 // Returns ("", nil) on empty or missing dirs.
 //
 // The symlink is an operator's default-restore handle; a flagged
 // archive is reachable by its own ts but never promoted to the
 // default. ReadMeta normalizes a v0.31 sidecar's empty Status to
-// StatusOk, so legacy archives count as ok without special-case code.
+// wire.SnapshotStatusOk, so legacy archives count as ok without special-case code.
 func SelectLatest(dir string) (string, error) {
 	stamps, err := ListTimestamps(dir)
 	if err != nil {
@@ -162,10 +185,10 @@ func SelectLatest(dir string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("select latest: read meta %s: %w", ts, err)
 		}
-		if m.Status == StatusOk {
+		if m.Status == wire.SnapshotStatusOk {
 			return ts, nil
 		}
-		if m.Status == StatusPostFailed && newestPostFailed == "" {
+		if m.Status == wire.SnapshotStatusPostFailed && newestPostFailed == "" {
 			newestPostFailed = ts
 		}
 	}

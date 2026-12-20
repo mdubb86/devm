@@ -1,0 +1,27 @@
+Applied 3 live change(s):
+  ~ env: .FOO: "a" → "b"
+  ~ repos.main origin: (none) → "https://gitlab.example.com/a/p.git"
+  ~ ssh endpoint healed: 127.42.0.2:22 was answered by a foreign host key, project moved to 127.42.0.3
+
+Applied 3 network egress change(s):
+  ~ repos.main credential: scoped to origin "https://gitlab.example.com/a/p.git"
+  ~ secret rotated: tok
+  ~ iron-proxy: restoring (missing/stale)
+
+iron-proxy for p was not running — respawned with new config
+
+1 change(s) require restart:
+  ~ memory: 4G → 8G
+
+Applied by the recreate below.
+Will hang up 2 active session(s).
+
+1 change(s) require recreate:
+  ~ docker
+
+Teardown + recreate sandbox? On approval reconcile deletes the VM and starts a fresh one,
+which WIPES installed packages and everything outside synced repos and volumes, then re-runs install.
+
+softnet(p): subprocess is running an older contract (sha=unreachable, build=aaaaaaaaaaaa).
+Restart the VM to pick up the current code:
+    cd /Users/me/p && devm stop && devm start

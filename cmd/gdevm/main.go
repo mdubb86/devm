@@ -1,19 +1,20 @@
-// gdevm is the guest-side devm dispatcher: the only devm-owned binary
-// installed inside the VM. `devm` never exists on the guest and `gdevm`
-// never exists on the Mac — an agent's PATH tells it which side it is
-// on without ambiguity.
+// devm is the guest side of devm: the only devm-owned binary installed
+// inside the VM. It shares the Mac binary's name, so a command meant for
+// either side (`devm run <name>`) is written once; the verbs differ, and
+// $DEVM_SIDE tells a process which side it is on.
 //
 // Subcommands:
 //
-//	gdevm propose     [--reason <text>]
-//	gdevm run         <command>
-//	gdevm passthrough <duration> --reason <text>
-//	gdevm upgrade
-//	gdevm recipes     list | get <name> | asset ls <name> | asset get <name> <path>
-//	gdevm snapshot    create <name> | restore <name> [<ts>] | list [<name>] |
+//	devm resolve     <path>
+//	devm propose     [--reason <text>]
+//	devm run         <command>
+//	devm passthrough <duration> --reason <text>
+//	devm upgrade
+//	devm recipes     list | get <name> | asset ls <name> | asset get <name> <path>
+//	devm snapshot    create <name> | restore <name> [<ts>] | list [<name>] |
 //	                  prune <name> --keep <N> | show <name> [<ts>]
-//	gdevm serve
-//	gdevm ssh-agent-bridge --sock <path> --mac-host <ip> --mac-port <int>
+//	devm serve
+//	devm ssh-agent-bridge --sock <path> --mac-host <ip> --mac-port <int>
 //
 // Each subcommand reaches the Mac-side daemon over softnet (propose,
 // passthrough) or reads the local guest command manifest
@@ -38,6 +39,8 @@ func main() {
 	switch sub {
 	case "pop":
 		os.Exit(popMain(args))
+	case "resolve":
+		os.Exit(resolveMain(args))
 	case "propose":
 		os.Exit(proposeMain(args))
 	case "run":
@@ -63,25 +66,28 @@ func main() {
 	case "-h", "--help", "help":
 		usage()
 	default:
-		fmt.Fprintf(os.Stderr, "gdevm: unknown subcommand %q\n\n", sub)
+		fmt.Fprintf(os.Stderr, "devm: unknown subcommand %q\n\n", sub)
 		usage()
 		os.Exit(2)
 	}
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, `gdevm — guest-side devm dispatcher
+	fmt.Fprintln(os.Stderr, `devm — guest-side devm dispatcher
 
-Usage: gdevm <subcommand> [args...]
+Usage: devm <subcommand> [args...]
 
 Subcommands:
-  pop          Open a file on the Mac. Default: filestash URL in the
-               Mac's browser. --native: macOS `+"`open`"+` on the mirrored
-               Mac file (or a scratch cp when the file is out of mirror).
+  pop          Open a file on the Mac. The daemon builds a filestash
+               URL (or preview URL for HTML) and opens it in the Mac's
+               default browser.
+  resolve      Print the Mac-side mirror path for a guest path. Exit 2
+               if the path is not inside any known workspace. Read-only:
+               the daemon performs a registry lookup and nothing else.
   propose      Signal that a devm.yaml (or devm.me.yaml, devm.sh,
                devm.me.sh) edit is ready for the Mac-side reviewer.
   run          Invoke a named function from this project's command
-               manifest. The function runs as a child of gdevm serve
+               manifest. The function runs as a child of devm serve
                so its lifetime is independent of your shell. Flags:
                -d/--detach returns immediately after start. Without
                -d, output streams back and the client's exit code
@@ -94,7 +100,7 @@ Subcommands:
   passthrough  Request a supervised egress passthrough window. The
                human on the Mac side runs `+"`devm passthrough approve`"+`
                to authorize it before it opens.
-  upgrade      Pull down the daemon's current gdevm binary,
+  upgrade      Pull down the daemon's current devm binary,
                env template, and commands manifest into this VM.
                No args.
   recipes      Query the Mac-side recipes catalog:

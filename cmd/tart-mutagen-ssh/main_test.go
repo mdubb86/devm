@@ -11,6 +11,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// shimEnv runs the shim with a stub tart first on PATH and its log file
+// inside dir, so no test touches the live log the installed shims append to.
+func shimEnv(dir string) []string {
+	return append(os.Environ(),
+		"PATH="+dir+":"+os.Getenv("PATH"),
+		logPathEnv+"="+filepath.Join(dir, "tart-mutagen-ssh.log"),
+	)
+}
+
 func TestParseSSHArgs_ExtractsVMNameAndCommand(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -18,12 +27,6 @@ func TestParseSSHArgs_ExtractsVMNameAndCommand(t *testing.T) {
 		wantVM  string
 		wantCmd []string
 	}{
-		{
-			name:    "typical mutagen invocation",
-			args:    []string{"-oConnectTimeout=5", "-oServerAliveInterval=10", "-oServerAliveCountMax=1", "devm@devm-proj123", ".mutagen/agents/0.18.1/mutagen-agent", "synchronizer", "--log-level=debug"},
-			wantVM:  "proj123",
-			wantCmd: []string{".mutagen/agents/0.18.1/mutagen-agent", "synchronizer", "--log-level=debug"},
-		},
 		{
 			name:    "bare host without user",
 			args:    []string{"-oConnectTimeout=5", "devm-proj123", "mutagen-agent"},
@@ -106,11 +109,11 @@ exit 0
 		"-oServerAliveInterval=10",
 		"-oServerAliveCountMax=1",
 		"devm@devm-testvm",
-		".mutagen/agents/0.18.1/mutagen-agent",
-		"synchronizer",
-		"--log-level=debug",
+		// mutagen passes the remote command as one argument
+		// (e2e/fixtures/mutagen_ssh_argv.json).
+		".mutagen/agents/0.18.1/mutagen-agent synchronizer --log-level=debug",
 	)
-	cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+	cmd.Env = shimEnv(dir)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("shim run: %v\n%s", err, out)
 	}
@@ -141,11 +144,9 @@ func TestShim_LogsInvocationToStderr(t *testing.T) {
 
 	cmd := exec.Command(shim,
 		"devm@devm-testvm",
-		".mutagen/agents/0.18.1/mutagen-agent",
-		"synchronizer",
-		"--log-level=debug",
+		".mutagen/agents/0.18.1/mutagen-agent synchronizer --log-level=debug",
 	)
-	cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+	cmd.Env = shimEnv(dir)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("shim run: %v\n%s", err, out)
@@ -157,11 +158,8 @@ func TestShim_LogsInvocationToStderr(t *testing.T) {
 }
 
 func TestShim_LogsInvocationToFile(t *testing.T) {
-	logPath := "/tmp/tart-mutagen-ssh.log"
-	_ = os.Remove(logPath) // clean slate
-	t.Cleanup(func() { _ = os.Remove(logPath) })
-
 	dir := t.TempDir()
+	logPath := filepath.Join(dir, "tart-mutagen-ssh.log")
 	shim := filepath.Join(dir, "ssh")
 	build := exec.Command("go", "build", "-o", shim, ".")
 	if out, err := build.CombinedOutput(); err != nil {
@@ -175,11 +173,9 @@ func TestShim_LogsInvocationToFile(t *testing.T) {
 	cmd := exec.Command(shim,
 		"-oConnectTimeout=5",
 		"devm@devm-testvm",
-		".mutagen/agents/0.18.1/mutagen-agent",
-		"synchronizer",
-		"--log-level=debug",
+		".mutagen/agents/0.18.1/mutagen-agent synchronizer --log-level=debug",
 	)
-	cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+	cmd.Env = shimEnv(dir)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("shim run: %v\n%s", err, out)
 	}
@@ -191,11 +187,8 @@ func TestShim_LogsInvocationToFile(t *testing.T) {
 }
 
 func TestShim_TeesChildStderrToLogFile(t *testing.T) {
-	logPath := "/tmp/tart-mutagen-ssh.log"
-	_ = os.Remove(logPath)
-	t.Cleanup(func() { _ = os.Remove(logPath) })
-
 	dir := t.TempDir()
+	logPath := filepath.Join(dir, "tart-mutagen-ssh.log")
 	shim := filepath.Join(dir, "ssh")
 	build := exec.Command("go", "build", "-o", shim, ".")
 	if out, err := build.CombinedOutput(); err != nil {
@@ -210,7 +203,7 @@ func TestShim_TeesChildStderrToLogFile(t *testing.T) {
 	), 0o755))
 
 	cmd := exec.Command(shim, "devm@devm-vm", "cmd")
-	cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+	cmd.Env = shimEnv(dir)
 	_ = cmd.Run()
 
 	body, err := os.ReadFile(logPath)
@@ -235,7 +228,7 @@ exit 0
 	require.NoError(t, os.WriteFile(tartStub, []byte(stubScript), 0o755))
 
 	cmd := exec.Command(shim, "devm@devm-testvm", "/usr/bin/whoami")
-	cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+	cmd.Env = shimEnv(dir)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("shim run: %v\n%s", err, out)
 	}
@@ -254,6 +247,7 @@ func TestShim_ScpInvocationErrors(t *testing.T) {
 		t.Fatalf("build shim: %v\n%s", err, out)
 	}
 	cmd := exec.Command(shim, "src", "dest")
+	cmd.Env = shimEnv(dir)
 	out, err := cmd.CombinedOutput()
 	require.Error(t, err)
 	assert.Contains(t, string(out), "scp invocation not supported")
@@ -268,6 +262,7 @@ func TestShim_RejectsShellMetacharacters(t *testing.T) {
 		t.Fatalf("build shim: %v\n%s", err, out)
 	}
 	cmd := exec.Command(shim, "devm@devm-vm", "cmd1", "|", "cmd2")
+	cmd.Env = shimEnv(dir)
 	out, _ := cmd.CombinedOutput()
 	assert.Contains(t, string(out), "shell metacharacters")
 	assert.Equal(t, 1, cmd.ProcessState.ExitCode())
@@ -284,7 +279,7 @@ func TestShim_PropagatesChildExitCode(t *testing.T) {
 	require.NoError(t, os.WriteFile(tartStub, []byte("#!/bin/bash\nexit 42\n"), 0o755))
 
 	cmd := exec.Command(shim, "-oConnectTimeout=5", "devm@devm-vm", "cmd")
-	cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+	cmd.Env = shimEnv(dir)
 	_ = cmd.Run()
 	assert.Equal(t, 42, cmd.ProcessState.ExitCode())
 }

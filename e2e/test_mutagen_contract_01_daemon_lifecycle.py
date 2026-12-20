@@ -1,34 +1,35 @@
-"""Pin: mutagen's daemon lifecycle — `daemon start`, `daemon.lock`, `daemon stop`.
+"""Pin: what devm relies on from `mutagen daemon run`.
 
-devm depends on three specific mechanics for its own supervision of the
-mutagen daemon (internal/serviceapi/mutagen.go, internal/mutagen/cli.go):
+devm runs the mutagen daemon as `mutagen daemon run` behind its setsid
+shim (internal/host/mutagen.go, internal/mutagen/cli.go) and depends on:
 
-  1. `mutagen daemon start` returns 0 on success and forks/execs a
-     detached daemon process that outlives the CLI invocation. Without
-     that, SpawnMutagen would need its own daemonization scaffolding.
+  1. The `daemon run` process itself holds an exclusive flock on
+     `<MUTAGEN_DATA_DIRECTORY>/daemon/daemon.lock` for its lifetime, so
+     `lsof -t` on that file names its pid. mutagenLockPID, DaemonStart,
+     AdoptMutagenDaemon and the mutagen watchdog all find the daemon
+     this way.
 
-  2. That daemon holds an exclusive flock on
-     `<MUTAGEN_DATA_DIRECTORY>/daemon/daemon.lock` for its lifetime.
-     devm's mutagenLockPID uses `lsof -t` on this file to answer
-     "which pid, if any, is the daemon?" — the check both adopt-across-
-     restart (AdoptMutagenDaemon) and the mutagen watchdog rely on.
+  2. A second `daemon run` against a held lock exits non-zero and
+     leaves the running daemon alone, so DaemonStart against a running
+     daemon finds that daemon's pid.
 
-  3. `mutagen daemon stop` cleanly terminates the daemon and releases
-     the lock. Without that, StopMutagen would have to send signals by
-     pid.
+  3. The daemon writes its log on stdout/stderr, which the shim
+     captures into the mutagen log store.
 
-If any of the three changes shape upstream, every one of devm's
-mutagen supervision paths breaks silently.
+  4. SIGTERM ends it and releases the lock: devm stops the daemon by
+     signalling the lock holder.
 """
 from __future__ import annotations
 
+import os
+import signal
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
 
 from helpers import mutagen_contract as mc
+from helpers.wait import wait_until
 
 pytestmark = pytest.mark.contract
 
@@ -45,78 +46,59 @@ def _lock_holder(lock_path: Path) -> int | None:
     return int(line[0]) if line else None
 
 
-def _pid_alive(pid: int) -> bool:
-    try:
-        subprocess.run(["ps", "-p", str(pid)], capture_output=True, check=True, timeout=5)
-        return True
-    except subprocess.CalledProcessError:
-        return False
+def _daemon_run(data_dir: Path) -> subprocess.Popen:
+    # A session of its own, as the shim gives it.
+    return subprocess.Popen(
+        [str(mc.binary_path()), "daemon", "run"],
+        env=mc.env_for(data_dir),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
 
 
-def test_mutagen_daemon_lifecycle():
-    # Short-path DataDir: macOS Unix socket paths are capped at 104
-    # bytes, and mutagen binds <DataDir>/daemon/daemon.sock. pytest's
-    # tmp_path lives under a long /private/var/folders/... prefix that
-    # blows past the cap, and mutagen silently fails to bind. Use /tmp
-    # directly. See helpers.mutagen_contract.short_data_dir.
+def test_mutagen_daemon_run_lifecycle():
+    # Short-path DataDir: macOS caps Unix socket paths at 104 bytes; see
+    # helpers.mutagen_contract.short_data_dir.
     with mc.short_data_dir() as data_dir:
         _run_daemon_lifecycle(data_dir)
 
 
 def _run_daemon_lifecycle(data_dir: Path) -> None:
-    # (1) start returns 0
-    r = mc.run(["daemon", "start"], data_dir=data_dir)
-    assert r.returncode == 0, f"daemon start failed: {r.stderr!r}"
-
-    # (2) daemon.lock exists AT the path devm computes, and lsof reports
-    # exactly one pid holding it — the daemon.
-    #
-    # `daemon start` returns to the CLI before the freshly-forked daemon
-    # child has written its lock file — poll briefly. devm's own
-    # supervision path has the same shape (SpawnMutagen returns the pid
-    # via lsof after `daemon start` returns), so this timing is part of
-    # the contract we depend on.
     lock_path = data_dir / "daemon" / "daemon.lock"
-    for _ in range(50):  # up to 5s
-        if lock_path.exists():
-            break
-        time.sleep(0.1)
-    assert lock_path.exists(), (
-        f"daemon.lock missing at {lock_path} 5s after `daemon start` "
-        f"returned 0 — devm's mutagenLockPID would return 0 (no daemon) "
-        f"and try to spawn a duplicate"
-    )
-    pid = _lock_holder(lock_path)
-    assert pid is not None, (
-        f"no process holds {lock_path} — daemon.lock isn't the flock devm "
-        f"assumes"
-    )
-    assert _pid_alive(pid), f"lock-holding pid={pid} is dead"
+    daemon = _daemon_run(data_dir)
+    try:
+        # (1) the daemon run process itself holds the lock.
+        wait_until(lambda: _lock_holder(lock_path) is not None,
+                   f"no process holds {lock_path}", proc=daemon, timeout=5)
+        assert _lock_holder(lock_path) == daemon.pid, (
+            f"{lock_path} is held by pid={_lock_holder(lock_path)}, not the "
+            f"`daemon run` process pid={daemon.pid}: devm would adopt the wrong pid"
+        )
 
-    # Second `daemon start` is a no-op (same pid still holds the lock)
-    # — devm's SpawnMutagen tolerates being called against a running
-    # daemon by DELEGATING to `daemon start` and doing the lsof again,
-    # which is only safe if the tool itself is idempotent.
-    r = mc.run(["daemon", "start"], data_dir=data_dir)
-    assert r.returncode == 0
-    same_pid = _lock_holder(lock_path)
-    assert same_pid == pid, (
-        f"second `daemon start` produced a different holder — devm's "
-        f"idempotent-start assumption breaks. was={pid} now={same_pid}"
-    )
+        # (2) a second daemon run fails and leaves the first in place.
+        second = subprocess.run(
+            [str(mc.binary_path()), "daemon", "run"],
+            env=mc.env_for(data_dir), capture_output=True, text=True,
+            timeout=10, start_new_session=True,
+        )
+        assert second.returncode != 0, "a second `daemon run` ran beside the first"
+        assert "unable to acquire daemon lock" in second.stderr, second.stderr
+        assert _lock_holder(lock_path) == daemon.pid
 
-    # (3) daemon stop releases the lock and terminates the process.
-    r = mc.run(["daemon", "stop"], data_dir=data_dir)
-    assert r.returncode == 0, f"daemon stop failed: {r.stderr!r}"
+        # (4) SIGTERM ends it and releases the lock.
+        os.kill(daemon.pid, signal.SIGTERM)
+        out, err = daemon.communicate(timeout=10)
+    finally:
+        if daemon.poll() is None:
+            daemon.kill()
+            daemon.communicate()
+    assert _lock_holder(lock_path) is None, f"{lock_path} still held after SIGTERM"
 
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        if not _pid_alive(pid) and _lock_holder(lock_path) is None:
-            break
-        time.sleep(0.1)
-    assert not _pid_alive(pid), (
-        f"daemon pid={pid} still alive 5s after `daemon stop`"
-    )
-    assert _lock_holder(lock_path) is None, (
-        f"{lock_path} still held after `daemon stop`"
+    # (3) the daemon's log is on its stdio.
+    assert "Session manager initialized" in out + err, (
+        f"no daemon log on stdout/stderr; the shim would capture nothing:\n"
+        f"stdout={out!r}\nstderr={err!r}"
     )

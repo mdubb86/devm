@@ -13,7 +13,7 @@ What this pins:
     running inside the VM, detectable via pgrep (was test_07).
   - Shell exit does NOT auto-stop the VM (the explicit stop-and-verify
     at the end is non-redundant).
-  - devm stop --yes transitions running -> stopped within ~15s.
+  - devm stop transitions running -> stopped within ~15s.
 
 What it doesn't cover (tested elsewhere):
   - Install step executed at cold-create -> test_17c or later.
@@ -32,13 +32,13 @@ import time
 
 import pytest
 
-from helpers import Shell
+from helpers import COLD_START_TEST_TIMEOUT, Shell
 from helpers.tart import TartSandbox
 
 pytestmark = pytest.mark.devm
 
 
-@pytest.mark.timeout(180)
+@pytest.mark.timeout(COLD_START_TEST_TIMEOUT)
 def test_cold_start(workspace, devm, sandbox_name):
     # Write worker service config BEFORE cold-start so the provisioner
     # deploys it during `devm start` (was test_07). Use `sleep infinity`
@@ -56,6 +56,7 @@ def test_cold_start(workspace, devm, sandbox_name):
 
     sandbox = TartSandbox(name=sandbox_name)
 
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=180,
@@ -86,7 +87,7 @@ def test_cold_start(workspace, devm, sandbox_name):
         "sandbox should still be running after shell exit (anchor-alive)"
     )
 
-    devm.stop(yes=True)
+    devm.stop()
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         if sandbox.state() == "stopped":

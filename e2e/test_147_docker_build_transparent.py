@@ -13,6 +13,7 @@ import subprocess
 import pytest
 
 from helpers.exec_retry import devm_exec_with_retry
+from helpers.mutagen_e2e import flush_all
 
 pytestmark = pytest.mark.devm
 
@@ -40,6 +41,7 @@ def test_docker_build_transparent(workspace, devm):
         },
     )
 
+    devm.approve()
     start = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path),
@@ -62,11 +64,12 @@ def test_docker_build_transparent(workspace, devm):
     )
 
     # Plain Dockerfile — zero devm-specific content. `devm exec` auto-cds
-    # into $WORKSPACE inside the guest, which is backed by the primary
-    # volume's Mac-side storage (workspace.path is just the Mac cwd
+    # into $WORKSPACE inside the guest, which mutagen syncs with the
+    # primary repo's Mac mirror (workspace.path is just the Mac cwd
     # holding devm.yaml, not shared with the guest), so the build
-    # context must be created there to be visible to the relative
-    # "transparent-build" path passed to `docker build` below.
+    # context is written to the mirror and flushed into the guest
+    # before the relative "transparent-build" path is passed to
+    # `docker build` below.
     build_ctx = workspace.volume_path() / "transparent-build"
     build_ctx.mkdir(parents=True)
     (build_ctx / "Dockerfile").write_text(
@@ -82,6 +85,7 @@ def test_docker_build_transparent(workspace, devm):
         "RUN env | grep -E '^(HTTPLIB2_CA_CERTS|GRPC_DEFAULT_SSL_ROOTS_FILE_PATH|GIT_SSL_CAINFO)=' "
         "| wc -l | grep -qx 3\n"
     )
+    flush_all(workspace.vm_name)
     build = devm_exec_with_retry(
         devm.path,
         ["docker", "build", "-t", "devm-transparent", "transparent-build"],

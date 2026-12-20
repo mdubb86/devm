@@ -36,14 +36,13 @@ across the restart boundary:
 import subprocess
 import time
 import textwrap
-from pathlib import Path
 
 import pytest
 import yaml
 
-pytestmark = pytest.mark.devm
+from helpers.slot import RUNTIME_DIR
 
-_RUNDIR = Path.home() / "Library" / "Application Support" / "devm-e2e"
+pytestmark = pytest.mark.devm
 
 
 def _iron_proxy_pid_for(project_id: str) -> int | None:
@@ -61,7 +60,7 @@ def _iron_proxy_pid_for(project_id: str) -> int | None:
 
 def _iron_proxy_config(project_id: str) -> dict | None:
     """Return parsed iron-proxy config YAML for the project, or None if absent."""
-    path = _RUNDIR / "iron-proxy" / f"{project_id}.yaml"
+    path = RUNTIME_DIR / "iron-proxy" / f"{project_id}.yaml"
     if not path.exists():
         return None
     return yaml.safe_load(path.read_text())
@@ -85,7 +84,7 @@ def _has_secret_transform(config: dict, secret_name: str) -> bool:
 
 @pytest.mark.timeout(420)
 @pytest.mark.slow
-def test_secret_survives_daemon_restart(workspace, devm, sandbox_name, devm_installed):
+def test_secret_survives_daemon_restart(workspace, devm, sandbox_name):
     secret_name = f"e2e_secret_{sandbox_name.replace('-', '_')}"
     secret_value = "s3kr3tv4l"
     token_form = f"__DEVM_SECRET_{secret_name}__"
@@ -120,6 +119,7 @@ def test_secret_survives_daemon_restart(workspace, devm, sandbox_name, devm_inst
         # sends the resolved value to the daemon, which writes the
         # iron-proxy config file and spawns iron-proxy with
         # DEVM_SECRET_<NAME>=<value> in its process env.
+        devm.approve()
         r = subprocess.run(
             [devm.path, "start"],
             cwd=str(workspace.path),
@@ -167,8 +167,6 @@ def test_secret_survives_daemon_restart(workspace, devm, sandbox_name, devm_inst
             f"service restart failed: {r.stderr.decode()!r}"
         )
 
-        # Give the new daemon a moment to run DiscoverIronProxies + Adopt.
-        time.sleep(2)
 
         # Iron-proxy must be the same process after restart (adoption).
         pid_after = _iron_proxy_pid_for(workspace.slug)
@@ -205,11 +203,4 @@ def test_secret_survives_daemon_restart(workspace, devm, sandbox_name, devm_inst
         )
 
     finally:
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
-        subprocess.run(
-            [devm.path, "secret", "delete", secret_name],
-            cwd=str(workspace.path), capture_output=True, timeout=15,
-        )
+        devm.secret_delete(secret_name)

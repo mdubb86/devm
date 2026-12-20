@@ -63,10 +63,7 @@ var volumeKnownFields = []string{"path", "label", "ignore"}
 //
 // Single source of truth for volume-label derivation: schema
 // validation, mutagen session setup, and live reconcile all call
-// this method. A second copy of the logic drifted between the
-// serviceapi and reconcile packages in v0.23.3 and shipped a
-// mis-mirrored .codex volume before erroring — this method exists
-// so that failure mode can't recur.
+// this method, so the three can never derive different labels.
 func (v Volume) ResolveLabel() string {
 	if v.Label != nil {
 		return *v.Label

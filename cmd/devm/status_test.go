@@ -2,65 +2,48 @@ package main
 
 import (
 	"context"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/mdubb86/devm/internal/approve"
+	"github.com/mdubb86/devm/internal/client"
+	"github.com/mdubb86/devm/internal/config"
+	"github.com/mdubb86/devm/internal/daemon/daemontest"
+	"github.com/mdubb86/devm/internal/host"
+	"github.com/mdubb86/devm/internal/hostapi/hostv1"
 	"github.com/mdubb86/devm/internal/identity"
 	"github.com/mdubb86/devm/internal/orchestrator"
-	"github.com/mdubb86/devm/internal/sandbox/tart"
+	"github.com/mdubb86/devm/internal/route"
 	"github.com/mdubb86/devm/internal/schema"
-	"github.com/mdubb86/devm/internal/serviceapi"
-	"github.com/mdubb86/devm/internal/supervisor"
+	"github.com/mdubb86/devm/internal/wire"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// fakeStatusTart reports a fixed running-VM set without shelling out
-// to `tart`, mirroring fakeTartList in internal/serviceapi.
-type fakeStatusTart struct{ running map[string]bool }
-
-func (f *fakeStatusTart) List(ctx context.Context) ([]tart.VM, error) {
-	vms := make([]tart.VM, 0, len(f.running))
-	for name, running := range f.running {
-		vms = append(vms, tart.VM{Name: name, Running: running})
-	}
-	return vms, nil
-}
-
-// startStatusAllDaemon spins a real serviceapi.Server with only
-// /status/all registered, bound to a temp socket — same technique
-// startHandshakeDaemon uses in handshake_test.go. /status/all serves
-// its rows from cache, so callers pre-seed it.
-func startStatusAllDaemon(t *testing.T, running map[string]bool, cache *serviceapi.StateCache) func() {
+// startStatusAllDaemon spins a real operator.Server bound to a temp
+// socket — same technique startHandshakeDaemon uses in
+// handshake_test.go. /status/all serves its rows from cache, so
+// callers pre-seed it.
+func startStatusAllDaemon(t *testing.T, cache *host.StateCache) func() {
 	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "sapi-sa-")
 	require.NoError(t, err)
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	t.Setenv("HOME", dir)
 
-	_, err = serviceapi.EnsureRuntimeDir(identity.Prod)
+	err = identity.Prod.EnsureRuntimeDir()
 	require.NoError(t, err)
-	socket := identity.Prod.SocketPath()
-	srv := serviceapi.NewServer(socket, serviceapi.Build{Version: "dev"})
-	serviceapi.RegisterStatusAllHandler(srv, identity.Prod, &fakeStatusTart{running: running}, cache)
+	srv, _ := daemontest.New(t, identity.Prod, cache.Global().Build, cache, route.New(identity.Prod.TLD))
 
-	ctx, cancel := context.WithCancel(context.Background())
-	errCh := make(chan error, 1)
-	go func() { errCh <- srv.Serve(ctx) }()
+	ln, err := srv.Listen()
+	require.NoError(t, err)
+	stop := srv.ServeForTest(t, ln)
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(socket); err == nil {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	require.FileExists(t, socket)
-
-	return func() { cancel(); <-errCh }
+	return stop
 }
 
 // TestStatusAll_ClientRoundTrip exercises the full `devm status --all`
@@ -69,38 +52,36 @@ func startStatusAllDaemon(t *testing.T, running map[string]bool, cache *servicea
 // itself since that os.Exit()s on drift — see anyProjectNeedsReconcile
 // for the unit-tested decision logic.
 func TestStatusAll_ClientRoundTrip(t *testing.T) {
-	cache := serviceapi.NewStateCache()
-	cache.SetVMState("p", serviceapi.VMRunning)
-	cache.SetIronProxyHealth("p", serviceapi.ProxyHealth{Status: serviceapi.ProxyMissing})
-	cleanup := startStatusAllDaemon(t, map[string]bool{"p": true}, cache)
+	cache := host.NewStateCache()
+	cache.AddProject("p")
+	cache.SetVMState("p", host.VMRunning)
+	cache.SetIronProxyHealth("p", wire.ProxyHealth{Status: wire.ProxyMissing})
+	cleanup := startStatusAllDaemon(t, cache)
 	defer cleanup()
 
-	rows, err := serviceapi.NewClient(identity.Prod).StatusAll(context.Background())
+	rows, err := client.New(identity.Prod).StatusAll(context.Background())
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	assert.Equal(t, "p", rows[0].Name)
 	assert.True(t, rows[0].VMRunning)
-	assert.Equal(t, serviceapi.ProxyMissing, rows[0].Proxy.Status)
+	assert.Equal(t, wire.ProxyMissing, rows[0].Proxy.Status)
 	assert.True(t, anyProjectNeedsReconcile(rows))
 }
 
-// TestStatus_InvalidConfigSurfacesError: a devm.yaml that exists but
-// fails validation must error out of `devm status`, not be swallowed
-// into the no-project daemon-only status view (HasProject: false),
-// which would silently mask the invalid config behind a report on the
-// daemon alone.
-func TestStatus_InvalidConfigSurfacesError(t *testing.T) {
+// TestStatus_DoesNotParseTheWorkingCopy: status parses nothing from
+// devm.yaml beyond its project.name, so one that does not validate
+// still gets a status; the approve gate line, from the daemon's hash
+// compare, is what reports that it changed.
+func TestStatus_DoesNotParseTheWorkingCopy(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "devm.yaml"),
 		[]byte("project:\n  name: p\n  vm_name: legacy\n"), 0o644))
-	t.Chdir(dir)
-	t.Setenv("HOME", t.TempDir())
+	startResolveDaemon(t)
 	stubResolveProjectFn(t, "p", dir)
 
-	statusCmd.SetContext(context.Background())
-	err := statusCmd.RunE(statusCmd, nil)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "vm_name")
+	res, err := projectStatus(context.Background(), identity.Prod)
+	require.NoError(t, err)
+	assert.Equal(t, "p", res.Sandbox)
 }
 
 // TestAnyProjectNeedsReconcile covers the exit-4 decision `devm status
@@ -110,7 +91,7 @@ func TestStatus_InvalidConfigSurfacesError(t *testing.T) {
 func TestAnyProjectNeedsReconcile(t *testing.T) {
 	cases := []struct {
 		name string
-		rows []serviceapi.ProjectStatus
+		rows []wire.ProjectStatus
 		want bool
 	}{
 		{
@@ -120,38 +101,38 @@ func TestAnyProjectNeedsReconcile(t *testing.T) {
 		},
 		{
 			name: "all ok",
-			rows: []serviceapi.ProjectStatus{
-				{Name: "a", VMRunning: true, Proxy: serviceapi.ProxyHealth{Status: serviceapi.ProxyOK}},
+			rows: []wire.ProjectStatus{
+				{Name: "a", VMRunning: true, Proxy: wire.ProxyHealth{Status: wire.ProxyOK}},
 			},
 			want: false,
 		},
 		{
 			name: "running missing",
-			rows: []serviceapi.ProjectStatus{
-				{Name: "a", VMRunning: true, Proxy: serviceapi.ProxyHealth{Status: serviceapi.ProxyMissing}},
+			rows: []wire.ProjectStatus{
+				{Name: "a", VMRunning: true, Proxy: wire.ProxyHealth{Status: wire.ProxyMissing}},
 			},
 			want: true,
 		},
 		{
 			name: "running stale",
-			rows: []serviceapi.ProjectStatus{
-				{Name: "a", VMRunning: true, Proxy: serviceapi.ProxyHealth{Status: serviceapi.ProxyStale}},
+			rows: []wire.ProjectStatus{
+				{Name: "a", VMRunning: true, Proxy: wire.ProxyHealth{Status: wire.ProxyStale}},
 			},
 			want: true,
 		},
 		{
 			name: "stopped missing is excluded",
-			rows: []serviceapi.ProjectStatus{
-				{Name: "a", VMRunning: false, Proxy: serviceapi.ProxyHealth{Status: serviceapi.ProxyMissing}},
+			rows: []wire.ProjectStatus{
+				{Name: "a", VMRunning: false, Proxy: wire.ProxyHealth{Status: wire.ProxyMissing}},
 			},
 			want: false,
 		},
 		{
 			name: "mixed - one bad running",
-			rows: []serviceapi.ProjectStatus{
-				{Name: "a", VMRunning: true, Proxy: serviceapi.ProxyHealth{Status: serviceapi.ProxyOK}},
-				{Name: "b", VMRunning: true, Proxy: serviceapi.ProxyHealth{Status: serviceapi.ProxyMissing}},
-				{Name: "c", VMRunning: false, Proxy: serviceapi.ProxyHealth{Status: serviceapi.ProxyMissing}},
+			rows: []wire.ProjectStatus{
+				{Name: "a", VMRunning: true, Proxy: wire.ProxyHealth{Status: wire.ProxyOK}},
+				{Name: "b", VMRunning: true, Proxy: wire.ProxyHealth{Status: wire.ProxyMissing}},
+				{Name: "c", VMRunning: false, Proxy: wire.ProxyHealth{Status: wire.ProxyMissing}},
 			},
 			want: true,
 		},
@@ -163,93 +144,54 @@ func TestAnyProjectNeedsReconcile(t *testing.T) {
 	}
 }
 
-// startApproveStatusDaemon spins a real serviceapi.Server with the VM
-// handlers registered (including GET /vm/approve-state) on
-// identity.Prod's socket, scoped to a temp $HOME so it never collides
-// with a real devm daemon. tr.Path is "false" so orchestrator.RunStatus's
-// tart-list call harmlessly errors instead of shelling out to a real
-// tart binary — these tests only exercise the approve-state section of
-// `devm status`, so the sandbox itself stays "absent" throughout.
-// Returns the daemon's *StateCache (callers seed cache.SetMacCwd so the
-// approve-gate handler can resolve devm.yaml's location) and a cleanup.
-func startApproveStatusDaemon(t *testing.T) (*serviceapi.StateCache, func()) {
+// startApproveStatusDaemon spins a real operator.Server, whose host
+// answers the approve review, on identity.Prod's socket, scoped to a
+// temp $HOME so it never collides with a real devm daemon. Returns a
+// cleanup.
+func startApproveStatusDaemon(t *testing.T) func() {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "sapi-approve-status-")
-	require.NoError(t, err)
-	t.Cleanup(func() { os.RemoveAll(dir) })
-	t.Setenv("HOME", dir)
-
-	_, err = serviceapi.EnsureRuntimeDir(identity.Prod)
-	require.NoError(t, err)
-	socket := identity.Prod.SocketPath()
-	srv := serviceapi.NewServer(socket, serviceapi.Build{Version: "dev"})
-	sup := supervisor.New(t.TempDir())
-	tr := tart.New()
-	tr.Path = "false"
-	cache := serviceapi.NewStateCache()
-	serviceapi.RegisterVMHandlers(srv, identity.Prod, sup, tr, 0, serviceapi.NewProjectLocks(), nil, nil, cache)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	errCh := make(chan error, 1)
-	go func() { errCh <- srv.Serve(ctx) }()
-
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(socket); err == nil {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	require.FileExists(t, socket)
-
-	return cache, func() { cancel(); <-errCh }
+	return serveTestDaemon(t, newTestDaemon(t))
 }
 
 // TestStatus_ShowsDivergedApproveState verifies `devm status`'s
 // approve-gate line reports the daemon's divergence verdict when the
 // on-disk devm.yaml no longer matches the last-approved snapshot.
 func TestStatus_ShowsDivergedApproveState(t *testing.T) {
-	cache, cleanup := startApproveStatusDaemon(t)
+	cleanup := startApproveStatusDaemon(t)
 	defer cleanup()
 
 	macCwd := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(macCwd, "devm.yaml"),
 		[]byte("project:\n  name: p\nenv:\n  FOO: new\n"), 0644))
-	cache.SetMacCwd("p", macCwd)
 
 	store := approve.NewStore(identity.Prod)
-	require.NoError(t, store.Write("p", []byte("project:\n  name: p\nenv:\n  FOO: old\n"), nil, nil, nil, "user"))
+	require.NoError(t, store.Write("p", []byte("project:\n  name: p\nenv:\n  FOO: old\n"), nil, nil, nil, nil, "user"))
 
-	tr := tart.New()
-	tr.Path = "false"
-	res, err := orchestrator.RunStatus(identity.Prod, schema.Config{Project: schema.Project{Name: "p"}}, tr, macCwd, "")
+	res, err := orchestrator.RunStatus(identity.Prod, "p", macCwd, "")
 	require.NoError(t, err)
 	require.NotNil(t, res.ApproveState)
 	assert.True(t, res.ApproveState.Diverged)
 
 	out := orchestrator.FormatStatusText(res)
-	assert.Contains(t, out, "devm.yaml has changed since last approval")
-	assert.Contains(t, out, "Review")
+	assert.Contains(t, out, "devm.yaml changed since the last approval")
+	assert.Contains(t, out, "devm approve")
 }
 
 // TestStatus_ShowsUpToDateApproveState verifies `devm status`'s
 // approve-gate line reports "up to date" when the on-disk devm.yaml
 // matches the last-approved snapshot exactly.
 func TestStatus_ShowsUpToDateApproveState(t *testing.T) {
-	cache, cleanup := startApproveStatusDaemon(t)
+	cleanup := startApproveStatusDaemon(t)
 	defer cleanup()
 
 	contents := []byte("project:\n  name: p\nenv:\n  FOO: same\n")
 	macCwd := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(macCwd, "devm.yaml"), contents, 0644))
-	cache.SetMacCwd("p", macCwd)
 
 	store := approve.NewStore(identity.Prod)
-	require.NoError(t, store.Write("p", contents, nil, nil, nil, "user"))
+	require.NoError(t, store.Write("p", contents, nil, nil, nil, nil, "user"))
 
-	tr := tart.New()
-	tr.Path = "false"
-	res, err := orchestrator.RunStatus(identity.Prod, schema.Config{Project: schema.Project{Name: "p"}}, tr, macCwd, "")
+	res, err := orchestrator.RunStatus(identity.Prod, "p", macCwd, "")
 	require.NoError(t, err)
 	require.NotNil(t, res.ApproveState)
 	assert.False(t, res.ApproveState.Diverged)
@@ -258,49 +200,155 @@ func TestStatus_ShowsUpToDateApproveState(t *testing.T) {
 	assert.Contains(t, out, "Approve gate: up to date.")
 }
 
-// TestStatus_ShowsNoApproveLineWhenUnsupported verifies `devm status`
-// omits the approve-gate line entirely (rather than reporting an
-// error) when the daemon 404s /vm/approve-state — the shape an older,
-// pre-approve-gate daemon build returns. This is the backward-compat
-// path: no error, no line, silent degrade.
-func TestStatus_ShowsNoApproveLineWhenUnsupported(t *testing.T) {
-	dir, err := os.MkdirTemp("/tmp", "sapi-approve-404-status-")
+// TestStatus_ApproveStateFailureIsShown: a daemon that cannot answer
+// the approve review gets a line saying the check failed, never
+// silence that reads as "nothing to approve".
+func TestStatus_ApproveStateFailureIsShown(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "sapi-approve-fail-")
 	require.NoError(t, err)
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	t.Setenv("HOME", dir)
-
-	_, err = serviceapi.EnsureRuntimeDir(identity.Prod)
+	err = identity.Prod.EnsureRuntimeDir()
 	require.NoError(t, err)
-	socket := identity.Prod.SocketPath()
-	srv := serviceapi.NewServer(socket, serviceapi.Build{Version: "dev"})
-	// Deliberately no VM handlers registered — mirrors a daemon build
-	// that predates the approve gate, which 404s any /vm/* route.
+	mux := http.NewServeMux()
+	handleProjectStatusAnswer(t, mux, &hostv1.ProjectStatusResponse{SandboxState: hostv1.SandboxState_SANDBOX_STATE_STOPPED})
+	mux.HandleFunc("/project/approve/review", func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "the disk is full", http.StatusInternalServerError)
+	})
+	ln, err := net.Listen("unix", identity.Prod.SocketPath())
+	require.NoError(t, err)
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
 
-	ctx, cancel := context.WithCancel(context.Background())
-	errCh := make(chan error, 1)
-	go func() { errCh <- srv.Serve(ctx) }()
-	t.Cleanup(func() { cancel(); <-errCh })
-
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, statErr := os.Stat(socket); statErr == nil {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	require.FileExists(t, socket)
-
-	projDir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(projDir, "devm.yaml"),
-		[]byte("project:\n  name: p\n"), 0644))
-
-	tr := tart.New()
-	tr.Path = "false"
-	res, err := orchestrator.RunStatus(identity.Prod, schema.Config{Project: schema.Project{Name: "p"}}, tr, projDir, "")
+	res, err := orchestrator.RunStatus(identity.Prod, "p", t.TempDir(), "")
 	require.NoError(t, err)
 	assert.Nil(t, res.ApproveState)
-	assert.Empty(t, res.ApproveError)
+	assert.Equal(t, "project/approve/review: status 500: the disk is full", res.ApproveError)
+	assert.Contains(t, orchestrator.FormatStatusText(res), "Approve gate: check failed: project/approve/review: status 500: the disk is full")
+}
 
-	out := orchestrator.FormatStatusText(res)
-	assert.NotContains(t, out, "Approve gate")
+// TestStatus_InvalidProjectNameSurfacesError: discovery itself rejects
+// a reserved project.name; `devm status` must return that error, not
+// fall back to the daemon-only view reserved for "no devm.yaml here".
+func TestStatus_InvalidProjectNameSurfacesError(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "devm.yaml"),
+		[]byte("project:\n  name: mutagen\n"), 0o644))
+	t.Chdir(dir)
+	t.Setenv("HOME", t.TempDir())
+
+	statusCmd.SetContext(context.Background())
+	err := statusCmd.RunE(statusCmd, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "devm-internal storage dir")
+}
+
+// TestStatus_DanglingDevmYAMLSurfacesError: a broken devm.yaml symlink
+// is a project devm cannot read, not "no project here".
+func TestStatus_DanglingDevmYAMLSurfacesError(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.Symlink(filepath.Join(dir, "missing"), filepath.Join(dir, "devm.yaml")))
+	t.Chdir(dir)
+	t.Setenv("HOME", t.TempDir())
+
+	statusCmd.SetContext(context.Background())
+	err := statusCmd.RunE(statusCmd, nil)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, config.ErrNoConfig)
+}
+
+// status lists the snapshot entries of the config applied to the
+// sandbox, which it reads under devm's data directory, never entries
+// the working copy names.
+func TestStatus_SnapshotsComeFromTheAppliedConfig(t *testing.T) {
+	cleanup := startApproveStatusDaemon(t)
+	defer cleanup()
+	applied := schema.Config{Project: schema.Project{Name: "p"}}
+	applied.Snapshots.Entries = map[string]schema.Snapshot{"db": {}}
+	applied.Snapshots.Order = []string{"db"}
+	require.NoError(t, host.WriteStateSnapshot(identity.Prod, "p", host.StateSnapshot{Cfg: applied}))
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "devm.yaml"), []byte("project:\n  name: p\nsnapshots:\n  guestpick: {}\n"), 0o644))
+
+	res, err := orchestrator.RunStatus(identity.Prod, "p", dir, "")
+	require.NoError(t, err)
+	var names []string
+	for _, e := range res.Snapshots {
+		names = append(names, e.GetName())
+	}
+	assert.Equal(t, []string{"db"}, names)
+}
+
+// status renders nothing from the working copy: a guest-written
+// template that would run for minutes (named as a service template
+// whose source is the synced devm.sh) leaves status quick, and the
+// files that differ from the approval are named instead. The template
+// spins without output, so a regression burns CPU, not memory.
+func TestStatus_RendersNothingFromTheWorkingCopy(t *testing.T) {
+	cleanup := startApproveStatusDaemon(t)
+	defer cleanup()
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "devm.yaml"), []byte(
+		"project:\n  name: p\nservices:\n  x:\n    port: 8080\n    templates:\n      - source: devm.sh\n        output: /tmp/x\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "devm.sh"), []byte(
+		"{{range 1000000000}}{{range 1000000000}}{{end}}{{end}}\n"), 0o644))
+	require.NoError(t, approve.NewStore(identity.Prod).Write("p", []byte("project:\n  name: p\n"), nil, nil, nil, nil, "user"))
+	stubResolveProjectFn(t, "p", dir)
+
+	type result struct {
+		res orchestrator.StatusResult
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		res, err := projectStatus(context.Background(), identity.Prod)
+		done <- result{res, err}
+	}()
+	select {
+	case r := <-done:
+		require.NoError(t, r.err)
+		out := orchestrator.FormatStatusText(r.res)
+		assert.Contains(t, out, "devm.yaml, devm.sh changed since the last approval")
+		assert.Contains(t, out, "devm approve")
+	case <-time.After(5 * time.Second):
+		t.Fatal("devm status did not finish: it is rendering the working copy")
+	}
+}
+
+// With no daemon, status in a project shows what it can: the daemon
+// view it shows outside a project, which says the daemon is down.
+func TestStatus_DaemonDownInAProjectShowsTheDaemonView(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "sapi-status-down-")
+	require.NoError(t, err)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	t.Setenv("HOME", dir)
+	project := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(project, "devm.yaml"), []byte("project:\n  name: p\n"), 0o644))
+	stubResolveProjectFn(t, "p", project)
+
+	res, err := projectStatus(context.Background(), identity.Prod)
+	require.NoError(t, err)
+	assert.False(t, res.HasProject)
+	assert.Equal(t, orchestrator.ProbeDaemon(context.Background(), identity.Prod, Fingerprint), res.Daemon)
+}
+
+// statusHostOnly are what `devm status` reads on the host: the CLI asks
+// the daemon for them. Each is a package's name, or a function's name
+// called through any package.
+var statusHostOnly = struct{ packages, funcs []string }{
+	packages: []string{"tart", "snapshot", "guestexec"},
+	funcs:    []string{"RuntimeDir", "StateDir", "ReadStateSnapshot", "GuestFacingConfig"},
+}
+
+// `devm status` reaches the host only through the daemon: neither the
+// command, its status collection nor its rendering lists VMs, runs a
+// command in the guest or reads the host's state directory.
+func TestStatusFiles_LeaveTheHostToTheDaemon(t *testing.T) {
+	orchestrator := filepath.Join("..", "..", "internal", "orchestrator")
+	for _, file := range []string{"status.go", filepath.Join(orchestrator, "status.go"), filepath.Join(orchestrator, "format.go")} {
+		for _, use := range hostOnlyUses(t, file, statusHostOnly.packages, statusHostOnly.funcs) {
+			t.Errorf("%s uses %s", file, use)
+		}
+	}
 }

@@ -1,20 +1,17 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
-	"net"
-	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"strings"
 
-	"github.com/mdubb86/devm/internal/schema"
 	"github.com/spf13/cobra"
+
+	"github.com/mdubb86/devm/internal/client"
+	"github.com/mdubb86/devm/internal/termsafe"
 )
 
 var proposeCmd = &cobra.Command{
@@ -28,7 +25,7 @@ never have to name which file you changed.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cmd.SilenceUsage = true
 		// Fingerprint drift check: without this, a new CLI talking to a
-		// stale daemon falls through to the daemon's /vm/propose handler
+		// stale daemon falls through to the daemon's propose route
 		// and surfaces whatever field-level rejection the old daemon
 		// produces (e.g. "unknown field: swap" from a pre-swap daemon),
 		// which looks like a devm.yaml bug to the user. daemonHandshake
@@ -37,19 +34,11 @@ never have to name which file you changed.`,
 		// yet; Handshake tolerates empty, and the drift path doesn't
 		// look at Proxy either.
 		ident := cfg
-		if _, err := daemonHandshake(cmd.Context(), ident, schema.Config{}); err != nil {
+		if err := daemonHandshake(cmd.Context(), ident, ""); err != nil {
 			return err
 		}
 		reason, _ := cmd.Flags().GetString("reason")
-		socketPath := cfg.SocketPath()
-		httpc := &http.Client{
-			Transport: &http.Transport{
-				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-					return (&net.Dialer{}).DialContext(ctx, "unix", socketPath)
-				},
-			},
-		}
-		code := runMacProposeWithClient("http://localhost", reason, httpc)
+		code := runPropose(cmd.Context(), client.New(ident), reason)
 		if code != 0 {
 			os.Exit(code)
 		}
@@ -62,54 +51,34 @@ func init() {
 	proposeCmd.Flags().String("reason", "", "Optional human-readable reason for the change.")
 }
 
-// runMacPropose is the testable seam: uses http.DefaultClient for tests.
-// Real CLI callers use runMacProposeWithClient with a Unix-socket client.
-func runMacPropose(baseURL, reason string) int {
-	return runMacProposeWithClient(baseURL, reason, http.DefaultClient)
-}
-
-// runMacProposeWithClient does the actual work with an injectable http.Client.
-// Returns: 0 on 204 success; 2 on a local discovery failure or a daemon 4xx
-// response (reached the daemon, it rejected the request); 1 on a transport
-// error (couldn't reach the daemon at all, e.g. the socket is down) or a
-// daemon 5xx response.
-func runMacProposeWithClient(baseURL, reason string, client *http.Client) int {
-	rp, err := discoverProjectFn()
+// runPropose records a proposal of the cwd's project. Returns: 0 on the
+// daemon's answer, which (what was recorded, or that nothing changed)
+// goes to stdout; 2 when the project cannot be resolved or the daemon
+// refuses the request; 1 when the daemon is not running or fails.
+func runPropose(ctx context.Context, c *client.Client, reason string) int {
+	var down *client.DaemonDownError
+	rp, err := resolveProject(cfg)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err.Error())
+		fmt.Fprintln(os.Stderr, termsafe.String(err.Error()))
+		if errors.As(err, &down) {
+			return 1
+		}
 		return 2
 	}
-
-	body, _ := json.Marshal(map[string]string{
-		"cwd":    rp.MacCwd,
-		"branch": gitBranchMac(rp.MacCwd),
-		"reason": reason,
-		"source": "mac",
-	})
-
-	u := baseURL + "/vm/propose?project=" + url.QueryEscape(rp.Name)
-	req, _ := http.NewRequest(http.MethodPost, u, bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "propose: %v\n", err)
+	answer, err := c.Propose(ctx, rp.Name, rp.MacCwd, gitBranchMac(rp.MacCwd), reason)
+	var refusal *client.HostRefusal
+	switch {
+	case errors.As(err, &refusal):
+		// The daemon's refusal can quote the config files the guest
+		// wrote, shown as in the approve diff.
+		fmt.Fprintf(os.Stderr, "propose: %s\n", termsafe.ASCII(refusal.Text))
+		return 2
+	case err != nil:
+		fmt.Fprintf(os.Stderr, "propose: %s\n", termsafe.ASCII(err.Error()))
 		return 1
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusNoContent {
-		fmt.Fprintf(os.Stdout, "Proposal recorded for %q. Approve via 'devm approve' or the menu bar.\n", rp.Name)
-		return 0
-	}
-
-	msg, _ := io.ReadAll(resp.Body)
-	fmt.Fprintf(os.Stderr, "propose: %s\n", strings.TrimSpace(string(msg)))
-
-	if resp.StatusCode >= 400 && resp.StatusCode < 500 {
-		return 2
-	}
-	return 1
+	fmt.Fprint(os.Stdout, termsafe.String(answer))
+	return 0
 }
 
 // gitBranchMac gets the current branch name via git symbolic-ref.

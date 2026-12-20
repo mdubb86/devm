@@ -3,15 +3,17 @@ package softnet
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 )
 
 // applyControl handles one decoded control message. shutdown is invoked for
 // the "shutdown" op — the daemon's signal that this softnet process should
-// exit now (see /vm/stop in internal/serviceapi/vm.go). softnet is a child
+// exit now (see ProjectOps.stopVM in internal/host/project_ops.go). softnet is a child
 // `tart run --net-softnet` forks internally, invisible to the daemon's
 // process supervisor, so this control message — not a process signal — is
 // the reliable way the daemon reaches it at teardown.
@@ -76,9 +78,18 @@ func applyControl(e *egress, ing *ingress, m ControlMsg, shutdown func()) ([]byt
 // unblocks the accept loop the same way a SIGTERM does).
 func serveControl(sockPath string, e *egress, ing *ingress, shutdown func()) (io.Closer, error) {
 	_ = os.Remove(sockPath)
-	ln, err := net.Listen("unix", sockPath)
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: sockPath, Net: "unix"})
 	if err != nil {
 		return nil, fmt.Errorf("control listen %s: %w", sockPath, err)
+	}
+	// Closing unlinks the path only while it is still this socket: a new
+	// softnet for the project removes the path and binds its own there,
+	// and an old one exiting after that must not take the new socket.
+	ln.SetUnlinkOnClose(false)
+	bound, err := os.Stat(sockPath)
+	if err != nil {
+		_ = ln.Close()
+		return nil, fmt.Errorf("control listen %s: stat: %w", sockPath, err)
 	}
 	go func() {
 		for {
@@ -108,5 +119,24 @@ func serveControl(sockPath string, e *egress, ing *ingress, shutdown func()) (io
 			}(conn)
 		}
 	}()
-	return ln, nil
+	return &controlListener{ln: ln, path: sockPath, bound: bound}, nil
+}
+
+// controlListener is the control socket's listener; see serveControl.
+type controlListener struct {
+	ln    *net.UnixListener
+	path  string
+	bound os.FileInfo
+}
+
+func (c *controlListener) Close() error {
+	err := c.ln.Close()
+	now, serr := os.Stat(c.path)
+	if serr != nil || !os.SameFile(now, c.bound) {
+		return err
+	}
+	if rerr := os.Remove(c.path); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) && err == nil {
+		err = rerr
+	}
+	return err
 }

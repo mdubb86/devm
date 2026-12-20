@@ -1,0 +1,19 @@
+[1;33mwarning:[0m git origin (repos entry with no url:) line 1 holds characters outside printable ASCII (such as a carriage return, an escape sequence, a bidi override, or an invisible or look-alike character). The diff shows each one as <U+XXXX> in reverse video; read those lines before approving.
+
+--- devm.yaml (approved)
++++ devm.yaml (current)
+ project:
+   name: p
+ repos:
+   main:
+     secret: gh
+
+--- git origin (repos entry with no url:) (approved)
++++ git origin (repos entry with no url:) (current)
+[31m-https://github.com/acme/old.git[0m
+[32m+https://g[7m<U+0456>[27mthub.com/acme/new.git[0m
+
+[1;33mwarning:[0m 1 line holds characters outside printable ASCII (git origin (repos entry with no url:): 1), shown above as <U+XXXX>.
+
+Approve these changes? [y/N] -- error
+not approved

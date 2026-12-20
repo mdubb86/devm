@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/mdubb86/devm/internal/caenv"
+	"github.com/mdubb86/devm/internal/guestpath"
 	"github.com/mdubb86/devm/internal/schema"
 )
 
@@ -26,9 +27,10 @@ const bareRunes = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012345678
 // /etc/environment such that BOTH pam_env AND shell `set -a; . /etc/
 // environment` produce v verbatim. Returns error if v cannot be safely
 // encoded — the caller surfaces the error message to the user (invalid
-// devm.yaml value). Contract pinned by internal/render/
-// etc_environment_contract_test.go, which round-trips every accept-set
-// value through a Debian 13 container matching the devm guest.
+// devm.yaml value). Encoding shape pinned by internal/render/
+// etc_environment_encoding_test.go; the round-trip of every accept-set
+// value through the devm guest by
+// e2e/test_135_etc_environment_roundtrip.py.
 //
 // Reject set:
 //  1. \n, \r, or NUL — pam_env can't represent (line-terminator or
@@ -84,9 +86,9 @@ func encodeEtcEnvValue(v string) (string, error) {
 // This is devm's single canonical env-delivery file: reached by pam_env
 // (SSH login, `su -`, systemd via EnvironmentFile=) AND by shell
 // `set -a; . /etc/environment` (with-devm-env wrapper for devm exec/
-// shell, /etc/profile.d/devm.sh for login shells). The contract test
-// at etc_environment_contract_test.go pins the round-trip on our target
-// guest.
+// shell, /etc/profile.d/devm.sh for login shells).
+// e2e/test_135_etc_environment_roundtrip.py pins the round-trip on the
+// devm guest.
 //
 // cfg is expected to have been through schema.ResolveEnv so WORKSPACE
 // and DEVM_SIDE are in cfg.Env.
@@ -128,7 +130,7 @@ func RenderEtcEnvironment(cfg schema.Config) (string, error) {
 	}
 	pathParts := make([]string, 0, len(cfg.Path)+2)
 	pathParts = append(pathParts, cfg.Path...)
-	pathParts = append(pathParts, "/opt/devm/scripts")
+	pathParts = append(pathParts, guestpath.ScriptsDir)
 	pathParts = append(pathParts, guestSystemPATH)
 	pathVal := strings.Join(pathParts, ":")
 	pathEncoded, err := encodeEtcEnvValue(pathVal)

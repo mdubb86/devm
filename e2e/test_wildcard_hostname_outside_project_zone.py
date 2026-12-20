@@ -79,6 +79,7 @@ def test_wildcard_hostname_outside_project_zone(workspace, devm, sandbox_name):
         },
     )
 
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=480,
@@ -100,13 +101,7 @@ def test_wildcard_hostname_outside_project_zone(workspace, devm, sandbox_name):
             f"docker run {name} failed: {run.stderr.decode()!r}"
         )
 
-    r = subprocess.run(
-        [devm.path, "route", "vm"],
-        cwd=str(workspace.path), capture_output=True, timeout=15,
-    )
-    assert r.returncode == 0, f"devm route vm failed: {r.stderr.decode()!r}"
-
-    # Positive cases — Mac side, TLS verified against devm's CA.
+    # Positive cases — Mac side, TLS verified against devm's browser CA.
     for url in (f"https://{special_host}/", f"https://{wild_concrete}/"):
         got = _poll_until_200(url, deadline_s=30)
         assert got == "200", f"curl {url} expected 200, got {got!r}"

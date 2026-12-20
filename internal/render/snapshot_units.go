@@ -8,7 +8,7 @@ import (
 )
 
 // RenderSnapshotService returns the systemd oneshot service body that
-// runs `gdevm snapshot create <entryName>`. The matching timer
+// runs `devm snapshot create <entryName>`. The matching timer
 // (RenderSnapshotTimer) activates this service; the service itself
 // has no [Install] section, so enabling the timer is what makes the
 // snapshot fire.
@@ -18,7 +18,7 @@ Description=devm snapshot capture for %s
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/gdevm snapshot create %s --source cron
+ExecStart=/usr/local/bin/devm snapshot create %s --source cron
 `, entryName, entryName))
 }
 

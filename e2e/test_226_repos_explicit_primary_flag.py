@@ -9,8 +9,9 @@ observable proof that the flag was honored: rejecting on the flagged
 entry's name proves the daemon considered it the primary, not the
 other one.
 
-Validation-only (mirrors test_227/test_228's style): `devm reconcile`
-fails at config.Load, before any VM is created.
+Validation-only (mirrors test_227's style): the broken file
+is approved, and `devm reconcile` refuses it when the daemon parses the
+approval, before any VM is created.
 """
 from __future__ import annotations
 import subprocess
@@ -39,6 +40,7 @@ def test_repos_explicit_primary_flag(devm, workspace):
     rejected["a"] = {**rejected["a"], "volume": False}
     workspace.write_devmyaml(no_repo=True, repos=rejected)
 
+    devm.approve()
     r = subprocess.run(
         [devm.path, "reconcile"], cwd=str(workspace.path),
         capture_output=True, timeout=30,
@@ -57,15 +59,19 @@ def test_repos_explicit_primary_flag(devm, workspace):
     # validates cleanly.
     workspace.write_devmyaml(no_repo=True, repos=_REPOS_BASE)
 
+    devm.approve()
     r = subprocess.run(
         [devm.path, "reconcile"], cwd=str(workspace.path),
         capture_output=True, timeout=30,
     )
-    # rc=0: no changes; rc=2: reconcile detected pending changes and
-    # is prompting for confirmation — either is a validation-passed
-    # state (validation-failed is rc=1 with a schema error on stderr).
-    assert r.returncode in (0, 2), (
-        f"reconcile should accept an explicit primary: true among "
-        f"URL'd entries: rc={r.returncode} stdout={r.stdout.decode()!r} "
-        f"stderr={r.stderr.decode()!r}"
+    # The project was never started, so it has no VM: reconcile applies
+    # nothing, offers no recreate, and exits 0 (internal/skills/
+    # lifecycle.md, "devm reconcile"). Validation failing would be rc=1
+    # with a schema error on stderr.
+    out = r.stdout.decode()
+    assert r.returncode == 0, (
+        "reconcile should accept an explicit primary: true among URL'd entries: "
+        f"rc={r.returncode} stdout={out!r} stderr={r.stderr.decode()!r}"
     )
+    assert "Sandbox stopped; config changes will apply on next `devm start`." in out, out
+    assert "recreate" not in out, out

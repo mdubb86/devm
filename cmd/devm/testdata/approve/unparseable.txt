@@ -1,0 +1,11 @@
+
+--- devm.yaml (approved)
++++ devm.yaml (current)
+[32m+project:[0m
+[32m+  name: p[0m
+[32m+memory: [[0m
+
+Approve these changes? [y/N] approved.
+[1;33mwarning:[0m the approved devm.yaml does not parse, so `devm start` and `devm reconcile` will refuse it until a fixed version is approved:
+  parse <cwd>/devm.yaml: yaml: line 3: did not find expected node content
+-- no error

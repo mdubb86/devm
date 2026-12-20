@@ -11,7 +11,7 @@ is primed once per session by the conftest fixture.
 
 The fixture is a real external sshd that exists BEFORE a project
 starts — unlike the inbound-SSH `devm-<vm>` self-loopback, whose
-Mac-side ssh_config block is written only after `/vm/start`
+Mac-side ssh_config block is written only after the start
 returns, which creates a cold-start chicken-and-egg for
 CheckKnownHosts.
 """
@@ -136,6 +136,12 @@ def _write_ssh_config(alias: str, tmp: Path, port: int, user: str) -> Path:
     return conf
 
 
+# _kill_sshd's bounds: SIGTERM's grace, then the wait after SIGKILL.
+SIGTERM_GRACE = 2.0
+SIGKILL_WAIT = 2.0
+STOP_BOUND = SIGTERM_GRACE + SIGKILL_WAIT
+
+
 def _kill_sshd(proc: subprocess.Popen, pid_file: Path) -> None:
     pid = None
     try:
@@ -146,7 +152,7 @@ def _kill_sshd(proc: subprocess.Popen, pid_file: Path) -> None:
         os.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
         return
-    deadline = time.monotonic() + 2.0
+    deadline = time.monotonic() + SIGTERM_GRACE
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             return
@@ -156,7 +162,7 @@ def _kill_sshd(proc: subprocess.Popen, pid_file: Path) -> None:
     except ProcessLookupError:
         pass
     try:
-        proc.wait(timeout=2)
+        proc.wait(timeout=SIGKILL_WAIT)
     except subprocess.TimeoutExpired:
         pass
 

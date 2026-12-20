@@ -11,6 +11,8 @@ import subprocess
 
 import pytest
 
+from helpers.pool import state_file_path
+
 pytestmark = pytest.mark.devm
 
 
@@ -27,10 +29,10 @@ def test_purge_removes_orphaned_volumes(devm, workspace, sandbox_name):
         "  true\n"
         "}\n"
     )
-    home = os.path.expanduser("~")
     mac_vol_dir = workspace.volume_path("scratch").parent
     try:
         # Cold-start, seed the volume with content.
+        devm.approve()
         r = subprocess.run(
             [devm.path, "start"],
             cwd=str(workspace.path), capture_output=True, timeout=300,
@@ -46,17 +48,11 @@ def test_purge_removes_orphaned_volumes(devm, workspace, sandbox_name):
         assert os.path.exists(mac_vol_dir), "Mac-side volume dir must exist after cold-start"
 
         # Teardown destroys the VM disk; volume dir remains.
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
+        devm.teardown(yes=True, timeout=60)
         assert os.path.exists(mac_vol_dir), "Mac-side volume dir must survive teardown"
 
         # Also delete the state file to simulate "project fully gone."
-        state_path = os.path.join(
-            home, "Library", "Application Support", "devm-e2e",
-            "state", f"{workspace.slug}.json",
-        )
+        state_path = state_file_path(workspace.slug)
         if os.path.exists(state_path):
             os.remove(state_path)
 

@@ -20,11 +20,11 @@ integrity gate or the assertions below ever look at it:
      - DNS resolution for an allow-listed host folds through
        dnsmasq -> iron-proxy: `getent hosts` inside the VM resolves to
        iron-proxy's fixed DNS-sentinel answer
-       (internal/serviceapi/vm.go's `proxySentinelIP`, 192.0.2.1), not
+       (internal/host/vm.go's `interceptedEgressIP`, 192.0.2.1), not
        any real internet address and not loopback -- direct proof of
-       the `DnsmasqScript` fold (buildDnsmasqScript in
-       internal/serviceapi/vminject.go), not just an inference from a
-       successful curl.
+       the dnsmasq fold (render.DnsmasqConfig forwards to the softnet
+       gateway, which hands ENFORCED lookups to iron-proxy), not just
+       an inference from a successful curl.
      - Editing `startup:` to append a new command, then a single `devm
        stop` + `devm start`, must run the NEW command on THAT boot --
        no second restart needed. This pins the redesigned
@@ -55,11 +55,10 @@ What it doesn't cover (tested elsewhere):
 from __future__ import annotations
 
 import subprocess
-import time
-from pathlib import Path
 
 import pytest
 
+from helpers.slot import SSH_CONFIG
 from helpers.tart import TartSandbox
 
 pytestmark = pytest.mark.devm
@@ -70,7 +69,7 @@ SVC_FETCH_FILE = "/home/devm/.svc-fetch"
 DETERMINISM_SENTINEL = "/home/devm/.startup-determinism-sentinel"
 STARTUP_SAW_WORKSPACE = "startup-saw-workspace"
 
-# internal/serviceapi/vm.go's proxySentinelIP -- the fixed RFC 5737
+# internal/host/vm.go's interceptedEgressIP -- the fixed RFC 5737
 # "documentation space" address iron-proxy's DNS listener answers with
 # for every allow-listed hostname it resolves. The guest's default
 # route sends it to MAC_HOST via vmnet, where nftables DNAT catches
@@ -81,21 +80,13 @@ STARTUP_SAW_WORKSPACE = "startup-saw-workspace"
 PROXY_SENTINEL_IP = "192.0.2.1"
 
 
-def _runtime_dir() -> Path:
-    """Same resolution as test_93_ssh_access.py: the bootstrapped
-    devm-e2e daemon's runtime directory."""
-    return Path.home() / "Library/Application Support/devm-e2e"
-
-
-E2E_OUT_LOG = Path.home() / "Library/Logs/com.devm.e2e.service.out.log"
-
-
 @pytest.mark.slow
 @pytest.mark.timeout(600)
 def test_normal_cold_start_and_startup_determinism(devm, workspace, sandbox_name):
     vm = TartSandbox(name=sandbox_name)
+    # The default repo stays: startup() looks for its README in
+    # $WORKSPACE. github.com is allowed for its clone.
     workspace.write_devmyaml(
-        no_repo=True,
         services={
             "probe": {
                 "exec": [
@@ -106,7 +97,7 @@ def test_normal_cold_start_and_startup_determinism(devm, workspace, sandbox_name
                 "restart": "always",
             },
         },
-        network={"allow": ["api.github.com"]},
+        network={"allow": ["api.github.com", "github.com"]},
     )
     workspace.write_devm_sh(
         "#!/usr/bin/env bash\n"
@@ -117,12 +108,8 @@ def test_normal_cold_start_and_startup_determinism(devm, workspace, sandbox_name
         "}\n"
     )
 
-    # Scope the log assertion below to this test's own cold-start, not
-    # any stray content from a prior test's run against the same
-    # long-lived daemon log file.
-    log_offset = E2E_OUT_LOG.stat().st_size if E2E_OUT_LOG.exists() else 0
-
     # ---- Cold-start. ----
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=480,
@@ -132,13 +119,13 @@ def test_normal_cold_start_and_startup_determinism(devm, workspace, sandbox_name
     # ---- startup: saw a populated $WORKSPACE: mutagen setup ran ahead of
     # ---- startup: in the composed script's provisioning window, so the
     # ---- workspace is already hydrated by the time startup: runs. ----
-    with E2E_OUT_LOG.open(errors="replace") as f:
-        f.seek(log_offset)
-        out_tail = f.read()
-    assert STARTUP_SAW_WORKSPACE in out_tail, (
-        f"expected {STARTUP_SAW_WORKSPACE!r} in the daemon out log "
+    # ---- The provisioning output, startup()'s included, streams to the
+    # ---- start's stderr. ----
+    start_err = r.stderr.decode(errors="replace")
+    assert STARTUP_SAW_WORKSPACE in start_err, (
+        f"expected {STARTUP_SAW_WORKSPACE!r} in the start's output "
         f"(startup: should have seen $WORKSPACE/README already present); "
-        f"got tail:\n{out_tail[-2000:]}"
+        f"got tail:\n{start_err[-2000:]}"
     )
 
     # ---- Services active. ----
@@ -146,7 +133,7 @@ def test_normal_cold_start_and_startup_determinism(devm, workspace, sandbox_name
     assert svc_state == "active", f"expected probe.service active, got {svc_state!r}"
 
     # ---- SSH reachable: a real connection through the emitted ssh_config. ----
-    ssh_config = _runtime_dir() / "ssh_config"
+    ssh_config = SSH_CONFIG
     assert ssh_config.is_file(), f"expected {ssh_config} to exist after cold-start"
     ssh_r = subprocess.run(
         ["ssh", "-F", str(ssh_config), f"devm-{sandbox_name}", "whoami"],
@@ -204,12 +191,6 @@ def test_normal_cold_start_and_startup_determinism(devm, workspace, sandbox_name
     assert vm.exec("test", "-f", DETERMINISM_SENTINEL).exit_code != 0, (
         "determinism sentinel should not exist before the edit"
     )
-    # devm.yaml is host-immutable (config-lock) while the VM runs; unlock
-    # before editing. The `devm stop` right below unlocks it anyway (stop
-    # always ends unlocked), and the restart's cold-start re-locks it —
-    # but the explicit unlock here is still required since this edit
-    # happens BEFORE the stop, while the VM (and the lock) is still up.
-    devm.unlock()
     workspace.write_devm_sh(
         "#!/usr/bin/env bash\n"
         "set -eo pipefail\n"
@@ -219,7 +200,7 @@ def test_normal_cold_start_and_startup_determinism(devm, workspace, sandbox_name
         "}\n"
     )
     devm.approve()
-    devm.stop(yes=True)
+    devm.stop()
     stopped = vm.wait_state("stopped", timeout=30.0)
     assert stopped == "stopped", f"expected VM stopped, got {stopped!r}"
 
@@ -247,6 +228,7 @@ def test_service_crash_blocks_target_activation(devm, workspace, sandbox_name):
         restart="no",
     )
 
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=180,
@@ -279,7 +261,7 @@ def test_service_crash_blocks_target_activation(devm, workspace, sandbox_name):
 @pytest.mark.timeout(180)
 def test_warm_attach_does_not_reprovision(devm, workspace, sandbox_name):
     """A second `devm shell` against an already-provisioned, still-running
-    VM takes `warmAttach` (internal/orchestrator/shell.go) -- no
+    VM takes the warm attach (`attach` in cmd/devm/shell.go) -- no
     reconciliation, no provisioning, just attach. Contrast with
     test_91's adopt-in-place branch (VM running but NOT provisioned)
     and the teardown-dirty branch (VM running with the interrupted-
@@ -290,6 +272,7 @@ def test_warm_attach_does_not_reprovision(devm, workspace, sandbox_name):
     workspace.write_devmyaml()
 
     # ---- 1. Cold-start: provisions the VM, devm.target ends up active. ----
+    devm.approve()
     r1 = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=300,
@@ -317,7 +300,7 @@ def test_warm_attach_does_not_reprovision(devm, workspace, sandbox_name):
 
     stderr2 = r2.stderr.decode()
     assert "attaching to running vm" in stderr2, (
-        f"expected the warmAttach branch's status line in stderr; got:\n{stderr2}"
+        f"expected warm attach's status line in stderr; got:\n{stderr2}"
     )
     # Precise branch check: neither the cold-start nor adopt-in-place
     # provisioning steps must have run.

@@ -1,0 +1,17 @@
+
+--- devm.yaml (approved)
++++ devm.yaml (current)
+[32m+project:[0m
+[32m+  name: p[0m
+[32m+network:[0m
+[32m+  allow:[0m
+[32m+    - example.com[0m
+
+--- devm.sh (approved)
++++ devm.sh (current)
+[32m+install() {[0m
+[32m+  curl example.com[0m
+[32m+}[0m
+
+Approve these changes? [y/N] approved.
+-- no error

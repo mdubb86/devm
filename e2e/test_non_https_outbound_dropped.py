@@ -45,6 +45,7 @@ def test_non_https_outbound_dropped(devm, workspace, sandbox_name):
     )
 
     try:
+        devm.approve()
         r = subprocess.run(
             [devm.path, "start"],
             cwd=str(workspace.path), capture_output=True, timeout=300,
@@ -63,7 +64,7 @@ def test_non_https_outbound_dropped(devm, workspace, sandbox_name):
 
         # ---- passthrough: still dropped — only the allow-check relaxes. ----
         r = subprocess.run(
-            [devm.path, "passthrough", "--for", "60s"],
+            [devm.path, "passthrough", "open", "60s"],
             cwd=str(workspace.path), capture_output=True, timeout=30,
         )
         assert r.returncode == 0, f"devm passthrough failed:\n{r.stderr.decode()}"
@@ -88,10 +89,6 @@ def test_non_https_outbound_dropped(devm, workspace, sandbox_name):
         )
     finally:
         subprocess.run(
-            [devm.path, "restrict"],
+            [devm.path, "passthrough", "close"],
             cwd=str(workspace.path), capture_output=True, timeout=30,
-        )
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
         )

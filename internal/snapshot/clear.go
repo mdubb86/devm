@@ -29,13 +29,22 @@ import (
 // missing entry directory is a no-op (returns 0, nil), so Clear is
 // safe to call for an entry that has never captured.
 func Clear(ident identity.Config, projectID, entryName string) (int, error) {
-	return clearDir(EntryDir(ident, projectID, entryName))
+	dir, err := EntryDir(ident, projectID, entryName)
+	if err != nil {
+		return 0, err
+	}
+	return clearDir(dir)
 }
 
 // clearDir is the directory-scoped implementation Clear wraps. Exported
 // only for the unit test — the handler and CLI go through Clear so the
 // RuntimeDir / projectID / entryName resolution is in one place.
 func clearDir(dir string) (int, error) {
+	// Never follow a symlink standing in for the entry directory: the
+	// deletes below would land wherever it points.
+	if fi, err := os.Lstat(dir); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
+		return 0, fmt.Errorf("snapshot dir %s is a symlink; refusing to clear through it", dir)
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -57,7 +66,7 @@ func clearDir(dir string) (int, error) {
 			removed++
 		}
 	}
-	// Drop the entry dir itself so DiscoverOrphans does not surface
+	// Drop the entry dir itself so the host's orphan scan does not surface
 	// it as an orphan after the sweep. os.Remove (not RemoveAll) so an
 	// unexpected leftover errors out loudly rather than being wiped.
 	if err := os.Remove(dir); err != nil && !errors.Is(err, fs.ErrNotExist) {

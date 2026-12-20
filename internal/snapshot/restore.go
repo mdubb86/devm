@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"log"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,8 +13,10 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 
+	"github.com/mdubb86/devm/internal/daemonlog"
 	"github.com/mdubb86/devm/internal/identity"
 	"github.com/mdubb86/devm/internal/schema"
+	"github.com/mdubb86/devm/internal/wire"
 )
 
 // RestoreConfig carries everything Restore needs to feed one archive
@@ -54,6 +55,8 @@ type RestoreConfig struct {
 	// CLI flag so an operator can replay an archive after rewriting
 	// the yaml entry without first running `devm snapshot clear`.
 	Force bool
+	// NoWait is CaptureConfig.NoWait for a restore.
+	NoWait bool
 }
 
 // Restore acquires the per-entry flock, resolves the archive, opens
@@ -81,7 +84,15 @@ func Restore(ctx context.Context, cfg RestoreConfig) (bool, error) {
 	if cfg.Path != nil && cfg.TarRunner == nil {
 		return false, errors.New("snapshot: restore: TarRunner is required for path mode")
 	}
-	dir := EntryDir(cfg.Ident, cfg.ProjectID, cfg.EntryName)
+	dir, err := EntryDir(cfg.Ident, cfg.ProjectID, cfg.EntryName)
+	if err != nil {
+		return false, fmt.Errorf("snapshot: restore: %w", err)
+	}
+	if cfg.TS != "" {
+		if err := CheckTS(cfg.TS); err != nil {
+			return false, fmt.Errorf("snapshot: restore: %w", err)
+		}
+	}
 
 	// Orphan check runs before the lock so operators get a fast,
 	// precise error instead of blocking on a lock for a doomed call.
@@ -110,11 +121,11 @@ func Restore(ctx context.Context, cfg RestoreConfig) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("snapshot: restore: read meta %s: %w", ts, err)
 	}
-	if err := checkRestoreDrift(cfg, snap, meta); err != nil {
+	if err := checkRestoreDrift(ctx, cfg, snap, meta); err != nil {
 		return false, err
 	}
 
-	unlock, err := acquireLock(ctx, dir)
+	unlock, err := acquireLock(ctx, dir, cfg.NoWait)
 	if err != nil {
 		return false, err
 	}
@@ -163,8 +174,8 @@ func Restore(ctx context.Context, cfg RestoreConfig) (bool, error) {
 // which lifecycle hooks exist, invoke pre_restore_<name> when present,
 // hand the decoded stream to TarRunner.RunRestoreTar on success, and
 // always invoke post_restore_<name> when present (finalizer). The
-// in-guest shell wrapper around tar `-x` handles mkdir -p for the
-// extract target's parent — nothing on the Mac side needs to touch
+// in-guest shell wrapper around tar `-x` creates the extract target
+// and its missing parents — nothing on the Mac side needs to touch
 // the guest filesystem. Each phase derives its own context from
 // callerCtx bounded by that phase's timeout — a step timeout firing
 // cannot cancel the post-restore finalizer. On any failure, aggregate
@@ -253,32 +264,39 @@ func runPathModeRestore(callerCtx context.Context, cfg RestoreConfig, meta Meta,
 // drift-free restore is a no-op and emits no log line.
 //
 // Archive mode comes from Meta.EffectiveMode(), which resolves v0.31
-// sidecars (empty Mode) to ModeStream. Yaml mode is ModePath when the
-// entry declares a path, ModeStream otherwise. The path drift check
+// sidecars (empty Mode) to wire.SnapshotModeStream. Yaml mode is wire.SnapshotModePath when the
+// entry declares a path, wire.SnapshotModeStream otherwise. The path drift check
 // only fires when both archive and yaml are path-mode — a stream-mode
 // archive has no CapturedPath to drift against.
-func checkRestoreDrift(cfg RestoreConfig, snap schema.Snapshot, meta Meta) error {
+func checkRestoreDrift(ctx context.Context, cfg RestoreConfig, snap schema.Snapshot, meta Meta) error {
 	archiveMode := meta.EffectiveMode()
-	yamlMode := ModeStream
+	yamlMode := wire.SnapshotModeStream
 	if snap.Path != nil {
-		yamlMode = ModePath
+		yamlMode = wire.SnapshotModePath
 	}
 	modeDrift := archiveMode != yamlMode
-	pathDrift := archiveMode == ModePath && snap.Path != nil && meta.CapturedPath != *snap.Path
+	pathDrift := archiveMode == wire.SnapshotModePath && snap.Path != nil && meta.CapturedPath != *snap.Path
 	if cfg.Force {
 		if modeDrift || pathDrift {
-			log.Printf("snapshot restore %s: --force bypassing drift (archive=%s, yaml=%s)",
+			daemonlog.Infof(ctx, "snapshot restore %s: --force bypassing drift (archive=%s, yaml=%s)",
 				cfg.EntryName, archiveMode, yamlMode)
 		}
 		return nil
 	}
 	if modeDrift {
-		return fmt.Errorf("snapshot restore %s: archive is %s-mode; yaml now declares %s. Run 'devm snapshot clear %s' to start fresh, or use --force.",
-			cfg.EntryName, archiveMode, yamlMode, cfg.EntryName)
+		return &DriftError{text: fmt.Sprintf("snapshot restore %s: archive is %s-mode; yaml now declares %s. Run 'devm snapshot clear %s' to start fresh, or use --force.",
+			cfg.EntryName, archiveMode, yamlMode, cfg.EntryName)}
 	}
 	if pathDrift {
-		return fmt.Errorf("snapshot restore %s: archive captured from %s; yaml now says %s. Fix yaml or use --force.",
-			cfg.EntryName, meta.CapturedPath, *snap.Path)
+		return &DriftError{text: fmt.Sprintf("snapshot restore %s: archive captured from %s; yaml now says %s. Fix yaml or use --force.",
+			cfg.EntryName, meta.CapturedPath, *snap.Path)}
 	}
 	return nil
 }
+
+// DriftError refuses a restore whose archive was captured in another
+// mode or from another path than the entry now declares. The user
+// resolves it: fix devm.yaml, clear the entry, or restore with force.
+type DriftError struct{ text string }
+
+func (e *DriftError) Error() string { return e.text }

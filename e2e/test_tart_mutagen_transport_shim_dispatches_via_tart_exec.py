@@ -11,18 +11,21 @@ import os
 import subprocess
 import pytest
 
+from helpers.slot import RUNTIME_DIR
+
 pytestmark = pytest.mark.devm
 
 
 @pytest.mark.timeout(300)
 def test_shim_dispatches_via_tart_exec(devm, workspace):
     workspace.write_devmyaml()
+    devm.approve()
     r = subprocess.run([devm.path, "start"], cwd=str(workspace.path),
                        capture_output=True, timeout=180)
     assert r.returncode == 0, r.stderr.decode()
 
     # Runtime dir under devm-e2e state (test infra uses e2e identity).
-    home = os.path.expanduser("~/Library/Application Support/devm-e2e")
+    home = str(RUNTIME_DIR)
     shim_ssh = os.path.join(home, "mutagen-ssh-dir", "ssh")
     shim_scp = os.path.join(home, "mutagen-ssh-dir", "scp")
 

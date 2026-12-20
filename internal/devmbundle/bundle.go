@@ -4,11 +4,11 @@ import (
 	"archive/tar"
 	"bytes"
 	"fmt"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/mdubb86/devm/internal/guestpath"
 	"github.com/mdubb86/devm/internal/render"
 	"github.com/mdubb86/devm/internal/schema"
 	"github.com/mdubb86/devm/internal/scripts"
@@ -21,17 +21,17 @@ var zeroTime = time.Unix(0, 0).UTC()
 // BuildInput carries the inputs devmbundle.Build needs. Fields grow
 // as more artifacts fold into the bundle; existing fields are stable.
 type BuildInput struct {
-	Cfg      schema.Config
-	RepoRoot string
+	Cfg schema.Config
 
-	// DaemonRuntimeDir is the daemon's runtime directory (identity.Config.
-	// RuntimeDir()), threaded through to render.RenderTemplates as the
-	// root of its scratch namespace for the in-memory template-installer
-	// map.
-	DaemonRuntimeDir string
+	// Templates are Cfg's template installers by basename, as
+	// render.RenderTemplatesByBasename returns them, written to
+	// templates/<basename>. The caller renders them: from the approved
+	// config for a start or reconcile, or the baseline's recorded
+	// rendering for a refresh.
+	Templates map[string]string
 
 	// TLD is the daemon's identity TLD (identity.Config.TLD). Threaded
-	// into gdevm-serve.service via RenderGdevmServeUnit so the in-guest
+	// into devm-serve.service via RenderDevmServeUnit so the in-guest
 	// handler can match preview.<project>.<tld>.
 	TLD string
 
@@ -58,19 +58,19 @@ type BuildInput struct {
 	// is nil.
 	SSHKnownHostsAppend []byte
 
-	// SSHAgentBridgeUnit is the systemd unit body for gdevm
+	// SSHAgentBridgeUnit is the systemd unit body for devm
 	// ssh-agent-bridge. Nil when SSHClientConfig is nil.
 	SSHAgentBridgeUnit []byte
 
 	DockerRuncShim []byte
 	DockerCLIShim  []byte
 
-	// Gdevm is the compiled linux/arm64 gdevm binary (see cmd/gdevm) —
+	// GuestDevm is the guest's compiled linux/arm64 devm binary (see cmd/gdevm) —
 	// the single guest-side dispatcher carrying pop / propose / run
-	// subcommands. Written to bin/gdevm in the tar; install.sh's
-	// existing bin/* loop symlinks it to /usr/local/bin/gdevm. Nil in
+	// subcommands. Written to bin/devm in the tar; install.sh's
+	// existing bin/* loop symlinks it to /usr/local/bin/devm. Nil in
 	// tests that don't need it.
-	Gdevm []byte
+	GuestDevm []byte
 
 	// CommandsManifest is the pre-rendered body of /opt/devm/commands.json
 	// (see internal/render/commands.go's RenderCommandsManifest). Empty ⇒
@@ -98,13 +98,15 @@ type BuildInput struct {
 	// DevmSh is the user's devm.sh file content (hook definitions for
 	// install/startup/snapshot entries). Emitted to /opt/devm/devm.sh
 	// when non-empty — the snapshot hook runner sources it before
-	// invoking backup_<name> / restore_<name>. Empty ⇒ no file emitted.
+	// invoking backup_<name> / restore_<name>. Empty ⇒ no file emitted,
+	// and install.sh removes the one an earlier bundle left.
 	DevmSh []byte
 
 	// DevmMeSh is the user's devm.me.sh file content (per-user hook
 	// overrides). Emitted to /opt/devm/devm.me.sh when non-empty —
 	// the snapshot hook runner sources it if present, for symmetry
-	// with Config.LoadFunctions. Empty ⇒ no file emitted.
+	// with Config.LoadFunctions. Empty ⇒ no file emitted, and install.sh
+	// removes the one an earlier bundle left.
 	DevmMeSh []byte
 }
 
@@ -126,15 +128,24 @@ func Build(in BuildInput) ([]byte, error) {
 		return nil, err
 	}
 
+	// The manifest is always written and lists the scripts this bundle
+	// carries: extraction keeps an earlier bundle's files, so install.sh
+	// removes the ones it does not list.
+	var userScripts string
 	if len(in.DevmSh) > 0 {
 		if err := writeEntry(tw, "devm.sh", 0o644, in.DevmSh); err != nil {
 			return nil, fmt.Errorf("write devm.sh: %w", err)
 		}
+		userScripts += "devm.sh\n"
 	}
 	if len(in.DevmMeSh) > 0 {
 		if err := writeEntry(tw, "devm.me.sh", 0o644, in.DevmMeSh); err != nil {
 			return nil, fmt.Errorf("write devm.me.sh: %w", err)
 		}
+		userScripts += "devm.me.sh\n"
+	}
+	if err := writeEntry(tw, "user-scripts/manifest", 0o644, []byte(userScripts)); err != nil {
+		return nil, fmt.Errorf("user scripts manifest: %w", err)
 	}
 
 	if err := writeEntry(tw, "scripts/with-devm-env", 0o755, []byte(scripts.WithDevmEnv)); err != nil {
@@ -147,14 +158,9 @@ func Build(in BuildInput) ([]byte, error) {
 		return nil, err
 	}
 
-	templates, err := render.RenderTemplates(in.Cfg, in.RepoRoot, in.DaemonRuntimeDir, in.Cfg.Project.Name)
-	if err != nil {
-		return nil, fmt.Errorf("render templates: %w", err)
-	}
 	// Deterministic ordering: sort keys before writing.
-	names := sortedKeys(templates)
-	for _, name := range names {
-		if err := writeEntry(tw, "templates/"+filepath.Base(name), 0o755, []byte(templates[name])); err != nil {
+	for _, name := range sortedKeys(in.Templates) {
+		if err := writeEntry(tw, "templates/"+name, 0o755, []byte(in.Templates[name])); err != nil {
 			return nil, err
 		}
 	}
@@ -177,14 +183,14 @@ func Build(in BuildInput) ([]byte, error) {
 		return nil, err
 	}
 
-	// gdevm-serve: devm's own guest-side state daemon. Unlike the
+	// devm-serve: devm's own guest-side state daemon. Unlike the
 	// user-declared units below, this one ships in every bundle
 	// unconditionally — it isn't gated on Cfg.Services, so a
 	// repo-less project still gets it. install.sh installs the unit
 	// file and (re)starts the service on every run, cold-start or
 	// bundle refresh alike.
-	if err := writeEntry(tw, "systemd/gdevm-serve.service", 0o644, render.RenderGdevmServeUnit(in.TLD)); err != nil {
-		return nil, fmt.Errorf("gdevm-serve unit entry: %w", err)
+	if err := writeEntry(tw, "systemd/devm-serve.service", 0o644, render.RenderDevmServeUnit(in.TLD)); err != nil {
+		return nil, fmt.Errorf("devm-serve unit entry: %w", err)
 	}
 
 	// Snapshot timers: one `.service` + `.timer` pair per snapshots
@@ -249,7 +255,7 @@ func Build(in BuildInput) ([]byte, error) {
 		if err := writeEntry(tw, "systemd/"+render.CronTimerUnit(fn), 0o644, tmr); err != nil {
 			return nil, fmt.Errorf("cron timer unit %s: %w", fn, err)
 		}
-		if err := writeEntry(tw, strings.TrimPrefix(render.CronWrapperPath(fn), GuestRoot+"/"), 0o755, wrapper); err != nil {
+		if err := writeEntry(tw, strings.TrimPrefix(render.CronWrapperPath(fn), guestpath.Root+"/"), 0o755, wrapper); err != nil {
 			return nil, fmt.Errorf("cron wrapper %s: %w", fn, err)
 		}
 	}
@@ -295,7 +301,7 @@ func Build(in BuildInput) ([]byte, error) {
 			return nil, err
 		}
 		if wrapperPath != "" {
-			rel := strings.TrimPrefix(wrapperPath, GuestRoot+"/")
+			rel := strings.TrimPrefix(wrapperPath, guestpath.Root+"/")
 			if err := writeEntry(tw, rel, 0o755, wrapperBody); err != nil {
 				return nil, err
 			}
@@ -349,9 +355,9 @@ func Build(in BuildInput) ([]byte, error) {
 		}
 	}
 
-	if len(in.Gdevm) > 0 {
-		if err := writeEntry(tw, "bin/gdevm", 0o755, in.Gdevm); err != nil {
-			return nil, fmt.Errorf("gdevm entry: %w", err)
+	if len(in.GuestDevm) > 0 {
+		if err := writeEntry(tw, "bin/devm", 0o755, in.GuestDevm); err != nil {
+			return nil, fmt.Errorf("devm entry: %w", err)
 		}
 	}
 

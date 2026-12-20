@@ -1,0 +1,41 @@
+{
+  "daemon": {
+    "running": true,
+    "installed": true,
+    "binary_path": "/usr/local/bin/devm",
+    "fingerprint": "fp",
+    "fingerprint_matches_cli": true
+  },
+  "health": {
+    "dns_healthy": true,
+    "ca_trusted": true,
+    "proxy_healthy": true
+  },
+  "project": {
+    "sandbox": "p",
+    "state": "running",
+    "sessions": [
+      {
+        "pid": 42,
+        "tty": "pts/0",
+        "comm": "bash",
+        "user": "devm"
+      },
+      {
+        "pid": 77,
+        "tty": "pts/1",
+        "comm": "evil\u001b[2J",
+        "user": "devm"
+      }
+    ],
+    "pending_changes": null,
+    "drift": [],
+    "routing": {
+      "proxy": "",
+      "proxy_reachable": false,
+      "routes": null,
+      "lan_exposed_count": 0
+    },
+    "approve_state": null
+  }
+}

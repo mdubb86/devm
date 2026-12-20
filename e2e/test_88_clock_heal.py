@@ -18,7 +18,7 @@ What it doesn't cover:
     hooks; skew-injection via `date -s` reproduces the same guest-side
     state timesyncd sees post-wake.
   - The NTP wire format itself. Covered by
-    internal/serviceapi/ntp_test.go's TestNTPServer_LivePortEndToEnd.
+    internal/host/ntp_test.go's TestNTPServer_LivePortEndToEnd.
 """
 from __future__ import annotations
 
@@ -52,6 +52,7 @@ def test_clock_heals_after_forced_skew(workspace, devm):
         "}\n"
     )
 
+    devm.approve()
     start = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path),

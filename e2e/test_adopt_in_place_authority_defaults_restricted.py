@@ -54,7 +54,7 @@ def _curl_headers(sandbox, url: str):
 
 @pytest.mark.timeout(420)
 @pytest.mark.slow
-def test_adopt_in_place_authority_defaults_restricted(devm, workspace, sandbox_name, devm_installed):
+def test_adopt_in_place_authority_defaults_restricted(devm, workspace, sandbox_name):
     from helpers.tart import TartSandbox
 
     workspace.write_devmyaml(
@@ -64,6 +64,7 @@ def test_adopt_in_place_authority_defaults_restricted(devm, workspace, sandbox_n
     )
 
     try:
+        devm.approve()
         r = subprocess.run(
             [devm.path, "start"],
             cwd=str(workspace.path), capture_output=True, timeout=300,
@@ -80,7 +81,7 @@ def test_adopt_in_place_authority_defaults_restricted(devm, workspace, sandbox_n
         # ---- effect BEFORE restart — httpbin.org isn't allowlisted, so
         # ---- this only succeeds if the mode really is passthrough. ----
         r = subprocess.run(
-            [devm.path, "passthrough", "--for", "180s"],
+            [devm.path, "passthrough", "open", "180s"],
             cwd=str(workspace.path), capture_output=True, timeout=30,
         )
         assert r.returncode == 0, f"devm passthrough failed:\n{r.stderr.decode()}"
@@ -145,10 +146,6 @@ def test_adopt_in_place_authority_defaults_restricted(devm, workspace, sandbox_n
         )
     finally:
         subprocess.run(
-            [devm.path, "restrict"],
+            [devm.path, "passthrough", "close"],
             cwd=str(workspace.path), capture_output=True, timeout=30,
-        )
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
         )

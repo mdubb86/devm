@@ -1,7 +1,8 @@
 """139: iron-proxy survives SIGTERM to its shim (adopted path).
 
 Adopted variant of test_138. After `devm service restart`, iron-proxy
-is registered in supervisor.adopted (post-restart), not childPIDs.
+is registered in supervisor.adopted (post-restart), not as a managed
+run's shim child.
 supervisor.Stop's unified logic must still reach iron-proxy directly
 via that map. The shim itself is unchanged across adoption — same
 process, same ignore-SIGTERM contract. This test proves that the
@@ -49,7 +50,7 @@ def _iron_proxy_pids_for(project_id: str) -> tuple[int | None, int | None]:
 @pytest.mark.timeout(600)
 @pytest.mark.slow
 def test_iron_proxy_survives_shim_sigterm_adopted(
-    devm, workspace, sandbox_name, devm_installed,
+    devm, workspace, sandbox_name,
 ):
     workspace.write_devmyaml(
         no_repo=True,
@@ -64,6 +65,7 @@ def test_iron_proxy_survives_shim_sigterm_adopted(
     )
 
     try:
+        devm.approve()
         r = subprocess.run(
             [devm.path, "start"],
             cwd=str(workspace.path), capture_output=True, timeout=300,
@@ -81,7 +83,6 @@ def test_iron_proxy_survives_shim_sigterm_adopted(
             capture_output=True, timeout=60,
         )
         assert r.returncode == 0, f"service restart failed:\n{r.stderr.decode()}"
-        time.sleep(2)  # adoption settle window (same as test_44)
 
         shim_pid, ip_after = _iron_proxy_pids_for(workspace.slug)
         assert ip_after == ip_before, (
@@ -108,10 +109,7 @@ def test_iron_proxy_survives_shim_sigterm_adopted(
 
         # Adopted-path Stop: teardown must reach iron-proxy via
         # supervisor.adopted[k] and actually kill it.
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
+        devm.teardown(yes=True, timeout=60)
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             try:

@@ -17,9 +17,9 @@ import (
 // Guest-side snapshot CLI. Each subcommand POSTs or GETs one route on
 // the daemon's per-project guest-API listener (softnet-forwarded from
 // guest TCP 192.168.127.1:81). Bodies and queries omit `project`: the
-// listener pins it at registration (perProjectName in
-// serviceapi.registerSnapshotRoutes), so there is one project per
-// listener and the caller can't address a different one anyway.
+// listener pins it at registration (host.registerSnapshotRoutes),
+// so there is one project per listener and the caller can't address a
+// different one anyway.
 var (
 	snapshotCreateEndpoint  = "http://192.168.127.1:81/snapshot/create"
 	snapshotRestoreEndpoint = "http://192.168.127.1:81/snapshot/restore"
@@ -29,7 +29,7 @@ var (
 	snapshotClearEndpoint   = "http://192.168.127.1:81/snapshot/clear"
 )
 
-const snapshotUsage = `usage: gdevm snapshot <subcommand> [args...]
+const snapshotUsage = `usage: devm snapshot <subcommand> [args...]
 
 Subcommands:
   create <name> [--source cli|cron]   Capture a snapshot for the named entry.
@@ -41,7 +41,7 @@ Subcommands:
 `
 
 // snapshotMeta mirrors internal/snapshot.Meta's wire shape. Kept local
-// so gdevm doesn't pull the Mac-side snapshot package into the guest
+// so devm doesn't pull the Mac-side snapshot package into the guest
 // binary.
 //
 // Mode, Status, CapturedPath, IsDir, Orphan are absent on v0.31
@@ -60,6 +60,7 @@ type snapshotMeta struct {
 	IsDir        bool   `json:"is_dir,omitempty"`
 	Status       string `json:"status,omitempty"`
 	Orphan       bool   `json:"orphan,omitempty"`
+	InvalidName  bool   `json:"invalid_name,omitempty"`
 }
 
 // effectiveMode resolves a v0.31 sidecar's empty mode to "stream" so
@@ -125,7 +126,7 @@ type snapshotRestoreResponse struct {
 	Restored bool `json:"restored"`
 }
 
-// snapshotMain dispatches `gdevm snapshot <sub>`.
+// snapshotMain dispatches `devm snapshot <sub>`.
 func snapshotMain(args []string) int {
 	if len(args) < 1 {
 		fmt.Fprint(os.Stderr, snapshotUsage)
@@ -150,7 +151,7 @@ func snapshotMain(args []string) int {
 		fmt.Print(snapshotUsage)
 		return 0
 	default:
-		fmt.Fprintf(os.Stderr, "gdevm snapshot: unknown subcommand %q\n%s", sub, snapshotUsage)
+		fmt.Fprintf(os.Stderr, "devm snapshot: unknown subcommand %q\n%s", sub, snapshotUsage)
 		return 2
 	}
 }
@@ -163,7 +164,7 @@ func snapshotCreateCmdMain(args []string) int {
 		switch args[i] {
 		case "--source":
 			if i+1 >= len(args) {
-				fmt.Fprintln(os.Stderr, "gdevm snapshot create: --source requires a value")
+				fmt.Fprintln(os.Stderr, "devm snapshot create: --source requires a value")
 				return 2
 			}
 			source = args[i+1]
@@ -171,22 +172,22 @@ func snapshotCreateCmdMain(args []string) int {
 			i++
 		default:
 			if strings.HasPrefix(args[i], "-") {
-				fmt.Fprintf(os.Stderr, "gdevm snapshot create: unknown flag %q\n", args[i])
+				fmt.Fprintf(os.Stderr, "devm snapshot create: unknown flag %q\n", args[i])
 				return 2
 			}
 			if entry != "" {
-				fmt.Fprintf(os.Stderr, "gdevm snapshot create: unexpected arg %q\n", args[i])
+				fmt.Fprintf(os.Stderr, "devm snapshot create: unexpected arg %q\n", args[i])
 				return 2
 			}
 			entry = args[i]
 		}
 	}
 	if entry == "" {
-		fmt.Fprint(os.Stderr, "gdevm snapshot create: usage: create <name> [--source cli|cron]\n")
+		fmt.Fprint(os.Stderr, "devm snapshot create: usage: create <name> [--source cli|cron]\n")
 		return 2
 	}
 	if sawSource && source != "cli" && source != "cron" {
-		fmt.Fprintf(os.Stderr, "gdevm snapshot create: --source must be %q or %q, got %q\n", "cli", "cron", source)
+		fmt.Fprintf(os.Stderr, "devm snapshot create: --source must be %q or %q, got %q\n", "cli", "cron", source)
 		return 2
 	}
 	body, _ := json.Marshal(snapshotCreateBody{Entry: entry, Source: source})
@@ -196,7 +197,7 @@ func snapshotCreateCmdMain(args []string) int {
 	}
 	var meta snapshotMeta
 	if err := json.Unmarshal(respBody, &meta); err != nil {
-		fmt.Fprintf(os.Stderr, "gdevm snapshot create: decode response: %v\n", err)
+		fmt.Fprintf(os.Stderr, "devm snapshot create: decode response: %v\n", err)
 		return 1
 	}
 	fmt.Printf("snapshot %s saved as %s (%s)\n", entry, meta.TS, formatSnapshotSize(meta.SizeBytes))
@@ -213,7 +214,7 @@ func snapshotRestoreCmdMain(args []string) int {
 			force = true
 		default:
 			if strings.HasPrefix(args[i], "-") {
-				fmt.Fprintf(os.Stderr, "gdevm snapshot restore: unknown flag %q\n", args[i])
+				fmt.Fprintf(os.Stderr, "devm snapshot restore: unknown flag %q\n", args[i])
 				return 2
 			}
 			switch {
@@ -222,13 +223,13 @@ func snapshotRestoreCmdMain(args []string) int {
 			case ts == "":
 				ts = args[i]
 			default:
-				fmt.Fprintf(os.Stderr, "gdevm snapshot restore: unexpected arg %q\n", args[i])
+				fmt.Fprintf(os.Stderr, "devm snapshot restore: unexpected arg %q\n", args[i])
 				return 2
 			}
 		}
 	}
 	if entry == "" {
-		fmt.Fprint(os.Stderr, "gdevm snapshot restore: usage: restore <name> [<ts>] [--force]\n")
+		fmt.Fprint(os.Stderr, "devm snapshot restore: usage: restore <name> [<ts>] [--force]\n")
 		return 2
 	}
 	body, _ := json.Marshal(snapshotRestoreBody{Entry: entry, TS: ts, Force: force})
@@ -238,7 +239,7 @@ func snapshotRestoreCmdMain(args []string) int {
 	}
 	var resp snapshotRestoreResponse
 	if err := json.Unmarshal(respBody, &resp); err != nil {
-		fmt.Fprintf(os.Stderr, "gdevm snapshot restore: decode response: %v\n", err)
+		fmt.Fprintf(os.Stderr, "devm snapshot restore: decode response: %v\n", err)
 		return 1
 	}
 	if !resp.Restored {
@@ -255,12 +256,12 @@ func snapshotRestoreCmdMain(args []string) int {
 
 func snapshotClearCmdMain(args []string) int {
 	if len(args) != 1 {
-		fmt.Fprint(os.Stderr, "gdevm snapshot clear: usage: clear <name>\n")
+		fmt.Fprint(os.Stderr, "devm snapshot clear: usage: clear <name>\n")
 		return 2
 	}
 	entry := args[0]
 	if strings.HasPrefix(entry, "-") {
-		fmt.Fprintf(os.Stderr, "gdevm snapshot clear: unknown flag %q\n", entry)
+		fmt.Fprintf(os.Stderr, "devm snapshot clear: unknown flag %q\n", entry)
 		return 2
 	}
 	body, _ := json.Marshal(snapshotClearBody{Entry: entry})
@@ -270,7 +271,7 @@ func snapshotClearCmdMain(args []string) int {
 	}
 	var resp snapshotClearResponse
 	if err := json.Unmarshal(respBody, &resp); err != nil {
-		fmt.Fprintf(os.Stderr, "gdevm snapshot clear: decode response: %v\n", err)
+		fmt.Fprintf(os.Stderr, "devm snapshot clear: decode response: %v\n", err)
 		return 1
 	}
 	fmt.Printf("cleared %d archive(s) for %s\n", resp.Removed, entry)
@@ -279,7 +280,7 @@ func snapshotClearCmdMain(args []string) int {
 
 func snapshotListCmdMain(args []string) int {
 	if len(args) > 1 {
-		fmt.Fprint(os.Stderr, "gdevm snapshot list: usage: list [<name>]\n")
+		fmt.Fprint(os.Stderr, "devm snapshot list: usage: list [<name>]\n")
 		return 2
 	}
 	endpoint := snapshotListEndpoint
@@ -293,7 +294,7 @@ func snapshotListCmdMain(args []string) int {
 	}
 	var metas []snapshotMeta
 	if err := json.Unmarshal(respBody, &metas); err != nil {
-		fmt.Fprintf(os.Stderr, "gdevm snapshot list: decode response: %v\n", err)
+		fmt.Fprintf(os.Stderr, "devm snapshot list: decode response: %v\n", err)
 		return 1
 	}
 	if hasEntry {
@@ -341,7 +342,9 @@ func snapshotListCmdMain(args []string) int {
 		)
 		if hasOrphan {
 			cell := ""
-			if m.Orphan {
+			if m.InvalidName {
+				cell = "orphan (invalid name; remove by hand)"
+			} else if m.Orphan {
 				cell = "orphan"
 			}
 			row += "\t" + cell
@@ -356,7 +359,7 @@ func snapshotListCmdMain(args []string) int {
 // well-bounded, so this is a latent-io guard more than a likely case.
 func nonzeroOn(err error) int {
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "gdevm snapshot: %v\n", err)
+		fmt.Fprintf(os.Stderr, "devm snapshot: %v\n", err)
 		return 1
 	}
 	return 0
@@ -370,12 +373,12 @@ func snapshotPruneCmdMain(args []string) int {
 		switch args[i] {
 		case "--keep":
 			if i+1 >= len(args) {
-				fmt.Fprintln(os.Stderr, "gdevm snapshot prune: --keep requires a value")
+				fmt.Fprintln(os.Stderr, "devm snapshot prune: --keep requires a value")
 				return 2
 			}
 			n, err := strconv.Atoi(args[i+1])
 			if err != nil || n <= 0 {
-				fmt.Fprintf(os.Stderr, "gdevm snapshot prune: --keep must be a positive integer, got %q\n", args[i+1])
+				fmt.Fprintf(os.Stderr, "devm snapshot prune: --keep must be a positive integer, got %q\n", args[i+1])
 				return 2
 			}
 			keep = n
@@ -383,22 +386,22 @@ func snapshotPruneCmdMain(args []string) int {
 			i++
 		default:
 			if strings.HasPrefix(args[i], "-") {
-				fmt.Fprintf(os.Stderr, "gdevm snapshot prune: unknown flag %q\n", args[i])
+				fmt.Fprintf(os.Stderr, "devm snapshot prune: unknown flag %q\n", args[i])
 				return 2
 			}
 			if entry != "" {
-				fmt.Fprintf(os.Stderr, "gdevm snapshot prune: unexpected arg %q\n", args[i])
+				fmt.Fprintf(os.Stderr, "devm snapshot prune: unexpected arg %q\n", args[i])
 				return 2
 			}
 			entry = args[i]
 		}
 	}
 	if entry == "" {
-		fmt.Fprintln(os.Stderr, "gdevm snapshot prune: <name> is required")
+		fmt.Fprintln(os.Stderr, "devm snapshot prune: <name> is required")
 		return 2
 	}
 	if !sawKeep {
-		fmt.Fprintln(os.Stderr, "gdevm snapshot prune: --keep is required")
+		fmt.Fprintln(os.Stderr, "devm snapshot prune: --keep is required")
 		return 2
 	}
 	body, _ := json.Marshal(snapshotPruneBody{Entry: entry, Keep: keep})
@@ -408,7 +411,7 @@ func snapshotPruneCmdMain(args []string) int {
 	}
 	var pr snapshotPruneResponse
 	if err := json.Unmarshal(respBody, &pr); err != nil {
-		fmt.Fprintf(os.Stderr, "gdevm snapshot prune: decode response: %v\n", err)
+		fmt.Fprintf(os.Stderr, "devm snapshot prune: decode response: %v\n", err)
 		return 1
 	}
 	fmt.Printf("pruned %d snapshot(s)\n", len(pr.Removed))
@@ -417,7 +420,7 @@ func snapshotPruneCmdMain(args []string) int {
 
 func snapshotShowCmdMain(args []string) int {
 	if len(args) < 1 || len(args) > 2 {
-		fmt.Fprint(os.Stderr, "gdevm snapshot show: usage: show <name> [<ts>]\n")
+		fmt.Fprint(os.Stderr, "devm snapshot show: usage: show <name> [<ts>]\n")
 		return 2
 	}
 	entry := args[0]
@@ -432,7 +435,7 @@ func snapshotShowCmdMain(args []string) int {
 	}
 	var meta snapshotMeta
 	if err := json.Unmarshal(respBody, &meta); err != nil {
-		fmt.Fprintf(os.Stderr, "gdevm snapshot show: decode response: %v\n", err)
+		fmt.Fprintf(os.Stderr, "devm snapshot show: decode response: %v\n", err)
 		return 1
 	}
 	source := meta.Source
@@ -463,7 +466,7 @@ func snapshotShowCmdMain(args []string) int {
 func snapshotPOST(label, endpoint string, body []byte) ([]byte, int) {
 	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "gdevm snapshot %s: %v\n", label, err)
+		fmt.Fprintf(os.Stderr, "devm snapshot %s: %v\n", label, err)
 		return nil, 1
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -472,7 +475,7 @@ func snapshotPOST(label, endpoint string, body []byte) ([]byte, int) {
 	client := &http.Client{Timeout: 10 * time.Minute}
 	resp, err := client.Do(req)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "gdevm snapshot %s: cannot reach devm daemon on 192.168.127.1:81 — is the VM properly started?\n%v\n", label, err)
+		fmt.Fprintf(os.Stderr, "devm snapshot %s: cannot reach devm daemon on 192.168.127.1:81 — is the VM properly started?\n%v\n", label, err)
 		return nil, 1
 	}
 	defer resp.Body.Close()
@@ -480,7 +483,7 @@ func snapshotPOST(label, endpoint string, body []byte) ([]byte, int) {
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return respBody, 0
 	}
-	fmt.Fprintf(os.Stderr, "gdevm snapshot %s: %s\n", label, extractSnapshotErr(respBody, resp.StatusCode))
+	fmt.Fprintf(os.Stderr, "devm snapshot %s: %s\n", label, extractSnapshotErr(respBody, resp.StatusCode))
 	return nil, 1
 }
 
@@ -489,12 +492,12 @@ func snapshotGET(label, endpoint string) ([]byte, int) {
 	client := &http.Client{Timeout: 60 * time.Second}
 	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "gdevm snapshot %s: %v\n", label, err)
+		fmt.Fprintf(os.Stderr, "devm snapshot %s: %v\n", label, err)
 		return nil, 1
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "gdevm snapshot %s: cannot reach devm daemon on 192.168.127.1:81 — is the VM properly started?\n%v\n", label, err)
+		fmt.Fprintf(os.Stderr, "devm snapshot %s: cannot reach devm daemon on 192.168.127.1:81 — is the VM properly started?\n%v\n", label, err)
 		return nil, 1
 	}
 	defer resp.Body.Close()
@@ -502,7 +505,7 @@ func snapshotGET(label, endpoint string) ([]byte, int) {
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return respBody, 0
 	}
-	fmt.Fprintf(os.Stderr, "gdevm snapshot %s: %s\n", label, extractSnapshotErr(respBody, resp.StatusCode))
+	fmt.Fprintf(os.Stderr, "devm snapshot %s: %s\n", label, extractSnapshotErr(respBody, resp.StatusCode))
 	return nil, 1
 }
 

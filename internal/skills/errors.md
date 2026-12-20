@@ -19,10 +19,10 @@ Failures fall into three layers. Identifying the layer narrows the search to the
 
 ## Daemon failures
 
-`devm start` (and `devm shell`) contacts the daemon over a local socket before doing anything else. If the daemon is not running:
+Every command that acts on a project asks the daemon, over a local socket, which project the folder belongs to before doing anything else. If the daemon is not running:
 
 ```
-query vm status: <detail>
+the devm daemon is not running (nothing answers on <path>); start it with `devm service start`
 ```
 
 Check daemon state:
@@ -37,10 +37,10 @@ Prints `running`, `stopped`, or `not installed`. If stopped:
 devm service start
 ```
 
-If the daemon fails to stay up, check the error log:
+If the daemon fails to stay up, read `~/Library/Logs/com.devm.service.err.log` first: a crash, a panic or a failure at startup lands there. Then check its log:
 
 ```
-tail -n 50 ~/Library/Logs/com.devm.service.err.log
+devm logs --since 30m
 ```
 
 Other pre-VM errors from `devm start`:
@@ -49,9 +49,9 @@ Other pre-VM errors from `devm start`:
 |---|---|---|
 | `render devm dir: ...` | `devm.yaml` failed to render (bad template variable or YAML parse error) | Fix the YAML and retry |
 | `resolve secrets: missing secrets: [<name>] ...` | A `!secret` reference has no matching file in the on-disk secret store | Run `devm secret set <name>` for each listed name; see `devm skills get secrets` |
-| `start vm: ...` | Daemon rejected the `StartVM` call | Check daemon log at `~/Library/Logs/com.devm.service.err.log` |
+| `start vm: ...` | Daemon rejected the `StartVM` call | Check the daemon log: `devm logs --since 30m` |
 | `vm did not become ready: timeout waiting for vm <name> to become exec-ready` | VM did not accept exec connections within 60 seconds | Run `tart list` to check VM state; daemon log may have more detail |
-| `error: approve required` (exit 2, with the daemon's multi-line message) | `devm.yaml` (or `devm.me.yaml`) diverged from the last-approved snapshot | Click the menu bar icon → Review, or run `devm approve` |
+| `error: approve required` (exit 2, with the daemon's multi-line message) | `devm.yaml` (or `devm.me.yaml`) diverged from the last-approved snapshot | Run `devm approve` |
 
 ---
 
@@ -62,7 +62,7 @@ Repo hydration (`git clone` inside the guest, for `repos:` entries) runs at the 
 - **Missing secret.** `repos.<name>.secret` names a secret not in the store — cold-start aborts before the clone runs; the error names the missing secret. Fix: `devm secret set <name>`.
 - **Clone auth failure (401).** Usually a missing iron-proxy substitution rule or an expired token. Cold-start aborts and the VM is torn down; the error names the repo URL. Fix: confirm `repos.<name>.secret` holds a token with clone access to that repo.
 - **Wrong URL / network failure.** Same abort-and-teardown shape; the error surfaces git's raw stderr. Fix: check the URL, or `devm denials` if it looks like a network block.
-- **In-sync guard rejection.** The clone only fires when both the Mac mirror and the guest target are empty. If either side already has content, the guard compares entry count, total size, and a hash of each side's sorted top-100 paths; any mismatch is rejected rather than guessing which side is authoritative, with `in-sync guard failed for <label>: <reason>`. Fix: align the two sides by hand (clear the stale one, or accept the divergence) and re-run `devm start`.
+- **In-sync guard rejection.** When a sync session is first created over existing content, a path present on both sides that differs would be overwritten in the guest by the Mac copy, so the guard refuses with `in-sync guard failed for <label>: N paths would be overwritten in the guest by the Mac copy: <path> (<why>), …`. Paths on one side only, and ignored paths, never trigger it. Fix: decide per named path which copy to keep. To keep the guest's, delete that path from the Mac mirror (its location is in `devm volume ls`); it syncs back from the guest. Then re-run `devm start`.
 
 ---
 
@@ -114,7 +114,7 @@ Under the enforced egress policy, only HTTPS (:443), HTTP (:80), and NTP (:123) 
 Check:
 
 1. `devm.yaml` — confirm the host appears under `network.allow`.
-2. Iron-proxy log at `~/Library/Logs/devm/<project-id>-proxy.log` — logs every :80/:443 request decision. Replace `<project-id>` with the value of `project.name` in your `devm.yaml`. If the failing flow isn't logged there at all, it was dropped before iron-proxy saw it (case 2 above).
+2. Iron-proxy's log, `devm logs --source iron-proxy --project <name>` — it logs every :80/:443 request decision. `<name>` is `project.name` in your `devm.yaml`. If the failing flow isn't logged there at all, it was dropped before iron-proxy saw it (case 2 above).
 
 See `devm skills get routing` for `network.allow` syntax and how routing works.
 
@@ -124,11 +124,11 @@ See `devm skills get routing` for `network.allow` syntax and how routing works.
 curl: (60) SSL certificate problem: unable to get local issuer certificate
 ```
 
-Iron-proxy terminates TLS on the Mac and re-signs responses with the devm CA. If the VM does not trust the devm CA, every HTTPS request through the proxy fails with a cert error.
+Iron-proxy terminates TLS on the Mac and re-signs responses with the guest CA. If the VM does not trust the guest CA, every HTTPS request through the proxy fails with a cert error.
 
-Check the `install devm bundle` step output from the most recent cold start. CA cert installation happens during that step; any CA merge failure surfaces as a `FAIL: devm CA installed to CApath but not merged into ca-certificates.crt bundle` line. If it failed, recreate the VM (delete and re-run `devm start`) so the provisioner runs again.
+Check the `install devm bundle` step output from the most recent cold start. CA cert installation happens during that step; any CA merge failure surfaces as a `FAIL: devm guest CA installed to CApath but not merged into ca-certificates.crt bundle` line. If it failed, recreate the VM (delete and re-run `devm start`) so the provisioner runs again.
 
-If the CA cert itself is missing from the Mac (`~/Library/Application Support/devm/ca/root.crt`), or is not trusted in the System Keychain, run `devm install` to regenerate and re-trust it.
+devm keeps two roots under `~/Library/Application Support/devm/ca/`: `guest/root.crt` is what the VM trusts, and `browser/root.crt` is what the Mac's System Keychain trusts. If a `.test` URL fails with a cert error in a Mac browser, check that the browser CA is present and trusted; `devm install` regenerates and re-trusts it.
 
 ### Token and secret issues
 
@@ -138,19 +138,25 @@ If an API call fails with unexpected credentials or a 401, check whether iron-pr
 
 ## Approve gate refusals
 
-`devm start` and `devm reconcile` refuse when the project's `devm.yaml` (or `devm.me.yaml`, `devm.sh`, `devm.me.sh`, if present) diverges from the last-approved snapshot:
+`devm start` and `devm reconcile` refuse when the project's `devm.yaml` (or `devm.me.yaml`, `devm.sh`, `devm.me.sh`, if present) diverges from the last-approved snapshot, or when the folder's git `origin` (the URL a `repos:` entry with no `url:` clones from) differs from the one approved with them:
 
 ```
 error: approve required
-devm.yaml (or devm.me.yaml, devm.sh, devm.me.sh) has changed since it was last approved.
-Approve the change:
-  - Click the devm menu bar icon → Review, or
-  - Run `devm approve` in this terminal to review + approve inline.
+devm.yaml (or devm.me.yaml, devm.sh, devm.me.sh, or the folder's git origin) has changed since it was last approved.
+Run `devm approve` in this terminal to review and approve the change.
 ```
 
-The human must physically approve the change through one of these two paths — there is no `--yes` flag, and scripts cannot approve. `devm approve` is interactive-only; it prints the diff and prompts `y/N` at the terminal.
+A project with nothing approved yet (a fresh clone, or the first start in a folder) is refused the same way, until its files are approved:
 
-First-run bootstrap: a project with no prior approval snapshot takes its current `devm.yaml` as the baseline on the first `devm start`. No prompt fires; the check only activates when there is history to compare against.
+```
+error: approve required
+This project's devm.yaml (and devm.me.yaml, devm.sh, devm.me.sh) have not been approved yet.
+Run `devm approve` in this terminal to review and approve them.
+```
+
+A re-approved git origin reaches a running sandbox with `devm reconcile`, which sets the guest checkout's `origin` and scopes the repo's secret to the new host. Until then the daemon keeps the origin the sandbox runs with; when that sandbox records none, its iron-proxy cannot be rebuilt and the daemon log says to run `devm approve`, then `devm reconcile`.
+
+The human must approve at the terminal — there is no `--yes` flag, and scripts cannot approve. `devm approve` is interactive-only; it prints the diff (for a project with nothing approved, the whole of each file) and prompts `y/N` at the terminal.
 
 ---
 
@@ -158,8 +164,8 @@ First-run bootstrap: a project with no prior approval snapshot takes its current
 
 | Log | Path | Notes |
 |---|---|---|
-| Daemon stdout | `~/Library/Logs/com.devm.service.out.log` | Primary daemon output |
-| Daemon stderr | `~/Library/Logs/com.devm.service.err.log` | Start here for daemon crashes and startup failures |
-| Iron-proxy | `~/Library/Logs/devm/<project-id>-proxy.log` | Per-project; logs every proxied request. `<project-id>` = `project.name` in `devm.yaml` |
+| Daemon | `devm logs` | Start here for daemon errors. Merges every source by time: `daemon`, `vm`, `softnet`, `iron-proxy`, `mutagen`, `helper`; `--source` and `--project` narrow it. `--since 30m` for a time window, `-f` to follow |
+| Daemon crashes | `~/Library/Logs/com.devm.service.err.log` | Crashes and panics, failures from before the daemon's log opens, and lines the log failed to take. Start here when the daemon won't stay up |
+| Iron-proxy | `devm logs --source iron-proxy --project <name>` | Per-project; logs every proxied request. `<name>` = `project.name` in `devm.yaml` |
 | In-VM systemd | `tart exec <vm> journalctl -u <unit>` | Use `-xe` for recent system errors; use `-u <unit>` for a specific service |
 | Install / uninstall | `~/Library/Logs/devm/install.log` | Subprocess output from `devm install` and `devm uninstall`; last 30 lines are printed automatically on failure |

@@ -22,7 +22,7 @@ func TestVars_ValuesNonEmpty(t *testing.T) {
 
 // Per-library CA-file env vars must point at the merged bundle. If a
 // future entry points at /usr/local/share/ca-certificates/devm.crt
-// instead, SSL libs would trust only devm's CA and reject every
+// instead, SSL libs would trust only devm's guest CA and reject every
 // public cert — the trap documented in recipes/lang/uv.md.
 func TestVars_CAFileEnvsPointAtBundle(t *testing.T) {
 	caFileEnvs := []string{

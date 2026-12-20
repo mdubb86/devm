@@ -1,11 +1,9 @@
 """Pin: `mutagen sync pause` flips the top-level `paused` bool to true.
 `status` DOES NOT become the string 'paused' — it stays a transport
-state like 'Disconnected' or 'Watching'. The two fields are orthogonal.
+state like 'disconnected' or 'watching'. The two fields are orthogonal.
 
-This is the exact behavior test_213 assumed wrong for months: devm's
-SetupPhase resume-branch keyed off `existing.Status == \"paused\"` and
-never fired, so a paused session was re-created instead of resumed on
-next `devm start`. The real signal is `.paused == true`.
+devm's resume branches (SetupVolumesPhase and reconcile apply-live) key off
+`.paused == true`; a status-string check would never fire.
 
 Failure mode this test locks: if a future mutagen release fuses the
 two fields (e.g. status becoming 'Paused' when paused=true), the shape
@@ -38,7 +36,7 @@ def test_pause_flips_paused_true_but_not_status():
             session_id = rows[0]["identifier"]
 
             # Pre-pause: paused is false. Status can be anything active
-            # (Watching, Scanning, Reconciling — depends on timing).
+            # (watching, scanning, reconciling — depends on timing).
             assert rows[0]["paused"] is False, (
                 f"pre-pause session must be paused=false, got "
                 f"{rows[0]['paused']!r}"
@@ -59,9 +57,8 @@ def test_pause_flips_paused_true_but_not_status():
                 f"branch must key off — if it stops flipping, the "
                 f"pause/resume cycle silently drops."
             )
-            # And the anti-pin: status is NOT the literal 'paused'. devm's
-            # buggy resume check used this branch; the contract test
-            # documents that mutagen never produced that value.
+            # And the anti-pin: status is NOT the literal 'paused', so a
+            # status-string pause check could never fire.
             assert row["status"].lower() != "paused", (
                 f"unexpected: status field is 'paused' (lowercase-insensitive). "
                 f"Mutagen 0.18 exposes activity state in .status and "

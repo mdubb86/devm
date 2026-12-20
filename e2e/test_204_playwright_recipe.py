@@ -1,5 +1,5 @@
 """204: Playwright recipe end-to-end — Chromium + Firefox + WebKit all
-trust the devm CA on an in-project HTTPS hairpin.
+trust the guest CA on an in-project HTTPS hairpin.
 
 Proves recipes/tool/playwright.md works on a real Tart VM across all
 three Playwright browsers, pinning the recipe's promises in one go:
@@ -12,7 +12,7 @@ three Playwright browsers, pinning the recipe's promises in one go:
      webkit-*/pw_run.sh under ~/.cache/ms-playwright.
 
   C. Firefox NSS db seeded. certutil -L on the pre-built Firefox
-     profile at /home/devm/.pw-profiles/firefox lists the devm CA with
+     profile at /home/devm/.pw-profiles/firefox lists the guest CA with
      trust flag "C,,". Linux-Firefox has no OS-trust-store integration
      and Playwright patches enterprise-policy enforcement out of its
      test build, so a per-profile cert9.db is the only portable
@@ -59,8 +59,8 @@ import pytest
 pytestmark = pytest.mark.recipe
 
 
-# --- Fixture files written into the guest by install:. Kept here as
-# --- plain strings; install: decodes each from base64 to avoid YAML/
+# --- Fixture files written into the guest by install(). Kept here as
+# --- plain strings; install() decodes each from base64 to avoid YAML/
 # --- shell quoting hazards. The files live under /home/devm/app so
 # --- the devm user owns them without sudo.
 
@@ -95,13 +95,13 @@ export default defineConfig({
 
 # The spec runs one test per browser sequentially, each launching a
 # persistent context from a pre-seeded profile dir. install() seeds
-# Firefox's profile cert9.db with the devm CA via certutil — Firefox
+# Firefox's profile cert9.db with the guest CA via certutil — Firefox
 # on Linux has no OS-trust-store integration (no stock
 # `security.enterprise_roots.enabled` on Linux, and Playwright's
 # Firefox ignores enterprise policy files), so per-profile NSS seeding
 # is the only portable mechanism. Chromium and WebKit don't need a
 # seeded profile — they read NSS at ~/.pki/nssdb and GnuTLS's system
-# CA bundle respectively, both already carrying the devm CA.
+# CA bundle respectively, both already carrying the guest CA.
 APP_SPEC_TS = """\
 import { test, expect, chromium, firefox, webkit } from '@playwright/test';
 
@@ -223,8 +223,7 @@ def test_playwright_recipe(devm, workspace, sandbox_name):
             restart: always
     """))
 
-    # devm.sh — install:/startup: as devm.yaml top-level fields were
-    # removed; provisioning now comes from devm.sh functions.
+    # devm.sh: provisioning comes from its install() function.
     #
     # install() decodes the fixture files, bootstraps npm, downloads all
     # three browsers, then builds one pre-seeded persistent profile per
@@ -251,7 +250,7 @@ def test_playwright_recipe(devm, workspace, sandbox_name):
 
           # Build per-browser persistent profile dirs. certutil -N
           # initializes an empty cert9.db (sql format, empty password);
-          # certutil -A imports devm's CA with trust flag "C,," (trust
+          # certutil -A imports devm's guest CA with trust flag "C,," (trust
           # issuer for TLS server certs). The dir must survive between
           # install() and spec runs; /home/devm/.pw-profiles persists
           # until teardown.
@@ -267,119 +266,114 @@ def test_playwright_recipe(devm, workspace, sandbox_name):
         }}
     """))
 
-    try:
-        # Cold-start. Budget covers apt (large list) + npm install +
-        # ~1.5 GB of browser downloads from three CDNs. The tail is the
-        # browser downloads; a warm pwcache snapshot (set up by a prior
-        # successful run) short-circuits them.
-        r = subprocess.run(
-            [devm.path, "start"],
-            cwd=str(workspace.path), capture_output=True, timeout=1500,
-        )
-        assert r.returncode == 0, (
-            f"cold-start failed:\n"
-            f"stdout:\n{r.stdout.decode(errors='replace')}\n"
-            f"stderr:\n{r.stderr.decode(errors='replace')}"
+    # Cold-start. Budget covers apt (large list) + npm install +
+    # ~1.5 GB of browser downloads from three CDNs. The tail is the
+    # browser downloads; a warm pwcache snapshot (set up by a prior
+    # successful run) short-circuits them.
+    devm.approve()
+    r = subprocess.run(
+        [devm.path, "start"],
+        cwd=str(workspace.path), capture_output=True, timeout=1500,
+    )
+    assert r.returncode == 0, (
+        f"cold-start failed:\n"
+        f"stdout:\n{r.stdout.decode(errors='replace')}\n"
+        f"stderr:\n{r.stderr.decode(errors='replace')}"
+    )
+
+    # A. Core packages installed + p11-kit-trust.so present at the
+    # hardcoded aarch64 path the recipe's trust bridge depends on.
+    r = subprocess.run(
+        [devm.path, "shell", "--", "bash", "-c",
+         "dpkg -l p11-kit-modules nodejs | awk '$1==\"ii\"{print $2}' | sort && "
+         "ls /usr/lib/aarch64-linux-gnu/pkcs11/p11-kit-trust.so"],
+        cwd=str(workspace.path), capture_output=True, timeout=30,
+    )
+    assert r.returncode == 0, (
+        f"core-packages check failed:\n{r.stderr.decode()}"
+    )
+    out = r.stdout.decode()
+    for pkg in ("p11-kit-modules", "nodejs"):
+        assert pkg in out, f"expected {pkg} installed; got:\n{out}"
+    assert "p11-kit-trust.so" in out, (
+        f"expected /usr/lib/aarch64-linux-gnu/pkcs11/p11-kit-trust.so "
+        f"present; got:\n{out}"
+    )
+
+    # B. All three browsers downloaded. Globs resolve against
+    # the Playwright version revision dir.
+    r = subprocess.run(
+        [devm.path, "shell", "--", "bash", "-c",
+         "ls -d /home/devm/.cache/ms-playwright/chromium-*/ "
+         "/home/devm/.cache/ms-playwright/firefox-*/firefox/ "
+         "/home/devm/.cache/ms-playwright/webkit-*/pw_run.sh"],
+        cwd=str(workspace.path), capture_output=True, timeout=30,
+    )
+    assert r.returncode == 0, (
+        f"browser-presence check failed — one of chromium/firefox/webkit "
+        f"didn't download:\nstdout:\n{r.stdout.decode()}\n"
+        f"stderr:\n{r.stderr.decode()}"
+    )
+    for key in ("chromium-", "firefox-", "webkit-"):
+        assert key in r.stdout.decode(), (
+            f"missing {key} in browser cache listing:\n{r.stdout.decode()}"
         )
 
-        # A. Core packages installed + p11-kit-trust.so present at the
-        # hardcoded aarch64 path the recipe's trust bridge depends on.
-        r = subprocess.run(
-            [devm.path, "shell", "--", "bash", "-c",
-             "dpkg -l p11-kit-modules nodejs | awk '$1==\"ii\"{print $2}' | sort && "
-             "ls /usr/lib/aarch64-linux-gnu/pkcs11/p11-kit-trust.so"],
-            cwd=str(workspace.path), capture_output=True, timeout=30,
-        )
-        assert r.returncode == 0, (
-            f"core-packages check failed:\n{r.stderr.decode()}"
-        )
-        out = r.stdout.decode()
-        for pkg in ("p11-kit-modules", "nodejs"):
-            assert pkg in out, f"expected {pkg} installed; got:\n{out}"
-        assert "p11-kit-trust.so" in out, (
-            f"expected /usr/lib/aarch64-linux-gnu/pkcs11/p11-kit-trust.so "
-            f"present; got:\n{out}"
-        )
+    # C. Per-browser profile dirs exist and the Firefox profile
+    # carries the guest CA. Firefox on Linux has no OS-trust-store
+    # integration and Playwright patches enterprise policies out
+    # of its build, so this seeded NSS db is the only trust
+    # mechanism. If certutil didn't run or the import failed, the
+    # E assertion catches it — this one tells you where.
+    r = subprocess.run(
+        [devm.path, "shell", "--", "bash", "-c",
+         "certutil -L -d sql:/home/devm/.pw-profiles/firefox"],
+        cwd=str(workspace.path), capture_output=True, timeout=15,
+    )
+    assert r.returncode == 0, (
+        f"Firefox profile NSS db unreadable:\n{r.stderr.decode()}"
+    )
+    assert b"devm" in r.stdout, (
+        f"guest CA not imported into Firefox profile NSS db; got:\n"
+        f"{r.stdout.decode()}"
+    )
 
-        # B. All three browsers downloaded. Globs resolve against
-        # the Playwright version revision dir.
-        r = subprocess.run(
-            [devm.path, "shell", "--", "bash", "-c",
-             "ls -d /home/devm/.cache/ms-playwright/chromium-*/ "
-             "/home/devm/.cache/ms-playwright/firefox-*/firefox/ "
-             "/home/devm/.cache/ms-playwright/webkit-*/pw_run.sh"],
-            cwd=str(workspace.path), capture_output=True, timeout=30,
-        )
-        assert r.returncode == 0, (
-            f"browser-presence check failed — one of chromium/firefox/webkit "
-            f"didn't download:\nstdout:\n{r.stdout.decode()}\n"
-            f"stderr:\n{r.stderr.decode()}"
-        )
-        for key in ("chromium-", "firefox-", "webkit-"):
-            assert key in r.stdout.decode(), (
-                f"missing {key} in browser cache listing:\n{r.stdout.decode()}"
-            )
+    # D. App service up on 8080. Loopback curl bypasses iron-proxy
+    # entirely — proves the Python server itself is running under
+    # supervisor before Playwright's TLS path exercises it.
+    r = subprocess.run(
+        [devm.path, "shell", "--", "bash", "-c",
+         "curl -sf http://127.0.0.1:8080/data.json"],
+        cwd=str(workspace.path), capture_output=True, timeout=15,
+    )
+    assert r.returncode == 0, (
+        f"app service not up on 8080:\n{r.stderr.decode()}"
+    )
+    assert b"browser_trusts_ca" in r.stdout and b"yes" in r.stdout, (
+        f"app service returned unexpected payload: {r.stdout!r}"
+    )
 
-        # C. Per-browser profile dirs exist and the Firefox profile
-        # carries the devm CA. Firefox on Linux has no OS-trust-store
-        # integration and Playwright patches enterprise policies out
-        # of its build, so this seeded NSS db is the only trust
-        # mechanism. If certutil didn't run or the import failed, the
-        # E assertion catches it — this one tells you where.
-        r = subprocess.run(
-            [devm.path, "shell", "--", "bash", "-c",
-             "certutil -L -d sql:/home/devm/.pw-profiles/firefox"],
-            cwd=str(workspace.path), capture_output=True, timeout=15,
-        )
-        assert r.returncode == 0, (
-            f"Firefox profile NSS db unreadable:\n{r.stderr.decode()}"
-        )
-        assert b"devm" in r.stdout, (
-            f"devm CA not imported into Firefox profile NSS db; got:\n"
-            f"{r.stdout.decode()}"
-        )
-
-        # D. App service up on 8080. Loopback curl bypasses iron-proxy
-        # entirely — proves the Python server itself is running under
-        # supervisor before Playwright's TLS path exercises it.
-        r = subprocess.run(
-            [devm.path, "shell", "--", "bash", "-c",
-             "curl -sf http://127.0.0.1:8080/data.json"],
-            cwd=str(workspace.path), capture_output=True, timeout=15,
-        )
-        assert r.returncode == 0, (
-            f"app service not up on 8080:\n{r.stderr.decode()}"
-        )
-        assert b"browser_trusts_ca" in r.stdout and b"yes" in r.stdout, (
-            f"app service returned unexpected payload: {r.stdout!r}"
-        )
-
-        # E. THE trust assertion. Playwright spec against the HTTPS
-        # hairpin, under three browser projects. Each project:
-        #   - opens TCP to InterceptedTestIP:443,
-        #   - iron-proxy terminates TLS with a devm-CA-signed cert,
-        #   - browser accepts it (proves trust via its own store),
-        #   - page JS runs and fetches /data.json (second TLS handshake),
-        #   - "yes" appears in #r.
-        # If any one browser fails its trust check, its project fails
-        # and "3 passed" is not in the output.
-        r = subprocess.run(
-            [devm.path, "shell", "--", "bash", "-c",
-             f"cd /home/devm/app && TEST_HOST={host} npx playwright test"],
-            cwd=str(workspace.path), capture_output=True, timeout=300,
-        )
-        combined = (
-            r.stdout.decode(errors="replace")
-            + r.stderr.decode(errors="replace")
-        )
-        assert r.returncode == 0, (
-            f"Playwright test failed (exit {r.returncode}):\n{combined}"
-        )
-        assert "3 passed" in combined, (
-            f"expected '3 passed' in Playwright output; got:\n{combined}"
-        )
-    finally:
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
+    # E. THE trust assertion. Playwright spec against the HTTPS
+    # hairpin, under three browser projects. Each project:
+    #   - opens TCP to InterceptedTestIP:443,
+    #   - iron-proxy terminates TLS with a devm-CA-signed cert,
+    #   - browser accepts it (proves trust via its own store),
+    #   - page JS runs and fetches /data.json (second TLS handshake),
+    #   - "yes" appears in #r.
+    # If any one browser fails its trust check, its project fails
+    # and "3 passed" is not in the output.
+    r = subprocess.run(
+        [devm.path, "shell", "--", "bash", "-c",
+         f"cd /home/devm/app && TEST_HOST={host} npx playwright test"],
+        cwd=str(workspace.path), capture_output=True, timeout=300,
+    )
+    combined = (
+        r.stdout.decode(errors="replace")
+        + r.stderr.decode(errors="replace")
+    )
+    assert r.returncode == 0, (
+        f"Playwright test failed (exit {r.returncode}):\n{combined}"
+    )
+    assert "3 passed" in combined, (
+        f"expected '3 passed' in Playwright output; got:\n{combined}"
+    )

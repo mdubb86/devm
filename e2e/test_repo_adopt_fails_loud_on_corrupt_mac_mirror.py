@@ -1,5 +1,7 @@
-"""Pin: a corrupt mac-mirror repo state fails `devm start` loud during
-volume-sync, naming the mirror path and suggesting `devm volume rm`.
+"""Pin: a corrupt mac-mirror repo state fails `devm start` loud: once the
+mirror has synced into the guest, the guest's git checks the repo, and
+the start fails naming the mirror path, and never suggests deleting it.
+The Mac never reads the mirror's repo.
 
 Regression fence for the Shelfmates-observed pattern (truncated .git with
 `fatal: bad object HEAD` silently adopted into the guest via mutagen).
@@ -43,30 +45,28 @@ def test_corrupt_mac_mirror_fails_loud(devm, workspace):
     (git_dir / "objects").mkdir(parents=True, exist_ok=True)
     (git_dir / "refs").mkdir(parents=True, exist_ok=True)
     (git_dir / "refs" / "heads").mkdir(parents=True, exist_ok=True)
-    # No refs/heads/main object → git rev-parse --verify HEAD fails.
+    # No refs/heads/main object → the guest's git rev-parse fails.
 
-    try:
-        r = subprocess.run(
-            [devm.path, "start"],
-            cwd=str(workspace.path),
-            capture_output=True,
-            timeout=120,
-        )
-        assert r.returncode != 0, (
-            f"devm start should have failed on corrupt mac mirror; "
-            f"got rc=0\nstdout:\n{r.stdout.decode()}\nstderr:\n{r.stderr.decode()}"
-        )
-        stderr = r.stderr.decode()
-        # Load-bearing assertions: error must name the mirror path AND
-        # mention the integrity check, so a user can diagnose.
-        assert str(mirror) in stderr, (
-            f"error must name mirror path {mirror}; got:\n{stderr}"
-        )
-        assert "integrity check" in stderr, (
-            f"error must mention 'integrity check'; got:\n{stderr}"
-        )
-    finally:
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
+    devm.approve()
+    r = subprocess.run(
+        [devm.path, "start"],
+        cwd=str(workspace.path),
+        capture_output=True,
+        timeout=120,
+    )
+    assert r.returncode != 0, (
+        f"devm start should have failed on corrupt mac mirror; "
+        f"got rc=0\nstdout:\n{r.stdout.decode()}\nstderr:\n{r.stderr.decode()}"
+    )
+    stderr = r.stderr.decode()
+    # Load-bearing assertions: error must name the mirror path AND
+    # mention the integrity check, so a user can diagnose.
+    assert str(mirror) in stderr, (
+        f"error must name mirror path {mirror}; got:\n{stderr}"
+    )
+    assert "integrity check" in stderr, (
+        f"error must mention 'integrity check'; got:\n{stderr}"
+    )
+    assert "volume rm" not in stderr, (
+        f"error must not advise deleting the mirror; got:\n{stderr}"
+    )

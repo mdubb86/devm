@@ -12,7 +12,7 @@
 # internal/render/etc_environment.go (encodeEtcEnvValue) constrains
 # /etc/environment values so that shell `set -a; .` and pam_env give
 # identical bytes — pinned by
-# internal/render/etc_environment_contract_test.go.
+# e2e/test_135_etc_environment_roundtrip.py.
 if [ -r /etc/environment ]; then
     set -a
     . /etc/environment

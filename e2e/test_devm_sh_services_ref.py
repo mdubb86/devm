@@ -30,37 +30,32 @@ def test_service_exec_string_form_wraps_argv_form_does_not(workspace, devm):
         "  exec sleep infinity\n"
         "}\n"
     )
-    try:
-        cold = subprocess.run(
-            [devm.path, "start"],
-            cwd=str(workspace.path), capture_output=True, timeout=240,
-        )
-        assert cold.returncode == 0, f"start failed: {cold.stderr.decode()!r}"
+    devm.approve()
+    cold = subprocess.run(
+        [devm.path, "start"],
+        cwd=str(workspace.path), capture_output=True, timeout=240,
+    )
+    assert cold.returncode == 0, f"start failed: {cold.stderr.decode()!r}"
 
-        cat_a = subprocess.run(
-            [devm.path, "exec", "systemctl", "cat", "a.service"],
+    cat_a = subprocess.run(
+        [devm.path, "exec", "systemctl", "cat", "a.service"],
+        cwd=str(workspace.path), capture_output=True, timeout=30,
+    )
+    assert cat_a.returncode == 0, cat_a.stderr.decode()
+    assert "ExecStart=/opt/devm/service-wrappers/a.sh" in cat_a.stdout.decode()
+
+    cat_b = subprocess.run(
+        [devm.path, "exec", "systemctl", "cat", "b.service"],
+        cwd=str(workspace.path), capture_output=True, timeout=30,
+    )
+    assert cat_b.returncode == 0, cat_b.stderr.decode()
+    assert "ExecStart=/bin/sleep infinity" in cat_b.stdout.decode()
+
+    for name in ("a", "b"):
+        status = subprocess.run(
+            [devm.path, "exec", "systemctl", "status", f"{name}.service", "--no-pager"],
             cwd=str(workspace.path), capture_output=True, timeout=30,
         )
-        assert cat_a.returncode == 0, cat_a.stderr.decode()
-        assert "ExecStart=/opt/devm/service-wrappers/a.sh" in cat_a.stdout.decode()
-
-        cat_b = subprocess.run(
-            [devm.path, "exec", "systemctl", "cat", "b.service"],
-            cwd=str(workspace.path), capture_output=True, timeout=30,
-        )
-        assert cat_b.returncode == 0, cat_b.stderr.decode()
-        assert "ExecStart=/bin/sleep infinity" in cat_b.stdout.decode()
-
-        for name in ("a", "b"):
-            status = subprocess.run(
-                [devm.path, "exec", "systemctl", "status", f"{name}.service", "--no-pager"],
-                cwd=str(workspace.path), capture_output=True, timeout=30,
-            )
-            assert "active (running)" in status.stdout.decode(), (
-                f"{name}.service not active: {status.stdout.decode()!r}"
-            )
-    finally:
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
+        assert "active (running)" in status.stdout.decode(), (
+            f"{name}.service not active: {status.stdout.decode()!r}"
         )

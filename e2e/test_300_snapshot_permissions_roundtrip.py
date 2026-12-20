@@ -28,6 +28,7 @@ from pathlib import Path
 import pytest
 
 from helpers.tart import TartSandbox
+from helpers.slot import RUNTIME_DIR
 
 pytestmark = pytest.mark.devm
 
@@ -44,8 +45,7 @@ restore_buildkit()  { sudo tar x -C /var/lib/testdata; }
 def _snapshot_dir(workspace, entry: str) -> Path:
     """Mac-side archive directory for one snapshot entry under the
     devm-e2e identity's RuntimeDir."""
-    runtime_dir = Path.home() / "Library" / "Application Support" / "devm-e2e"
-    return runtime_dir / workspace.vm_name / "snapshots" / entry
+    return RUNTIME_DIR / workspace.vm_name / "snapshots" / entry
 
 
 @pytest.mark.slow
@@ -62,7 +62,7 @@ def test_snapshot_permissions_roundtrip(workspace, devm, sandbox_name):
 
     sandbox = TartSandbox(name=sandbox_name)
 
-    # Cold-start — first-run auto-approves.
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=600,

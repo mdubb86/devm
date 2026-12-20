@@ -12,7 +12,7 @@ After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/gdevm ssh-agent-bridge --mac-host=%s --mac-port=%d --sock=%s
+ExecStart=/usr/local/bin/devm ssh-agent-bridge --mac-host=%s --mac-port=%d --sock=%s
 Restart=on-failure
 RestartSec=1
 User=devm

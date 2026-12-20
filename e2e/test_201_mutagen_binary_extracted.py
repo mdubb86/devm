@@ -36,15 +36,17 @@ from pathlib import Path
 
 import pytest
 
+from helpers.slot import RUNTIME_DIR
+
 pytestmark = pytest.mark.devm
 
-_BIN_PATH = os.path.expanduser("~/Library/Application Support/devm-e2e/bin/mutagen")
+_BIN_PATH = str(RUNTIME_DIR / "bin" / "mutagen")
 _SIDECAR_PATH = _BIN_PATH + ".sha256"
 _EMBED_BLOB = Path(__file__).resolve().parents[1] / "internal" / "mutagen" / "embed" / "mutagen.gz"
 
 
 @pytest.mark.timeout(60)
-def test_mutagen_binary_extracted(devm_path, devm_installed):
+def test_mutagen_binary_extracted(devm_path):
     subprocess.run([devm_path, "status"], capture_output=True, timeout=20)
 
     assert os.path.exists(_BIN_PATH), f"mutagen binary not extracted at {_BIN_PATH}"

@@ -2,6 +2,7 @@ package scripts
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -11,6 +12,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/mdubb86/devm/internal/porttest"
 )
 
 // TestFilestashEmbeddedConfigStarts unpacks the embedded config and
@@ -35,13 +38,14 @@ func TestFilestashEmbeddedConfigStarts(t *testing.T) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "PORT=18941")
+	port := porttest.Free(t)
+	cmd.Env = append(os.Environ(), fmt.Sprintf("PORT=%d", port))
 	require.NoError(t, cmd.Start())
 	t.Cleanup(func() { _ = cmd.Process.Kill() })
 
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		resp, err := http.Get("http://127.0.0.1:18941/")
+		resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/", port))
 		if err == nil && resp.StatusCode == 200 {
 			resp.Body.Close()
 			return

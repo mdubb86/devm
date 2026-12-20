@@ -1,6 +1,7 @@
 package reconcile
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -83,9 +84,9 @@ func TestApplyLive_CronChange_PipesBundle(t *testing.T) {
 			Project: schema.Project{Name: "p"},
 			Cron:    map[string]string{"backup": "0 4 * * *"},
 		}
-		err := ApplyLive(tr, "p-vm", []Change{
+		err := ApplyLive(context.Background(), tr, "p-vm", []Change{
 			cronChangeShape(kind),
-		}, cfg, dir, dir, nil, nil, nil, nil, nil, identity.Config{}, "", nil)
+		}, cfg, nil, dir, dir, nil, nil, nil, nil, nil, identity.Config{}, nil, nil)
 		require.NoError(t, err, "kind=%v", kind)
 
 		_, statErr := os.Stat(filepath.Join(dir, ".devm"))

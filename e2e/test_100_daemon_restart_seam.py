@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import json
 import subprocess
-import time
 
 import pytest
 
@@ -29,9 +28,10 @@ pytestmark = pytest.mark.devm
 
 
 @pytest.mark.timeout(300)
-def test_daemon_restart_seam(devm, workspace, sandbox_name, devm_installed, devm_path):
+def test_daemon_restart_seam(devm, workspace, sandbox_name, devm_path):
     # Cold-start: no secrets, no network config needed — just get a VM
     # (and its iron-proxy) up.
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=300,
@@ -64,9 +64,6 @@ def test_daemon_restart_seam(devm, workspace, sandbox_name, devm_installed, devm
         capture_output=True, timeout=60,
     )
     assert r.returncode == 0, f"service restart failed:\n{r.stderr.decode()}"
-    # Short settle for DiscoverIronProxies + Supervisor.Adopt to finish
-    # on the new daemon process (mirrors test_44's post-restart settle).
-    time.sleep(2)
 
     # Daemon came back and still knows about this project's VM.
     body_after = _status()

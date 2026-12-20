@@ -7,11 +7,11 @@ repo's default label is the bare-clone name derived from its URL
 (`schema.BareCloneName`); an explicit `label:` overrides the
 derivation.
 
-Validation-only: `devm reconcile` fails at `config.Load`, before the
-CLI ever talks to the VM or the daemon's reconcile endpoint, so no
-sandbox is created. The passing half (explicit label: resolves the
-collision) does go on to talk to the e2e daemon, same as any other
-`devm reconcile` on a project that's never been started.
+Validation-only: the broken file is approved, and `devm reconcile`
+refuses it when the daemon parses the approval, so no sandbox is
+created. The passing half (explicit label: resolves the collision) is
+the same as any other `devm reconcile` on a project that's never been
+started.
 
 Pins:
 1. Two `repos:` entries whose URLs derive the same bare-clone name
@@ -43,6 +43,7 @@ _REPOS_COLLIDING = {
 def test_repos_label_collision_rejected_then_resolved(devm, workspace):
     workspace.write_devmyaml(no_repo=True, repos=_REPOS_COLLIDING)
 
+    devm.approve()
     r = subprocess.run(
         [devm.path, "reconcile"], cwd=str(workspace.path),
         capture_output=True, timeout=30,
@@ -62,15 +63,19 @@ def test_repos_label_collision_rejected_then_resolved(devm, workspace):
     resolved["b"] = {**resolved["b"], "label": "proj-b"}
     workspace.write_devmyaml(no_repo=True, repos=resolved)
 
+    devm.approve()
     r = subprocess.run(
         [devm.path, "reconcile"], cwd=str(workspace.path),
         capture_output=True, timeout=30,
     )
-    # rc=0: no changes; rc=2: reconcile detected pending changes and
-    # is prompting for confirmation — validation passed either way
-    # (validation-failed is rc=1 with a schema error on stderr).
-    assert r.returncode in (0, 2), (
-        "reconcile should accept the config once the label collision is "
-        f"resolved: rc={r.returncode} stdout={r.stdout.decode()!r} "
-        f"stderr={r.stderr.decode()!r}"
+    # The project was never started, so it has no VM: reconcile applies
+    # nothing, offers no recreate, and exits 0 (internal/skills/
+    # lifecycle.md, "devm reconcile"). Validation failing would be rc=1
+    # with a schema error on stderr.
+    out = r.stdout.decode()
+    assert r.returncode == 0, (
+        "reconcile should accept the config once the label collision is resolved: "
+        f"rc={r.returncode} stdout={out!r} stderr={r.stderr.decode()!r}"
     )
+    assert "Sandbox stopped; config changes will apply on next `devm start`." in out, out
+    assert "recreate" not in out, out

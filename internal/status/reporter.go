@@ -29,6 +29,8 @@ import (
 //     counted=false → devm-internal step, no prefix, doesn't increment K.
 //   - Fail() — finalize the current step as ✗. Only needed on failure;
 //     successful completion is implied by the next Step or Stop.
+//   - Leave() — end the current step with no mark, neither ✓ nor ✗:
+//     the work goes on elsewhere and this output stops following it.
 //   - Info(msg) — gray informational line outside the step flow.
 //   - Stop() — finalize the trailing spinner as ✓; idempotent.
 type Reporter interface {
@@ -36,6 +38,7 @@ type Reporter interface {
 	SetTotal(total int)
 	Step(desc string, counted bool)
 	Fail()
+	Leave()
 	Info(msg string)
 	Stop()
 
@@ -88,6 +91,9 @@ func (r *PlainReporter) Step(desc string, counted bool) {
 func (r *PlainReporter) Fail() {
 	fmt.Fprintf(r.Out, "[devm] FAILED\n")
 }
+
+// Leave adds nothing: the step's line already says it began.
+func (r *PlainReporter) Leave() {}
 
 func (r *PlainReporter) Info(msg string) {
 	fmt.Fprintf(r.Out, "[devm] %s\n", msg)

@@ -23,12 +23,12 @@ This test forces the race by:
      process ends. Fastest possible reproduction.
   4. Asserting iron-proxy's PID is unchanged after the daemon dies.
 
-Post-fix: the shim owns a fresh pipe between itself and iron-proxy
-and absorbs writes on the outer pipe silently. Iron-proxy stays
-alive; the audit log's tail is lost (expected — daemon is gone).
+The shim owns the pipes iron-proxy writes to and stores their lines
+in a log store of its own, so nothing iron-proxy writes depends on
+the daemon. Iron-proxy stays alive.
 
 Pairs with the Go unit test cmd/devm-setsid-shim:
-TestShim_ChildSurvivesParentStdoutClose, which pins the same
+TestShim_ChildSurvivesADeadStderrAndAFailedStore, which pins the same
 invariant deterministically without the sudo cost of a real daemon.
 """
 from __future__ import annotations
@@ -40,7 +40,14 @@ import time
 
 import pytest
 
+from helpers.pool import state_file_path
+
 pytestmark = pytest.mark.devm
+
+# `devm status --all` exit codes that mean the daemon answered the RPC.
+# 4 (ExitReconcileRequired, cmd/devm/main.go) reports that some project
+# in the slot has an unhealthy iron-proxy — the daemon is still up.
+_STATUS_ALL_ANSWERED = (0, 4)
 
 
 def _pid_of_iron_proxy_for(project_id: str) -> int | None:
@@ -68,10 +75,34 @@ def _pid_of_daemon(devm_path: str) -> int | None:
     return int(lines[0]) if lines else None
 
 
+def _wait_daemon_answers(devm_path: str, timeout: float = 30.0) -> None:
+    """Block until launchd's respawned daemon answers on its socket.
+
+    `devm status --all` is an RPC over the daemon socket and fails with
+    "daemon unreachable" until the new daemon is listening; the stale
+    socket file left by the SIGKILLed process makes a file-exists check
+    useless here.
+    """
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        last = subprocess.run(
+            [devm_path, "status", "--all"], capture_output=True, text=True, timeout=10,
+        )
+        if last.returncode in _STATUS_ALL_ANSWERED:
+            return
+        time.sleep(0.5)
+    raise AssertionError(
+        f"devm-e2e daemon did not answer within {timeout}s of the SIGKILL; "
+        f"last `status --all` rc={last.returncode if last else None} "
+        f"stderr={last.stderr if last else ''!r}"
+    )
+
+
 @pytest.mark.timeout(600)
 @pytest.mark.slow
 def test_iron_proxy_survives_daemon_sigkill(
-    devm, workspace, sandbox_name, devm_installed,
+    devm, workspace, sandbox_name,
 ):
     workspace.write_devmyaml(
         no_repo=True,
@@ -90,6 +121,7 @@ def test_iron_proxy_survives_daemon_sigkill(
 
     traffic = None
     try:
+        devm.approve()
         r = subprocess.run(
             [devm.path, "start"],
             cwd=str(workspace.path), capture_output=True, timeout=300,
@@ -147,11 +179,11 @@ def test_iron_proxy_survives_daemon_sigkill(
             raise AssertionError(
                 f"iron-proxy is GONE after daemon SIGKILL: "
                 f"pid_before={pid_before}, pid_after=None. "
-                f"The shim's inherited stdout pipe closed with the "
+                f"A pipe iron-proxy writes to closed with the "
                 f"daemon, iron-proxy hit SIGPIPE on its next write, "
                 f"and Go's default handler killed it. See "
-                f"cmd/devm-setsid-shim: teeAbsorb + signal.Ignore("
-                f"SIGPIPE)."
+                f"cmd/devm-setsid-shim: the shim's own pipes + "
+                f"signal.Ignore(SIGPIPE)."
             )
         if pid_after != pid_before:
             raise AssertionError(
@@ -163,11 +195,16 @@ def test_iron_proxy_survives_daemon_sigkill(
     finally:
         if traffic is not None:
             traffic.kill()
-            try:
-                traffic.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
+            traffic.wait(timeout=5)
+        # The next test's first daemon call fails with "connection
+        # refused" if it lands while launchd is still respawning the
+        # daemon, and a teardown sent in that window leaks this
+        # project's state file and iron-proxy.
+        _wait_daemon_answers(devm.path)
+        devm.teardown(yes=True, timeout=60)
+
+    assert _pid_of_iron_proxy_for(workspace.slug) is None, (
+        f"iron-proxy for {workspace.slug!r} still running after teardown"
+    )
+    state_file = state_file_path(workspace.slug)
+    assert not state_file.exists(), f"teardown left {state_file} behind"

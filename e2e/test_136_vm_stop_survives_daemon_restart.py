@@ -7,7 +7,7 @@ does `devm stop` still leave the VM cleanly stopped in tart's view — or
 does the orphan-tart-run pathology described in the TODO trigger?
 
 TODO F says: daemon startup adopts iron-proxies and rehydrates softnet
-but NOT the `tart run` (RoleVM) process. So `/vm/stop`'s
+but NOT the `tart run` (RoleVM) process. So the daemon's VM stop's
 `sup.Stop(RoleVM)` returns ErrNotFound (treated as OK) and — if the
 tart-run process doesn't exit naturally on guest poweroff — the VM
 stays "running" in tart's view even after `devm stop` returns success.
@@ -26,7 +26,7 @@ Sequence:
      command `devm upgrade` runs after the binary swap.
   4. Short settle so daemon's adoption pass (or non-adoption of
      RoleVM, per TODO) completes.
-  5. `devm stop -y`.
+  5. `devm stop`.
   6. Assert `tart list` shows the VM `stopped` — the crux. If it
      still shows `running`, F is real; recovery hint printed in the
      assertion message.
@@ -67,10 +67,11 @@ def _tart_state_for(vm_name: str) -> str | None:
 
 @pytest.mark.timeout(900)
 @pytest.mark.slow
-def test_vm_stop_survives_daemon_restart(devm, workspace, sandbox_name, devm_installed):
+def test_vm_stop_survives_daemon_restart(devm, workspace, sandbox_name):
     workspace.write_devmyaml()
 
     # 1. Cold-start.
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=300,
@@ -102,10 +103,10 @@ def test_vm_stop_survives_daemon_restart(devm, workspace, sandbox_name, devm_ins
     # doesn't touch RoleVM). Matches test_138's settle.
     time.sleep(2)
 
-    # 5. `devm stop -y`. If TODO F is real, this returns success but
+    # 5. `devm stop`. If TODO F is real, this returns success but
     # doesn't actually reap the tart-run process.
     r = subprocess.run(
-        [devm.path, "stop", "-y"],
+        [devm.path, "stop"],
         cwd=str(workspace.path), capture_output=True, timeout=90,
     )
     assert r.returncode == 0, (
@@ -129,11 +130,3 @@ def test_vm_stop_survives_daemon_restart(devm, workspace, sandbox_name, devm_ins
             f"{workspace.vm_name}. See docs/superpowers/TODO.md §F for "
             f"the mechanism and fix sketch."
         )
-
-    # No teardown call — VM is already stopped and cleanup fixtures
-    # handle the workspace dir. Force-teardown just to be thorough
-    # against fixture assumptions.
-    subprocess.run(
-        [devm.path, "teardown", "--yes"],
-        cwd=str(workspace.path), capture_output=True, timeout=60,
-    )

@@ -2,7 +2,7 @@
 name: tool/tool/playwright
 category: tool
 display_name: Playwright
-description: "Browser e2e inside the VM with Playwright's pinned builds of Chromium, Firefox and WebKit: system libs at provision time, browser binaries from the allowlisted Playwright + Chrome-for-Testing CDNs, devm CA trusted transparently by each browser's own trust store."
+description: "Browser e2e inside the VM with Playwright's pinned builds of Chromium, Firefox and WebKit: system libs at provision time, browser binaries from the allowlisted Playwright + Chrome-for-Testing CDNs, guest CA trusted transparently by each browser's own trust store."
 keywords: playwright e2e browser chromium firefox webkit headless testing browser-testing install-deps ms-playwright cdn
 since: recipes-vNEXT
 ---
@@ -25,7 +25,7 @@ packages:
   - chromium
   # WebKit's libsoup/GnuTLS stack reads the system CA bundle through
   # p11-kit-trust (shipped by this package); without it, WebKit can't
-  # see devm's CA at all. Omit if you don't run WebKit — Chromium's
+  # see devm's guest CA at all. Omit if you don't run WebKit — Chromium's
   # NSS and Firefox's per-profile cert9.db (see "Project side" below)
   # both work without it.
   - p11-kit-modules
@@ -120,7 +120,7 @@ snapshots:
 # archive yet; restore exits 0 and the first `playwright install`
 # does the CDN download.
 install() {
-  gdevm snapshot restore pwcache
+  devm snapshot restore pwcache
 }
 ```
 
@@ -160,12 +160,12 @@ pin then lives in the Python lockfile and the command is `playwright
 install chromium firefox webkit` from the venv.
 
 If the project runs Firefox, seed a persistent Firefox profile with
-devm's CA and launch Playwright against it:
+devm's guest CA and launch Playwright against it:
 
 ```bash
 # devm.sh (install step)
 install() {
-  gdevm snapshot restore pwcache
+  devm snapshot restore pwcache
   mkdir -p /home/devm/.pw-profile-firefox
   certutil -N -d sql:/home/devm/.pw-profile-firefox --empty-password
   certutil -A -n devm -t "C,," \
@@ -205,7 +205,7 @@ Python-playwright projects pass the equivalent via
 - **Headless only.** No display server in the VM; run with the default
   headless mode (`xvfb` if a tool insists on a display).
 - **Trust across browsers.** Chromium reads NSS at `~/.pki/nssdb`
-  (seeded by devm's `install.sh` with the devm CA); nothing extra
+  (seeded by devm's `install.sh` with the guest CA); nothing extra
   needed. Firefox needs a `certutil`-seeded persistent profile and
   `launchPersistentContext` as shown above — Linux-Firefox has no
   OS-trust-store integration and Playwright's test build has

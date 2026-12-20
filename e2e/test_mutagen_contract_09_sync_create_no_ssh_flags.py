@@ -7,16 +7,12 @@
                                                     the identity path
                                                     as an ignore pattern)
 
-devm shells out ssh configuration through the system ssh_config
-(internal/orchestrator/sshconfig_emit.go writes per-project Host blocks;
-internal/serviceapi/mutagen.go points HOME at a devm-controlled dir so
-the mutagen daemon's ssh child reads that config). This pin locks the
-'we CANNOT put ssh knobs on the sync-create CLI' constraint so a future
-'clever' refactor can't quietly reintroduce them and break silently.
-Under the tart-mutagen-ssh transport, ssh knobs are irrelevant
-regardless — mutagen shells out to our shim which ignores every `-o*`
-flag and dispatches via `tart exec`. This test's assertion (no ssh
-flags on the CLI) stays valid.
+devm does not configure ssh through the sync-create CLI. This pin locks
+the 'we CANNOT put ssh knobs on the sync-create CLI' constraint so a
+future 'clever' refactor can't quietly reintroduce them and break
+silently. Mutagen shells out to the tart-mutagen-ssh shim
+(internal/host/mutagen.go), which ignores every `-o*` flag and
+dispatches via `tart exec`, so ssh knobs are irrelevant regardless.
 
 Test 09 is a direct regression pin for the '-i /key -o Strict...'
 experiment that shipped for a couple of iterations before we discovered

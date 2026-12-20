@@ -34,9 +34,7 @@ no teardown. (The shell/start split moved this logic onto `devm start`;
 `test_teardown_dirty_recovers_with_fresh_cold_start` drives the sibling
 branch: a VM found with the interrupted-provisioning marker present
 (`/run/devm/provisioning`) must be torn down and cold-started fresh —
-never adopted onto a dirty slate. Was previously unit-only
-(internal/orchestrator/shell_test.go
-TestRunShellRunning_TargetInactiveMarkerPresent_TeardownAndColdStart).
+never adopted onto a dirty slate.
 
 Adopt-in-place also uses the tart-mutagen-ssh transport: the composed
 script's provisioning tail (including mutagen setup) runs the same way
@@ -63,9 +61,9 @@ from helpers.direct import (
     get_routes as _get_routes,
     tcp_read_banner as _tcp_read_banner,
 )
-from helpers.mutagen_e2e import session_prefix, sync_list
+from helpers.mutagen_e2e import project_sessions
 from helpers.softnet import env_with_softnet
-from helpers.tart import TartSandbox
+from helpers.tart import TartSandbox, read_run_log, start_softnet_run
 
 pytestmark = pytest.mark.devm
 
@@ -81,7 +79,7 @@ DIRECT_PORT = 59122
 def _wait_exec_ready(vm: TartSandbox, timeout: float = 90.0) -> bool:
     """Poll `tart exec <vm> true` until the guest agent answers.
 
-    Mirrors conftest.py's base_clone fixture readiness poll: a hung
+    Same shape as helpers.tart.wait_exec_ready: a hung
     single attempt (agent not listening yet) must not abort the whole
     wait, so each attempt gets its own bounded timeout.
     """
@@ -102,7 +100,7 @@ def _wait_exec_ready(vm: TartSandbox, timeout: float = 90.0) -> bool:
 
 @pytest.mark.slow
 @pytest.mark.timeout(600)
-def test_adopt_in_place(devm, workspace, sandbox_name):
+def test_adopt_in_place(devm, workspace, sandbox_name, tmp_path):
     hostname = f"direct.{sandbox_name}.e2e.test"
     # No `docker: true` -- a bare host-process direct service (test_112b's
     # shape), so the only extra first-boot cost is a quick apt install.
@@ -129,6 +127,7 @@ def test_adopt_in_place(devm, workspace, sandbox_name):
     vm = TartSandbox(name=sandbox_name)
 
     # ---- 1. Normal cold-start: real provisioning, real disk state. ----
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=300,
@@ -165,27 +164,29 @@ def test_adopt_in_place(devm, workspace, sandbox_name):
     assert plant.ok, f"failed to plant sentinel: {plant.stderr!r}"
 
     # ---- 2. `devm stop` -- clean poweroff, disk preserved. ----
-    devm.stop(yes=True)
+    devm.stop()
     stopped = vm.wait_state("stopped", timeout=30.0)
     assert stopped == "stopped", f"expected VM stopped after `devm stop`, got {stopped!r}"
 
     # ---- 3. Boot the SAME VM raw via `tart run`, bypassing the daemon. ----
     # --net-softnet (+ the daemon's own PATH/SOFTNET_CONTROL_SOCK env
     # setup, replicated here) is required even on this daemon-bypassing
-    # boot: adopt-in-place's /vm/apply-iron-proxy re-registers this
+    # boot: adopt-in-place's applyIronProxy re-registers this
     # project's deterministic softnet control socket in the daemon's
     # in-memory state (softnetState) so the SAME path any prior
-    # /vm/start would have used -- with no --net-softnet here, no
+    # start would have used -- with no --net-softnet here, no
     # softnet process exists at all, and that re-registration would
     # point at nothing.
-    proc = subprocess.Popen(
-        ["tart", "run", "--no-graphics", "--net-softnet", sandbox_name],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        env=env_with_softnet(project_id),
-    )
+    run_log = tmp_path / "tart-run.log"
+    proc = start_softnet_run(sandbox_name, env=env_with_softnet(project_id), log_path=run_log)
     try:
-        assert vm.wait_running(timeout=60.0), "raw `tart run` never reached running"
-        assert _wait_exec_ready(vm), "raw-booted VM never became reachable via tart exec"
+        assert vm.wait_running(timeout=60.0), (
+            f"raw `tart run` never reached running\n=== tart run output ===\n{read_run_log(run_log)}"
+        )
+        assert _wait_exec_ready(vm), (
+            f"raw-booted VM never became reachable via tart exec\n"
+            f"=== tart run output ===\n{read_run_log(run_log)}"
+        )
 
         # Precondition the rest of the test depends on: this really is
         # the gate's locked/inert shape, not an already-provisioned VM.
@@ -242,7 +243,7 @@ def test_adopt_in_place(devm, workspace, sandbox_name):
         # Adopt-in-place's provisioning tail re-ran mutagen setup too --
         # the project's sync session comes back under the same name
         # prefix, not just devm.target.
-        sessions = sync_list(session_prefix(project_id))
+        sessions = project_sessions(project_id)
         assert sessions, (
             f"expected at least one mutagen sync session for {project_id!r} "
             f"after adopt-in-place; `mutagen sync list` returned none"
@@ -311,7 +312,7 @@ def test_adopt_in_place(devm, workspace, sandbox_name):
         # crashes the guest -- see internal note on tart's stop
         # semantics), then reap our directly-spawned `tart run` process.
         subprocess.run(
-            [devm.path, "stop", "--yes"],
+            [devm.path, "stop"],
             cwd=str(workspace.path), capture_output=True, timeout=30,
         )
         try:
@@ -327,7 +328,7 @@ def test_adopt_in_place(devm, workspace, sandbox_name):
 
 @pytest.mark.slow
 @pytest.mark.timeout(420)
-def test_teardown_dirty_recovers_with_fresh_cold_start(devm, workspace, sandbox_name):
+def test_teardown_dirty_recovers_with_fresh_cold_start(devm, workspace, sandbox_name, tmp_path):
     """A VM found with `/run/devm/provisioning` present (a previous
     provisioning run was interrupted mid-flight) must NEVER be adopted
     onto a dirty slate -- `devm start` tears it down and cold-starts
@@ -339,6 +340,7 @@ def test_teardown_dirty_recovers_with_fresh_cold_start(devm, workspace, sandbox_
     project_id = workspace.slug
 
     # ---- 1. Normal cold-start: real provisioning, real disk state. ----
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=300,
@@ -355,7 +357,7 @@ def test_teardown_dirty_recovers_with_fresh_cold_start(devm, workspace, sandbox_
     assert plant.ok, f"failed to plant sentinel: {plant.stderr!r}"
 
     # ---- 2. `devm stop` -- clean poweroff, disk preserved. ----
-    devm.stop(yes=True)
+    devm.stop()
     stopped = vm.wait_state("stopped", timeout=30.0)
     assert stopped == "stopped", f"expected VM stopped after `devm stop`, got {stopped!r}"
 
@@ -364,17 +366,19 @@ def test_teardown_dirty_recovers_with_fresh_cold_start(devm, workspace, sandbox_
     # ---- test_adopt_in_place. ----
     # --net-softnet + env for consistency with test_adopt_in_place, even
     # though this branch's recovery path replaces the raw-booted process
-    # with a fresh /vm/start-spawned one (which brings its own
+    # with a fresh cold-start-spawned one (which brings its own
     # --net-softnet regardless of how the raw boot was configured) --
     # see the docstring above.
-    proc = subprocess.Popen(
-        ["tart", "run", "--no-graphics", "--net-softnet", sandbox_name],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        env=env_with_softnet(project_id),
-    )
+    run_log = tmp_path / "tart-run.log"
+    proc = start_softnet_run(sandbox_name, env=env_with_softnet(project_id), log_path=run_log)
     try:
-        assert vm.wait_running(timeout=60.0), "raw `tart run` never reached running"
-        assert _wait_exec_ready(vm), "raw-booted VM never became reachable via tart exec"
+        assert vm.wait_running(timeout=60.0), (
+            f"raw `tart run` never reached running\n=== tart run output ===\n{read_run_log(run_log)}"
+        )
+        assert _wait_exec_ready(vm), (
+            f"raw-booted VM never became reachable via tart exec\n"
+            f"=== tart run output ===\n{read_run_log(run_log)}"
+        )
 
         target_state = vm.exec("systemctl", "is-active", "devm.target").stdout.strip()
         assert target_state != "active", (
@@ -459,7 +463,7 @@ def test_teardown_dirty_recovers_with_fresh_cold_start(devm, workspace, sandbox_
         # daemon's own StartVM-spawned one, so `proc` may already have
         # exited on its own by the time we get here).
         subprocess.run(
-            [devm.path, "stop", "--yes"],
+            [devm.path, "stop"],
             cwd=str(workspace.path), capture_output=True, timeout=30,
         )
         try:

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/mdubb86/devm/internal/identity"
+	"github.com/mdubb86/devm/internal/wire"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -156,13 +157,13 @@ func assertNoArchiveArtifacts(t *testing.T, dir string) {
 func TestCapture_HappyPath_WritesArchiveAndMeta(t *testing.T) {
 	ident := newTestIdentity(t)
 	runner := &fakeRunner{write: []byte("hello world"), exit: 0}
-	dir := EntryDir(ident, "proj", "pg-data")
+	dir := mustEntryDir(t, ident, "proj", "pg-data")
 
 	meta, err := Capture(context.Background(), CaptureConfig{
 		Ident:      ident,
 		ProjectID:  "proj",
 		EntryName:  "pg-data",
-		Source:     SourceCLI,
+		Source:     wire.SnapshotSourceCLI,
 		HookRunner: runner,
 		Now:        stepClock(),
 	})
@@ -184,7 +185,7 @@ func TestCapture_HappyPath_WritesArchiveAndMeta(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, meta.TS, ts)
 
-	assert.Equal(t, SourceCLI, meta.Source)
+	assert.Equal(t, wire.SnapshotSourceCLI, meta.Source)
 	assert.Equal(t, 0, meta.ExitCode)
 	assert.Equal(t, "pg-data", meta.ArchiveName)
 	assert.Equal(t, "backup_pg-data", meta.HookName)
@@ -200,26 +201,26 @@ func TestCapture_StreamMode_RecordsModeStream(t *testing.T) {
 		Ident:      ident,
 		ProjectID:  "proj",
 		EntryName:  "pg-data",
-		Source:     SourceCLI,
+		Source:     wire.SnapshotSourceCLI,
 		HookRunner: runner,
 		Now:        stepClock(),
 	})
 	require.NoError(t, err)
-	assert.Equal(t, ModeStream, m.Mode)
-	assert.Equal(t, StatusOk, m.Status)
+	assert.Equal(t, wire.SnapshotModeStream, m.Mode)
+	assert.Equal(t, wire.SnapshotStatusOk, m.Status)
 	assert.Empty(t, m.CapturedPath)
 }
 
 func TestCapture_HookExitNonzero_LeavesNoArchive(t *testing.T) {
 	ident := newTestIdentity(t)
 	runner := &fakeRunner{write: []byte("partial"), exit: 2}
-	dir := EntryDir(ident, "proj", "pg-data")
+	dir := mustEntryDir(t, ident, "proj", "pg-data")
 
 	_, err := Capture(context.Background(), CaptureConfig{
 		Ident:      ident,
 		ProjectID:  "proj",
 		EntryName:  "pg-data",
-		Source:     SourceCLI,
+		Source:     wire.SnapshotSourceCLI,
 		HookRunner: runner,
 		Now:        stepClock(),
 	})
@@ -240,13 +241,13 @@ func TestCapture_HookExitNonzero_LeavesNoArchive(t *testing.T) {
 func TestCapture_EmptyStream_FinalisesArchive(t *testing.T) {
 	ident := newTestIdentity(t)
 	runner := &fakeRunner{write: nil, exit: 0}
-	dir := EntryDir(ident, "proj", "pg-data")
+	dir := mustEntryDir(t, ident, "proj", "pg-data")
 
 	meta, err := Capture(context.Background(), CaptureConfig{
 		Ident:      ident,
 		ProjectID:  "proj",
 		EntryName:  "pg-data",
-		Source:     SourceCLI,
+		Source:     wire.SnapshotSourceCLI,
 		HookRunner: runner,
 		Now:        stepClock(),
 	})
@@ -266,13 +267,13 @@ func TestCapture_EmptyStream_FinalisesArchive(t *testing.T) {
 func TestCapture_TimeoutFiresMidStream_CleansUp(t *testing.T) {
 	ident := newTestIdentity(t)
 	runner := &fakeRunner{block: true}
-	dir := EntryDir(ident, "proj", "pg-data")
+	dir := mustEntryDir(t, ident, "proj", "pg-data")
 
 	_, err := Capture(context.Background(), CaptureConfig{
 		Ident:       ident,
 		ProjectID:   "proj",
 		EntryName:   "pg-data",
-		Source:      SourceCLI,
+		Source:      wire.SnapshotSourceCLI,
 		StepTimeout: 50 * time.Millisecond,
 		HookRunner:  runner,
 		Now:         stepClock(),
@@ -292,7 +293,7 @@ func TestCapture_TimeoutFiresMidStream_CleansUp(t *testing.T) {
 
 func TestCapture_FailingNewCapture_PreservesOldArchive(t *testing.T) {
 	ident := newTestIdentity(t)
-	dir := EntryDir(ident, "proj", "pg-data")
+	dir := mustEntryDir(t, ident, "proj", "pg-data")
 	clock := stepClock()
 
 	runnerOK := &fakeRunner{write: []byte("snapshot-1"), exit: 0}
@@ -300,7 +301,7 @@ func TestCapture_FailingNewCapture_PreservesOldArchive(t *testing.T) {
 		Ident:      ident,
 		ProjectID:  "proj",
 		EntryName:  "pg-data",
-		Source:     SourceCLI,
+		Source:     wire.SnapshotSourceCLI,
 		Keep:       1,
 		HookRunner: runnerOK,
 		Now:        clock,
@@ -312,7 +313,7 @@ func TestCapture_FailingNewCapture_PreservesOldArchive(t *testing.T) {
 		Ident:      ident,
 		ProjectID:  "proj",
 		EntryName:  "pg-data",
-		Source:     SourceCLI,
+		Source:     wire.SnapshotSourceCLI,
 		Keep:       1,
 		HookRunner: runnerFail,
 		Now:        clock,
@@ -335,7 +336,7 @@ func TestCapture_FailingNewCapture_PreservesOldArchive(t *testing.T) {
 // up its orphaned archive and log the failure.
 func TestCapture_PostRenameFailure_RemovesArchiveAndLogsFailure(t *testing.T) {
 	ident := newTestIdentity(t)
-	dir := EntryDir(ident, "proj", "pg-data")
+	dir := mustEntryDir(t, ident, "proj", "pg-data")
 	require.NoError(t, os.MkdirAll(dir, 0755))
 
 	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
@@ -348,7 +349,7 @@ func TestCapture_PostRenameFailure_RemovesArchiveAndLogsFailure(t *testing.T) {
 		Ident:      ident,
 		ProjectID:  "proj",
 		EntryName:  "pg-data",
-		Source:     SourceCLI,
+		Source:     wire.SnapshotSourceCLI,
 		HookRunner: runner,
 		Now:        func() time.Time { return base },
 	})
@@ -464,7 +465,7 @@ func (f *fakeTarRunner) StatPath(ctx context.Context, entryName, guestPath strin
 type captureFakeOptions struct {
 	path       *string
 	entryName  string
-	source     Source
+	source     wire.SnapshotSource
 	hookExists map[string]bool
 	preBackup  func(name string, env map[string]string) (string, int, error)
 	postBackup func(name string, env map[string]string) (int, error)
@@ -502,7 +503,7 @@ func runCaptureWithFakeErr(t *testing.T, opts captureFakeOptions) (Meta, error) 
 	tr := &fakeTarRunner{backup: opts.tarStub, statStub: opts.statStub}
 	src := opts.source
 	if src == "" {
-		src = SourceCLI
+		src = wire.SnapshotSourceCLI
 	}
 	return Capture(context.Background(), CaptureConfig{
 		Ident:      ident,
@@ -540,9 +541,9 @@ func TestCapture_PathMode_NoHook_TarsDeclaredPath(t *testing.T) {
 			return 0, nil
 		},
 	})
-	assert.Equal(t, ModePath, m.Mode)
+	assert.Equal(t, wire.SnapshotModePath, m.Mode)
 	assert.Equal(t, srcResolved, m.CapturedPath)
-	assert.Equal(t, StatusOk, m.Status)
+	assert.Equal(t, wire.SnapshotStatusOk, m.Status)
 	assert.True(t, m.IsDir)
 	assert.Equal(t, srcResolved, gotSource)
 	assert.True(t, gotIsDir)
@@ -674,7 +675,7 @@ func TestCapture_PathMode_TarRunnerRequired(t *testing.T) {
 		Ident:      newTestIdentity(t),
 		ProjectID:  "proj",
 		EntryName:  "foo",
-		Source:     SourceCLI,
+		Source:     wire.SnapshotSourceCLI,
 		Path:       &src,
 		HookRunner: runner,
 		Now:        stepClock(),
@@ -697,7 +698,7 @@ func TestCapture_PathMode_RoundTripMetaIncludesPathFields(t *testing.T) {
 		Ident:      ident,
 		ProjectID:  "proj",
 		EntryName:  "foo",
-		Source:     SourceCLI,
+		Source:     wire.SnapshotSourceCLI,
 		Path:       &src,
 		HookRunner: &pathFakeRunner{},
 		TarRunner:  tr,
@@ -705,13 +706,13 @@ func TestCapture_PathMode_RoundTripMetaIncludesPathFields(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	dir := EntryDir(ident, "proj", "foo")
+	dir := mustEntryDir(t, ident, "proj", "foo")
 	got, err := ReadMeta(dir, m.TS)
 	require.NoError(t, err)
-	assert.Equal(t, ModePath, got.Mode)
+	assert.Equal(t, wire.SnapshotModePath, got.Mode)
 	assert.Equal(t, srcResolved, got.CapturedPath)
 	assert.True(t, got.IsDir)
-	assert.Equal(t, StatusOk, got.Status)
+	assert.Equal(t, wire.SnapshotStatusOk, got.Status)
 }
 
 // ptr returns a pointer to v. Path-mode tests take *string because
@@ -733,7 +734,7 @@ func stubTarSuccess(entry, source, basename string, isDir bool, w io.Writer) (in
 // resolves back to the same path here.
 func snapshotDirFor(t *testing.T, entry string) string {
 	t.Helper()
-	return EntryDir(identity.Config{Name: "devm-test"}, "proj", entry)
+	return mustEntryDir(t, identity.Config{Name: "devm-test"}, "proj", entry)
 }
 
 func TestCapture_PathMode_PostBackupFails_ArchiveKept_StatusPostFailed(t *testing.T) {
@@ -748,7 +749,7 @@ func TestCapture_PathMode_PostBackupFails_ArchiveKept_StatusPostFailed(t *testin
 	require.Error(t, err)
 	require.ErrorContains(t, err, "post_backup_foo exit 1")
 	assert.NotEmpty(t, m.TS)
-	assert.Equal(t, StatusPostFailed, m.Status)
+	assert.Equal(t, wire.SnapshotStatusPostFailed, m.Status)
 
 	// Archive must still exist on disk.
 	dir := snapshotDirFor(t, "foo")
@@ -759,7 +760,7 @@ func TestCapture_PathMode_PostBackupFails_ArchiveKept_StatusPostFailed(t *testin
 	// reader (list/restore/drift) sees the same truth.
 	got, err := ReadMeta(dir, m.TS)
 	require.NoError(t, err)
-	assert.Equal(t, StatusPostFailed, got.Status)
+	assert.Equal(t, wire.SnapshotStatusPostFailed, got.Status)
 }
 
 // After a capture lands as post_failed, the latest symlink must keep
@@ -767,7 +768,7 @@ func TestCapture_PathMode_PostBackupFails_ArchiveKept_StatusPostFailed(t *testin
 // default handle must never get a flagged archive by surprise.
 func TestCapture_PostFailed_LatestSymlinkPointsToPrevOk(t *testing.T) {
 	ident := newTestIdentity(t)
-	dir := EntryDir(ident, "proj", "foo")
+	dir := mustEntryDir(t, ident, "proj", "foo")
 	clock := stepClock()
 
 	src := t.TempDir()
@@ -780,14 +781,14 @@ func TestCapture_PostFailed_LatestSymlinkPointsToPrevOk(t *testing.T) {
 		Ident:      ident,
 		ProjectID:  "proj",
 		EntryName:  "foo",
-		Source:     SourceCLI,
+		Source:     wire.SnapshotSourceCLI,
 		Path:       &src,
 		HookRunner: &pathFakeRunner{},
 		TarRunner:  tr,
 		Now:        clock,
 	})
 	require.NoError(t, err)
-	require.Equal(t, StatusOk, firstMeta.Status)
+	require.Equal(t, wire.SnapshotStatusOk, firstMeta.Status)
 
 	latest, err := LatestTS(dir)
 	require.NoError(t, err)
@@ -802,14 +803,14 @@ func TestCapture_PostFailed_LatestSymlinkPointsToPrevOk(t *testing.T) {
 		Ident:      ident,
 		ProjectID:  "proj",
 		EntryName:  "foo",
-		Source:     SourceCLI,
+		Source:     wire.SnapshotSourceCLI,
 		Path:       &src,
 		HookRunner: runnerPostFail,
 		TarRunner:  tr,
 		Now:        clock,
 	})
 	require.Error(t, err)
-	require.Equal(t, StatusPostFailed, secondMeta.Status)
+	require.Equal(t, wire.SnapshotStatusPostFailed, secondMeta.Status)
 	require.NotEqual(t, firstMeta.TS, secondMeta.TS)
 
 	// Latest still points at the earlier ok archive.
@@ -872,7 +873,7 @@ func TestCapture_PathMode_PostAfterCaptureFailure_LogsAndReturnsCaptureErr(t *te
 
 func TestCapture_ConcurrentCalls_Serialise(t *testing.T) {
 	ident := newTestIdentity(t)
-	dir := EntryDir(ident, "proj", "pg-data")
+	dir := mustEntryDir(t, ident, "proj", "pg-data")
 	clock := stepClock()
 
 	var active, maxActive atomic.Int32
@@ -895,7 +896,7 @@ func TestCapture_ConcurrentCalls_Serialise(t *testing.T) {
 				Ident:      ident,
 				ProjectID:  "proj",
 				EntryName:  "pg-data",
-				Source:     SourceCLI,
+				Source:     wire.SnapshotSourceCLI,
 				HookRunner: runner,
 				Now:        clock,
 			})
@@ -1040,7 +1041,7 @@ func TestCapture_PathMode_PerPhaseTimeouts_IndependentDeadlines(t *testing.T) {
 		Ident:       ident,
 		ProjectID:   "proj",
 		EntryName:   "foo",
-		Source:      SourceCLI,
+		Source:      wire.SnapshotSourceCLI,
 		Path:        &src,
 		HookRunner:  runner,
 		TarRunner:   tr,
@@ -1099,7 +1100,7 @@ func TestCapture_PathMode_StepTimeout_PostFinalizerGetsFreshCtx(t *testing.T) {
 		Ident:       ident,
 		ProjectID:   "proj",
 		EntryName:   "foo",
-		Source:      SourceCLI,
+		Source:      wire.SnapshotSourceCLI,
 		Path:        &src,
 		HookRunner:  runner,
 		TarRunner:   tr,

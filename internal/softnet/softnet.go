@@ -32,7 +32,7 @@ func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 //     acceptUntilShutdown's read loop ends → softnet exits. A fresh
 //     `tart run` forks a brand-new softnet; no state carries over.
 //     Historically this didn't always fire cleanly (see
-//     internal/serviceapi/softnet_reap.go: ReapOrphanSoftnets), so PPID==1
+//     internal/host/softnet_reap.go: ReapOrphanSoftnets), so PPID==1
 //     detection catches survivors on daemon startup.
 //
 //  2. In-place guest reboot (`tart run` persists, guest kernel reboots).
@@ -53,7 +53,7 @@ func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 //     MAC and rebuild the gvisor stack. Not built.
 //
 //  3. Daemon restart (VM stays up, daemon reconnects). softnet is REUSED:
-//     internal/serviceapi/softnet_control.go's discoverSoftnet reconnects
+//     internal/host/softnet_control.go's discoverSoftnet reconnects
 //     to the existing control socket rather than respawning softnet,
 //     because the daemon never owned the process in the first place.
 //     Same reasoning as case 2 — the netstack persists because it's fine
@@ -107,7 +107,7 @@ func Run(cfg identity.Config, args []string) error {
 
 	if sock := os.Getenv("SOFTNET_CONTROL_SOCK"); sock != "" {
 		// stop is also the "shutdown" control op's trigger (see
-		// applyControl in control.go): the daemon's /vm/stop sends that
+		// applyControl in control.go): the daemon's stopVM sends that
 		// message over this socket because softnet is a child `tart run
 		// --net-softnet` forks internally — invisible to the daemon's
 		// process supervisor and therefore never reachable by a signal

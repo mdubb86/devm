@@ -12,12 +12,12 @@ from __future__ import annotations
 
 import http.client
 import json
-import os
 import socket as _socket
 import subprocess
 import time
 
 from helpers.exec_retry import devm_exec_with_retry
+from helpers import slot
 
 # The banner the netcat listeners emit on connect — reading it back proves
 # real data flow through the whole path, not just a bare SYN/ACK.
@@ -26,10 +26,7 @@ BANNER = b"devm-direct-e2e"
 
 def socket_path() -> str:
     """The bootstrapped devm-e2e daemon's Unix socket."""
-    return os.path.join(
-        os.path.expanduser("~/Library/Application Support/devm-e2e"),
-        "devm.sock",
-    )
+    return str(slot.DAEMON_SOCKET)
 
 
 class UnixSocketHTTP(http.client.HTTPConnection):
@@ -53,21 +50,10 @@ def get_routes() -> dict[str, list]:
     return json.loads(resp.read())
 
 
-def ingress_config(project_id: str) -> dict:
-    """GET /vm/ingress-config?name=<project_id> from the daemon; returns
-    the decoded body (e.g. {"ssh_host_port": N})."""
-    conn = UnixSocketHTTP(socket_path())
-    conn.request("GET", f"/vm/ingress-config?name={project_id}")
-    resp = conn.getresponse()
-    body = resp.read()
-    assert resp.status == 200, f"GET /vm/ingress-config returned {resp.status}: {body!r}"
-    return json.loads(body)
-
-
 def dns_addr() -> tuple[str, int]:
     """Host/port of the devm-e2e daemon's *.test resolver
-    (internal/identity.E2E.DNSBindAddr)."""
-    return "127.0.0.1", 51154
+    (identity.E2E.DNSBindAddr, through slot)."""
+    return slot.DNS_HOST, slot.DNS_PORT
 
 
 def dig_a(hostname: str, dns_host: str, dns_port: int, timeout: float = 5.0) -> str:

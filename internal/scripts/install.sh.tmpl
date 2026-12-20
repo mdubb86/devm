@@ -6,7 +6,30 @@ chmod 0755 /opt/devm/scripts/*.sh
 # --- one-time cleanup of legacy /opt/devm/.env (v0.9.10 consolidated to /etc/environment). ---
 rm -f /opt/devm/.env
 
-# --- CA install: trust devm's CA so guest processes accept iron-proxy's re-signed certs. ---
+# --- Former guest binary name: a guest installed when the binary was
+# gdevm runs gdevm-serve.service from /usr/local/bin/gdevm. Stop and
+# remove both, and the bundle's staged copies (the bundle is extracted
+# over /opt/devm without clearing it, so the unit and bin loops below
+# would install them again), before devm-serve.service starts: two
+# daemons cannot bind the guest API port. Its runs outlive the stop
+# (KillMode=process); their state and logs move to /var/log/devm, where
+# devm serve's rediscovery finds them. ---
+if [ -f /etc/systemd/system/gdevm-serve.service ]; then
+    systemctl disable --now gdevm-serve.service
+    rm -f /etc/systemd/system/gdevm-serve.service
+    systemctl daemon-reload
+fi
+rm -f /usr/local/bin/gdevm /opt/devm/bin/gdevm /opt/devm/systemd/gdevm-serve.service
+if [ -d /var/log/gdevm ]; then
+    mkdir -p /var/log/devm
+    for f in /var/log/gdevm/* /var/log/gdevm/.[!.]*; do
+        [ -e "$f" ] || continue
+        mv "$f" /var/log/devm/
+    done
+    rmdir /var/log/gdevm
+fi
+
+# --- CA install: trust devm's guest CA so guest processes accept iron-proxy's re-signed certs. ---
 if [ -f /opt/devm/ca/devm.crt ] && ! cmp -s /opt/devm/ca/devm.crt /usr/local/share/ca-certificates/devm.crt; then
     install -o root -g root -m 0644 \
         /opt/devm/ca/devm.crt \
@@ -14,7 +37,7 @@ if [ -f /opt/devm/ca/devm.crt ] && ! cmp -s /opt/devm/ca/devm.crt /usr/local/sha
     update-ca-certificates --fresh > /dev/null
     grep -F -q -f /usr/local/share/ca-certificates/devm.crt \
         /etc/ssl/certs/ca-certificates.crt || {
-        echo "FAIL: devm CA installed to CApath but not merged into ca-certificates.crt bundle" >&2
+        echo "FAIL: devm guest CA installed to CApath but not merged into ca-certificates.crt bundle" >&2
         exit 1
     }
 
@@ -48,7 +71,7 @@ fi
 
 # --- Firefox trust: enterprise-policy drop-in that loads p11-kit-trust
 # as a PKCS#11 SecurityDevice. NSS then reads the system CA store
-# (which the /etc/ssl/certs merge above just seeded with devm's CA)
+# (which the /etc/ssl/certs merge above just seeded with devm's guest CA)
 # transparently, so Firefox — and Firefox-derived browsers whose
 # install-dir distribution/policies.json symlinks here — accept
 # iron-proxy's re-signed certs without per-profile certutil work.
@@ -103,7 +126,7 @@ if [ -f /opt/devm/profile.d/devm.sh ] && ! cmp -s /opt/devm/profile.d/devm.sh /e
 fi
 
 # --- systemd unit files: one per user-declared service with Exec or Systemd,
-# plus devm's own gdevm-serve.service (shipped unconditionally, below). ---
+# plus devm's own devm-serve.service (shipped unconditionally, below). ---
 if [ -d /opt/devm/systemd ]; then
     for f in /opt/devm/systemd/*.service; do
         [ -e "$f" ] || continue
@@ -132,6 +155,18 @@ if [ -d /opt/devm/systemd ]; then
         fi
     done
 fi
+
+# --- User scripts: devm.sh and devm.me.sh, sourced by the snapshot
+# hooks. The manifest written by devmbundle.Build lists the ones this
+# bundle carries (empty when it carries neither); the bundle is
+# extracted over /opt/devm without clearing it, so remove any the
+# approved config no longer has. ---
+user_scripts=$(cat /opt/devm/user-scripts/manifest)
+for f in devm.sh devm.me.sh; do
+    if ! printf '%s\n' "$user_scripts" | grep -Fxq "$f"; then
+        rm -f "/opt/devm/$f"
+    fi
+done
 
 # --- Snapshot timers: enable every declared one, disable+remove any
 # whose devm.yaml entry has gone away since the last boot. The
@@ -252,8 +287,8 @@ else
 fi
 
 # --- Docker shims: devm-runc-shim + docker CLI shim. Present only when Cfg.Docker.
-# Also the only place bin/gdevm lands at /usr/local/bin/gdevm, which is why the
-# gdevm-serve enable/restart block below must run after this loop, not before. ---
+# Also the only place bin/devm lands at /usr/local/bin/devm, which is why the
+# devm-serve enable/restart block below must run after this loop, not before. ---
 if [ -d /opt/devm/bin ]; then
     for f in /opt/devm/bin/*; do
         [ -e "$f" ] || continue
@@ -264,31 +299,31 @@ if [ -d /opt/devm/bin ]; then
     done
 fi
 
-# --- gdevm-serve: enable at cold-start, restart on every re-run of this
-# script (bundle refresh / gdevm upgrade / reconcile) so it always runs
+# --- devm-serve: enable at cold-start, restart on every re-run of this
+# script (bundle refresh / devm upgrade / reconcile) so it always runs
 # the binary that was just installed alongside it — a stale in-memory
-# gdevm-serve process would otherwise keep running the old binary
+# devm-serve process would otherwise keep running the old binary
 # indefinitely, since restart isn't implied by the unit/binary file
 # just changing on disk. Unconditional: cheap, and the brief guest-side
 # blip this causes is a known, tolerated cost (see e2e coverage for the
 # watchdog probe window around a bundle refresh). Must run after the
-# /opt/devm/bin/* loop above, which is what lands the gdevm binary this
+# /opt/devm/bin/* loop above, which is what lands the devm binary this
 # unit's ExecStart points at — on cold-start there is nothing at
-# /usr/local/bin/gdevm until that loop runs.
-if [ -f /etc/systemd/system/gdevm-serve.service ]; then
+# /usr/local/bin/devm until that loop runs.
+if [ -f /etc/systemd/system/devm-serve.service ]; then
     # systemd's LogsDirectory= directive only sets ownership when it
-    # creates the directory, so once /var/log/gdevm exists we have to
+    # creates the directory, so once /var/log/devm exists we have to
     # chown it ourselves — the service runs as devm and cannot write
     # state or logs into a directory it does not own.
-    install -d -o devm -g devm -m 0755 /var/log/gdevm
-    chown -R devm:devm /var/log/gdevm
+    install -d -o devm -g devm -m 0755 /var/log/devm
+    chown -R devm:devm /var/log/devm
     systemctl daemon-reload
-    systemctl enable gdevm-serve.service
-    systemctl restart gdevm-serve.service
+    systemctl enable devm-serve.service
+    systemctl restart devm-serve.service
 fi
 
 # --- Filestash: bundled binary + passthrough config, dropped in fresh
-# on every cold-start/re-run (same rationale as gdevm-serve above). ---
+# on every cold-start/re-run (same rationale as devm-serve above). ---
 mkdir -p /home/devm/filestash/data/state/config
 # install's rename-after-write is required here, not a bare `> file`
 # redirect: a bundle refresh (devm reconcile) runs this script while

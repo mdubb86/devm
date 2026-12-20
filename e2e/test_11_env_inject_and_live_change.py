@@ -43,27 +43,22 @@ What it doesn't cover (tested elsewhere):
   - Cold-start path: -> test_34.
   - path: validation rejection -> schema unit tests.
 """
-import subprocess
 import time
 
 import pytest
 
-from helpers import Shell
+from helpers import COLD_START_TEST_TIMEOUT, Shell
 
 pytestmark = pytest.mark.devm
 
 
-@pytest.mark.timeout(180)
+# Cold start, plus ~120 s for two live reconciles and two shell attaches.
+@pytest.mark.timeout(COLD_START_TEST_TIMEOUT + 120)
 def test_env_inject_and_live_change(workspace, devm, tart_sandbox):
     # tart_sandbox fixture already cold-started the VM with minimal config.
     # Write env config; env/path vars are LIVE-bucket, but a running VM
     # only picks up live changes via an explicit reconcile — nothing
     # fires automatically on shell-attach.
-    #
-    # devm.yaml is host-immutable (config-lock) while the VM runs; unlock
-    # before editing — the reconcile call below re-locks it (unlock ->
-    # edit -> reconcile always ends locked, per test_120_config_lock.py).
-    devm.unlock()
     workspace.write_devmyaml(
         env={"PROJECT_VAR": "projhello"},
         services={
@@ -75,21 +70,16 @@ def test_env_inject_and_live_change(workspace, devm, tart_sandbox):
         },
     )
 
-    approve = subprocess.run(
-        [devm.path, "approve"],
-        cwd=str(workspace.path), input=b"y\n",
-        capture_output=True, timeout=30,
-    )
-    assert approve.returncode == 0, f"approve failed: {approve.stderr.decode()!r}"
-    assert "approved" in approve.stdout.decode()
+    devm.approve()
 
     devm.reconcile(yes=True, timeout=60)
 
-    expected_head = f"{workspace.path}/bin"
+    # $WORKSPACE expands to the primary repo's guest path, not the Mac path.
+    expected_head = f"/home/devm/{workspace.bare_repo_label()}/bin"
 
     with Shell(devm, cwd=str(workspace.path)) as first:
-        # Bumped to 120 (from 90) — the shell attach races other tests'
-        # /vm/start requests to the daemon under pytest-xdist parallelism.
+        # Long timeout: the shell attach races other tests'
+        # start requests to the daemon under pytest-xdist parallelism.
         first.expect_prompt(timeout=120)
 
         # Both env vars injected. (Service env: `LOG_LEVEL` is exposed as
@@ -107,10 +97,6 @@ def test_env_inject_and_live_change(workspace, devm, tart_sandbox):
         # LIVE change: env info -> debug AND add a path: entry, in one
         # devm.yaml edit. Explicit reconcile applies both to the
         # running VM; new shells see the new values.
-        #
-        # The prior reconcile (above) re-locked devm.yaml; unlock again
-        # before this second edit.
-        devm.unlock()
         workspace.patch_devmyaml(
             env={"PROJECT_VAR": "projhello"},
             services={
@@ -123,13 +109,7 @@ def test_env_inject_and_live_change(workspace, devm, tart_sandbox):
             path=["$WORKSPACE/bin"],
         )
 
-        approve = subprocess.run(
-            [devm.path, "approve"],
-            cwd=str(workspace.path), input=b"y\n",
-            capture_output=True, timeout=30,
-        )
-        assert approve.returncode == 0, f"approve failed: {approve.stderr.decode()!r}"
-        assert "approved" in approve.stdout.decode()
+        devm.approve()
 
         devm.reconcile(yes=True, timeout=60)
 
@@ -160,7 +140,7 @@ def test_env_inject_and_live_change(workspace, devm, tart_sandbox):
         first.exit(timeout=30)
 
     # Anchor-alive: explicitly stop after shell exits.
-    devm.stop(yes=True)
+    devm.stop()
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         if tart_sandbox.state() == "stopped":

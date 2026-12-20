@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mdubb86/devm/internal/client"
 	"github.com/mdubb86/devm/internal/identity"
-	"github.com/mdubb86/devm/internal/serviceapi"
 )
 
 // DaemonStatus is what `devm status` reports about the devm daemon —
@@ -67,7 +67,7 @@ func ProbeDaemon(ctx context.Context, cfg identity.Config, cliFingerprint string
 	// fast fail when it's down.
 	healthCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	c := serviceapi.NewClient(cfg)
+	c := client.New(cfg)
 	if err := c.Health(healthCtx); err == nil {
 		st.Running = true
 		// Ask the running daemon for its Fingerprint via /version.

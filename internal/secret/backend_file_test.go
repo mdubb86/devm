@@ -143,7 +143,8 @@ func TestFileBackend_RejectsPathEscapes(t *testing.T) {
 	}
 	for _, name := range bad {
 		t.Run(name, func(t *testing.T) {
-			assert.Error(t, b.Set(name, "x"), "Set should reject %q", name)
+			var invalid *InvalidAccountError
+			assert.ErrorAs(t, b.Set(name, "x"), &invalid, "Set should reject %q", name)
 		})
 	}
 }
@@ -154,5 +155,43 @@ func TestFileBackend_RejectsPathEscapes(t *testing.T) {
 // disappear from List.
 func TestFileBackend_RejectsScratchPrefix(t *testing.T) {
 	b := NewFileBackend(t.TempDir())
-	assert.Error(t, b.Set("proj/.tmp-foo", "x"))
+	var invalid *InvalidAccountError
+	assert.ErrorAs(t, b.Set("proj/.tmp-foo", "x"), &invalid)
+}
+
+// Names reach the daemon's log, so a control character in a project or
+// secret name is refused, by the store and by Account alike.
+func TestControlCharactersRejected(t *testing.T) {
+	b := NewFileBackend(t.TempDir())
+	for _, seg := range []string{"a\nb", "a\rb", "a\x1b[31mb", "a\tb", "a\u0085b"} {
+		t.Run(seg, func(t *testing.T) {
+			var invalid *InvalidAccountError
+			assert.ErrorAs(t, b.Set("proj/"+seg, "x"), &invalid)
+			_, err := Account("proj", seg)
+			assert.ErrorAs(t, err, &invalid)
+			_, err = Account(seg, "name")
+			assert.ErrorAs(t, err, &invalid)
+		})
+	}
+}
+
+func TestAccount(t *testing.T) {
+	got, err := Account("proj", "TOKEN")
+	require.NoError(t, err)
+	assert.Equal(t, "proj/TOKEN", got)
+
+	for name, pair := range map[string][2]string{
+		"nested name":    {"proj", "a/b"},
+		"escape":         {"proj", ".."},
+		"empty name":     {"proj", ""},
+		"empty project":  {"", "x"},
+		"scratch prefix": {"proj", ".tmp-x"},
+		"backslash":      {"proj", `a\b`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := Account(pair[0], pair[1])
+			var invalid *InvalidAccountError
+			assert.ErrorAs(t, err, &invalid)
+		})
+	}
 }

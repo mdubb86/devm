@@ -36,7 +36,9 @@ import threading
 import pytest
 
 from helpers import registry
+from helpers.devm import Devm
 from helpers.exec_retry import devm_exec_with_retry
+from helpers.project_teardown import register_project, teardown_project
 from helpers.workspace import Workspace
 
 pytestmark = pytest.mark.devm
@@ -132,6 +134,7 @@ def test_reverse_hairpin_mac_and_peer_services(
         port_offset=workspace.port_offset + 1000,
     )
     registry.append("sandbox", slug_peer)
+    register_project(slug_peer)
 
     # `nc` isn't in the base image (grep image/provision-base.sh's
     # install list — neither nc nor python3 ships). Declare via
@@ -170,6 +173,7 @@ def test_reverse_hairpin_mac_and_peer_services(
     )
 
     def _start(ws):
+        Devm(devm.path, cwd=str(ws.path)).approve()
         r = subprocess.run(
             [devm.path, "start"],
             cwd=str(ws.path),
@@ -279,21 +283,12 @@ def test_reverse_hairpin_mac_and_peer_services(
             f"rc={r.returncode} stdout={r.stdout!r} stderr={r.stderr!r}"
         )
     finally:
-        # Clean up both VMs. Each teardown gets its own try/except so a
-        # TimeoutExpired on the first doesn't prevent the second from
-        # running. Workspace fixture tears down A again via its own
-        # finally (idempotent); the peer workspace needs this call
-        # because no fixture owns it.
-        for ws in (workspace, peer_ws):
-            try:
-                subprocess.run(
-                    [devm.path, "teardown", "--yes"],
-                    cwd=str(ws.path),
-                    capture_output=True,
-                    timeout=120,
-                )
-            except subprocess.TimeoutExpired:
-                pass
-        # Drop the peer sandbox registry entry; the sweep will
-        # force-clean if teardown didn't finish removing the VM.
-        registry.remove("sandbox", slug_peer)
+        # The workspace fixture tears down A; no fixture owns the peer.
+        try:
+            td = teardown_project(devm.path, peer_ws.path, slug_peer, timeout=120)
+            assert td.returncode == 0, (
+                f"peer teardown exited {td.returncode}:\n"
+                f"stdout:\n{td.stdout}\nstderr:\n{td.stderr}"
+            )
+        finally:
+            registry.remove("sandbox", slug_peer)

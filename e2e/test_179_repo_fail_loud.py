@@ -75,28 +75,23 @@ network:
     else:
         raise AssertionError(case)
 
-    try:
-        r = subprocess.run(
-            [devm.path, "start"],
-            cwd=str(workspace.path), capture_output=True, timeout=180,
-        )
-        assert r.returncode != 0, (
-            f"[{case}] cold-start should have aborted; stdout="
-            f"{r.stdout.decode()!r}"
-        )
-        stderr = r.stderr.decode()
-        assert expect_substr in stderr, (
-            f"[{case}] expected {expect_substr!r} in stderr, got: {stderr!r}"
-        )
+    devm.approve()
+    r = subprocess.run(
+        [devm.path, "start"],
+        cwd=str(workspace.path), capture_output=True, timeout=180,
+    )
+    assert r.returncode != 0, (
+        f"[{case}] cold-start should have aborted; stdout="
+        f"{r.stdout.decode()!r}"
+    )
+    stderr = r.stderr.decode()
+    assert expect_substr in stderr, (
+        f"[{case}] expected {expect_substr!r} in stderr, got: {stderr!r}"
+    )
 
-        vm = TartSandbox(name=sandbox_name)
-        final_state = vm.wait_state("absent", timeout=30)
-        assert final_state == "absent", (
-            f"[{case}] sandbox must not survive a failed cold-start; "
-            f"state={final_state!r}"
-        )
-    finally:
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
+    vm = TartSandbox(name=sandbox_name)
+    final_state = vm.wait_state("absent", timeout=30)
+    assert final_state == "absent", (
+        f"[{case}] sandbox must not survive a failed cold-start; "
+        f"state={final_state!r}"
+    )

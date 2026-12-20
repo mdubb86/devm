@@ -67,7 +67,7 @@ There is no env-var fix — this is an [explicit certifi maintainer decision](ht
 pip install pip-system-certs
 ```
 
-Its `.pth` file monkey-patches `ssl` at Python startup to use the system trust store (via [truststore](https://truststore.readthedocs.io/)), which teaches EVERY certifi-hardcoding library on that Python to trust devm's CA — no per-app code changes. Install it once in your dev image (guard it to dev only if the same image runs in prod, where you don't want the monkey-patch).
+Its `.pth` file monkey-patches `ssl` at Python startup to use the system trust store (via [truststore](https://truststore.readthedocs.io/)), which teaches EVERY certifi-hardcoding library on that Python to trust devm's guest CA — no per-app code changes. Install it once in your dev image (guard it to dev only if the same image runs in prod, where you don't want the monkey-patch).
 
 ## Two egress paths (both transparent)
 

@@ -59,7 +59,7 @@ func TestRenderEtcEnvironment_DefaultCfg(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, body, "NO_PROXY=*\n")
 	// CA trust: every var points at the merged bundle so Python (ssl/
-	// httpx/requests), Node, curl, AWS SDKs, and uv all trust devm's CA
+	// httpx/requests), Node, curl, AWS SDKs, and uv all trust devm's guest CA
 	// without per-project config.
 	assert.Contains(t, body, "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\n")
 	assert.Contains(t, body, "SSL_CERT_DIR=/etc/ssl/certs\n")

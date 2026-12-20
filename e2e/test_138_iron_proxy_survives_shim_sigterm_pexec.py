@@ -79,6 +79,7 @@ def test_iron_proxy_survives_shim_sigterm_pexec_managed(
     )
 
     try:
+        devm.approve()
         r = subprocess.run(
             [devm.path, "start"],
             cwd=str(workspace.path), capture_output=True, timeout=300,
@@ -116,10 +117,7 @@ def test_iron_proxy_survives_shim_sigterm_pexec_managed(
         # signal iron-proxy's PID directly (not the shim) and actually
         # kill it. If Stop instead relied on pexec signaling the shim
         # (which now ignores), iron-proxy would linger.
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
+        devm.teardown(yes=True, timeout=60)
         # Iron-proxy should be gone within a bounded window.
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
@@ -131,7 +129,8 @@ def test_iron_proxy_survives_shim_sigterm_pexec_managed(
         pytest.fail(
             f"iron-proxy (pid={ip_pid}) still alive 15s after `devm teardown`. "
             f"supervisor.Stop should have signaled iron-proxy directly "
-            f"via s.childPIDs[k]. Check SpawnIronProxy's SetChildPID call."
+            f"via the run's recorded shim child. Check supervisor.startRun's "
+            f"shimChild lookup."
         )
     finally:
         # Belt + suspenders: kill any lingering iron-proxy/shim if the

@@ -1,17 +1,16 @@
 """Offline unit tests for helpers (no tart, no devm)."""
 import json
-import os
 import subprocess
-import tempfile
-from pathlib import Path
-from unittest.mock import patch
 
+import pytest
 import yaml
 
-from helpers import registry
+from helpers import registry, slot
 from helpers.devm import Devm, DevmError
 from helpers.pool import pool_ip
 from helpers.workspace import Workspace
+
+pytestmark = pytest.mark.selftest
 
 
 # --- registry ---
@@ -97,7 +96,7 @@ def test_workspace_write_devm_sh_overwrites(tmp_path):
 # --- devm ---
 
 def test_devm_from_env_returns_bootstrapped_e2e_binary():
-    assert Devm.from_env().path == "/usr/local/bin/devm-e2e"
+    assert Devm.from_env().path == str(slot.DEVM_E2E_BIN)
 
 
 def test_devm_reconcile_invokes_subprocess(monkeypatch, tmp_path):
@@ -156,20 +155,153 @@ def test_add_systemd_service_idempotent_last_wins(tmp_path):
 
 # --- pool ---
 
-def test_pool_ip_reads_project_ip_from_state_snapshot(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    state_dir = tmp_path / "Library" / "Application Support" / "devm-e2e" / "state"
-    state_dir.mkdir(parents=True)
-    (state_dir / "my-project.json").write_text(json.dumps({"project_ip": "127.42.0.7"}))
+def test_pool_ip_reads_the_address_book(tmp_path, monkeypatch):
+    book = tmp_path / "addresses.json"
+    monkeypatch.setattr(slot, "ADDRESS_BOOK", book)
+    book.write_text(json.dumps({"my-project": "127.42.0.7"}))
 
     assert pool_ip("my-project") == "127.42.0.7"
 
 
-def test_pool_ip_raises_when_no_snapshot(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
+def test_pool_ip_raises_when_the_book_holds_no_address(tmp_path, monkeypatch):
+    book = tmp_path / "addresses.json"
+    monkeypatch.setattr(slot, "ADDRESS_BOOK", book)
+    book.write_text(json.dumps({"other-project": "127.42.0.7"}))
     try:
         pool_ip("missing-project")
     except RuntimeError as e:
         assert "missing-project" in str(e)
     else:
         raise AssertionError("expected RuntimeError")
+
+
+# --- lifecycle ---
+
+@pytest.fixture
+def daemon_sock(monkeypatch):
+    """A socket path short enough for AF_UNIX, standing in for the e2e
+    daemon's socket."""
+    import shutil
+    import tempfile
+    from helpers import lifecycle
+    d = tempfile.mkdtemp(prefix="devm-selftest-", dir="/tmp")
+    path = f"{d}/devm.sock"
+    monkeypatch.setattr(lifecycle, "socket_path", lambda: path)
+    yield path
+    shutil.rmtree(d, ignore_errors=True)
+
+
+def _serve_health(path: str, status: int):
+    """Serve GET /health on the unix socket path with status, in a
+    background thread; returns the server."""
+    import http.server
+    import socketserver
+    import threading
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(status)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    class Server(socketserver.UnixStreamServer):
+        def get_request(self):
+            conn, _ = super().get_request()
+            return conn, ("local", 0)
+
+    srv = Server(path, Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def test_wait_e2e_daemon_serving_returns_once_health_answers(daemon_sock):
+    from helpers.lifecycle import wait_e2e_daemon_serving
+    srv = _serve_health(daemon_sock, 200)
+    try:
+        wait_e2e_daemon_serving(timeout=5)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_wait_e2e_daemon_serving_waits_out_a_missing_socket(daemon_sock):
+    from helpers.lifecycle import wait_e2e_daemon_serving
+    with pytest.raises(AssertionError, match="daemon serving"):
+        wait_e2e_daemon_serving(timeout=0.5)
+
+
+def test_wait_e2e_daemon_serving_waits_out_a_socket_nothing_listens_on(daemon_sock):
+    import socket
+    from helpers.lifecycle import wait_e2e_daemon_serving
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind(daemon_sock)  # bound, never listening: what a killed daemon leaves
+    try:
+        with pytest.raises(AssertionError, match="daemon serving"):
+            wait_e2e_daemon_serving(timeout=0.5)
+    finally:
+        s.close()
+
+
+def test_wait_e2e_daemon_serving_fails_on_an_unhealthy_answer(daemon_sock):
+    from helpers.lifecycle import wait_e2e_daemon_serving
+    srv = _serve_health(daemon_sock, 500)
+    try:
+        with pytest.raises(AssertionError, match="returned 500"):
+            wait_e2e_daemon_serving(timeout=5)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+class _FakeLaunchctl:
+    """Stands in for subprocess.run in helpers.lifecycle: records each
+    command, and answers `launchctl print` as still loaded for the first
+    `loaded_for` calls, then as not found."""
+
+    def __init__(self, loaded_for: int, print_stderr: bytes = b'Could not find service "x" in domain for system'):
+        self.calls: list[list[str]] = []
+        self.loaded_for = loaded_for
+        self.print_stderr = print_stderr
+
+    def __call__(self, args, **kwargs):
+        self.calls.append(list(args))
+        if args[:2] == ["launchctl", "print"]:
+            if self.loaded_for > 0:
+                self.loaded_for -= 1
+                return subprocess.CompletedProcess(args, 0, b"", b"")
+            return subprocess.CompletedProcess(args, 113, b"", self.print_stderr)
+        return subprocess.CompletedProcess(args, 0, b"", b"")
+
+
+def _stub_lifecycle(monkeypatch, fake):
+    from helpers import lifecycle
+    monkeypatch.setattr(lifecycle.subprocess, "run", fake)
+    monkeypatch.setattr(lifecycle, "wait_e2e_daemon_serving", lambda timeout=30.0: None)
+    return lifecycle
+
+
+def test_restart_e2e_daemon_bootstraps_only_once_launchd_dropped_the_job(monkeypatch):
+    fake = _FakeLaunchctl(loaded_for=3)
+    lifecycle = _stub_lifecycle(monkeypatch, fake)
+    lifecycle.restart_e2e_daemon(timeout=5)
+    verbs = [c[2] if c[0] == "sudo" else c[1] for c in fake.calls]
+    assert verbs[0] == "bootout"
+    assert verbs[-1] == "bootstrap"
+    assert verbs[1:-1] == ["print"] * 4, "bootstrap waits until print reports the job gone"
+
+
+def test_restart_e2e_daemon_fails_when_launchd_keeps_the_job(monkeypatch):
+    fake = _FakeLaunchctl(loaded_for=1 << 30)
+    lifecycle = _stub_lifecycle(monkeypatch, fake)
+    with pytest.raises(AssertionError, match="launchd removed"):
+        lifecycle.restart_e2e_daemon(timeout=0.3)
+    assert not any("bootstrap" in c for c in fake.calls)
+
+
+def test_restart_e2e_daemon_fails_on_an_unexpected_print_error(monkeypatch):
+    fake = _FakeLaunchctl(loaded_for=0, print_stderr=b"Operation not permitted")
+    lifecycle = _stub_lifecycle(monkeypatch, fake)
+    with pytest.raises(AssertionError, match="Operation not permitted"):
+        lifecycle.restart_e2e_daemon(timeout=5)

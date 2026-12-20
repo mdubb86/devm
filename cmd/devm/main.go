@@ -3,20 +3,27 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
+	"log"
 	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/mdubb86/devm/internal/client"
+	"github.com/mdubb86/devm/internal/termsafe"
+	"github.com/mdubb86/devm/internal/wire"
 
 	"github.com/spf13/cobra"
 
 	"github.com/mdubb86/devm/internal/identity"
+	"github.com/mdubb86/devm/internal/installer"
 	"github.com/mdubb86/devm/internal/release"
-	"github.com/mdubb86/devm/internal/serviceapi"
 )
 
 // cfg is this binary's compiled-in daemon identity (prod vs. e2e),
-// loaded once at package init via the -X identity.Profile ldflag. It's
-// the CLI-side counterpart to the daemon's own identity.Load() call in
-// cmd/devm/service.go's RunService invocation — both must resolve to
-// the same profile for a CLI/daemon pair to agree on socket paths,
+// loaded once at package init via the -X identity.Profile ldflag. The
+// same value is handed to the installer's commands, so `devm serve`
+// runs the daemon on the identity this CLI talks to: socket paths,
 // TLD, pool range, etc.
 //
 // Some command handlers also load a per-project schema.Config from
@@ -93,7 +100,7 @@ var rootCmd = &cobra.Command{
 				cmd.Context(),
 				os.Stderr,
 				Version,
-				fetchLatestForCheck,
+				release.LatestVersion,
 				release.DefaultBrewLister(),
 			)
 		}
@@ -101,19 +108,35 @@ var rootCmd = &cobra.Command{
 }
 
 func main() {
-	if IsSoftnetInvocation(os.Args[0]) {
-		runSoftnetAndExit()
-	}
+	// A closed pipe on stdout or stderr fails the write instead of
+	// killing devm, for every command and the daemon devm serve runs.
+	signal.Ignore(syscall.SIGPIPE)
 
+	installer.RunSoftnetIfInvoked(cfg, os.Args[0])
+
+	rootCmd.AddCommand(installer.Commands(cfg, wire.Build{
+		Version: Version, Commit: Commit, Date: Date, Fingerprint: Fingerprint,
+		BinaryPath: release.SelfPath(),
+	})...)
+
+	// The CLI's log lines carry errors that relay the guest's text.
+	log.SetOutput(termsafe.Writer(os.Stderr))
 	if err := rootCmd.Execute(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		printError(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
+// printError prints a command's error. Errors relay text the guest
+// wrote (its stderr, a git message), so control and escape characters
+// are shown, not acted on.
+func printError(w io.Writer, err error) {
+	fmt.Fprintln(w, termsafe.String(err.Error()))
+}
+
 // requireDaemonInSync verifies the running daemon was built from the
 // same source as this CLI. Daemon-touching commands (shell, start,
-// exec, stop, reconcile, teardown, route local/vm, denials) call this
+// exec, stop, reconcile, teardown, denials) call this
 // at the top of their RunE to fail fast — the CLI/daemon share a Go
 // API surface that isn't versioned, so a mismatched pair can produce
 // silent corruption or confusing errors deep in a command.
@@ -127,22 +150,40 @@ func main() {
 //
 // On mismatch, returns an actionable error naming both binaries and
 // pointing at the recovery command. Commands that don't touch the
-// daemon (recipes, secret, skills, version) don't call this — they
-// work regardless of daemon state.
+// daemon (skills, version) don't call this — they work regardless of
+// daemon state.
 func requireDaemonInSync(ctx context.Context) error {
-	c := serviceapi.NewClient(cfg)
-	daemon, err := c.BuildInfo(ctx)
+	return daemonInSync(ctx, cfg)
+}
+
+// daemonInSync is requireDaemonInSync for ident's daemon.
+func daemonInSync(ctx context.Context, ident identity.Config) error {
+	daemon, err := client.New(ident).BuildInfo(ctx)
 	if err != nil {
 		return nil
 	}
+	return checkDaemonBuild(daemon)
+}
+
+// checkDaemonBuild returns *daemonOutOfSyncError when daemon was built
+// from other source than this CLI.
+func checkDaemonBuild(daemon wire.Build) error {
 	if daemon.Fingerprint == "" || Fingerprint == "" || daemon.Fingerprint == Fingerprint {
 		return nil
 	}
-	return fmt.Errorf(
+	return &daemonOutOfSyncError{daemon: daemon}
+}
+
+// daemonOutOfSyncError is a daemon built from other source than this
+// CLI: what it answers may not be what this CLI expects.
+type daemonOutOfSyncError struct{ daemon wire.Build }
+
+func (e *daemonOutOfSyncError) Error() string {
+	return fmt.Sprintf(
 		"devm daemon is out of sync with this CLI — API compatibility not guaranteed.\n"+
 			"  daemon: %s (fingerprint %s)\n"+
 			"  CLI:    %s (fingerprint %s)\n"+
 			"Recovery: `devm install`",
-		daemon.BinaryPath, daemon.Fingerprint, resolvedSelfPath(), Fingerprint,
+		e.daemon.BinaryPath, e.daemon.Fingerprint, release.SelfPath(), Fingerprint,
 	)
 }

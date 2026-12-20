@@ -18,6 +18,7 @@ pytestmark = pytest.mark.devm
 def test_status_resolves_project_from_subdir(workspace, devm):
     workspace.write_devmyaml()
 
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=180,

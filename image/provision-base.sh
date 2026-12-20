@@ -35,7 +35,7 @@ PATH=/usr/sbin:/sbin:$PATH resize2fs /dev/vda1
 # htop, …) fall back to dumb-mode.
 #
 # locales + en_US.UTF-8 generation: the host-forwarded LANG/LC_* env
-# (see internal/orchestrator/terminfo.go forwardEnv) needs a matching
+# (see cmd/devm/ssh_attach.go forwardEnv) needs a matching
 # generated locale in the guest. Debian's stock image only generates the
 # C locale, so setlocale(LANG=en_US.UTF-8) warns "cannot change locale …"
 # on every bash invocation. Generating the locale in the base image
@@ -107,15 +107,14 @@ systemctl mask ssh
 # RFC 5737 documentation range). Under ENFORCED policy, softnet
 # intercepts outbound UDP:123 by destination port and forwards to the
 # daemon's SNTP responder. Baked into the base image because the config
-# is static — no per-project or per-install variation. Previously
-# applied in cmd/devm/serviceapi/vm.go's /vm/apply-egress-enforcement
-# handler; moved here to avoid systemd's StartLimitBurst rate limit
-# under repeated warm attaches (see fix commit).
+# is static — no per-project or per-install variation — and because
+# applying it at attach time would hit systemd's StartLimitBurst rate
+# limit under repeated warm attaches.
 #
 # PollIntervalMaxSec caps the backoff so a Mac wake heals within ~64s.
 # Empty FallbackNTP prevents any accidental leak to the public pool
 # (the egress firewall would deny it anyway; silencing keeps logs clean).
-# See internal/serviceapi/vm.go: const interceptedEgressIP
+# See internal/host/vm.go: const interceptedEgressIP
 mkdir -p /etc/systemd/timesyncd.conf.d
 cat > /etc/systemd/timesyncd.conf.d/devm.conf <<'DEVM_TIMESYNCD'
 [Time]

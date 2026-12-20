@@ -41,6 +41,7 @@ def test_passthrough_is_mode_only(devm, workspace, sandbox_name):
     )
 
     try:
+        devm.approve()
         r = subprocess.run(
             [devm.path, "start"],
             cwd=str(workspace.path), capture_output=True, timeout=300,
@@ -108,8 +109,4 @@ def test_passthrough_is_mode_only(devm, workspace, sandbox_name):
         subprocess.run(
             [devm.path, "passthrough", "close"],
             cwd=str(workspace.path), capture_output=True, timeout=30,
-        )
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
         )

@@ -4,14 +4,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"time"
 )
 
 // handleStop implements POST /v1/stop?name=X. Sends SIGTERM to the
-// run's process group, waits up to gracefulStopTimeout, then SIGKILL.
-// Returns 204 on success, 404 when name is unknown.
+// run's process group, waits up to stopRunGrace, then SIGKILL.
+// Returns 204 on success, 404 when name is unknown, 500 with the
+// reason when the run could not be stopped (it stays registered).
 func handleStop(reg *runRegistry) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -28,7 +30,11 @@ func handleStop(reg *runRegistry) http.HandlerFunc {
 			http.Error(w, fmt.Sprintf("no active run named %q", name), http.StatusNotFound)
 			return
 		}
-		stopRun(r1)
+		if err := stopRun(r1); err != nil {
+			log.Printf("stop: error: %v", err)
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
@@ -36,7 +42,7 @@ func handleStop(reg *runRegistry) http.HandlerFunc {
 // runSummary is one row of GET /v1/runs. ExitCode is zero-valued
 // while the run is still live; Exited reports whether the row is
 // post-exit (so a zero code is distinguishable from "still running").
-// Orphan means the row was rediscovered after a gdevm serve restart
+// Orphan means the row was rediscovered after a devm serve restart
 // — we're not the parent, so ExitCode of an exited orphan is -1
 // ("unknown") rather than the real exit status.
 type runSummary struct {
@@ -62,8 +68,8 @@ func handleListRuns(reg *runRegistry) http.HandlerFunc {
 		for _, r1 := range runs {
 			s := runSummary{
 				Name:      r1.name,
-				Pid:       leaderPid(r1),
-				Pgid:      r1.pgid,
+				Pid:       r1.leader.PID(),
+				Pgid:      r1.leader.PID(),
 				StartedAt: r1.startedAt,
 				Detach:    r1.detach,
 				Orphan:    isOrphan(r1),

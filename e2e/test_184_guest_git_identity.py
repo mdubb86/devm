@@ -49,42 +49,38 @@ def test_guest_git_identity_mirrored(devm, workspace):
         network={"allow": ["deb.debian.org", "security.debian.org"]},
     )
 
-    try:
-        r = subprocess.run(
-            [devm.path, "start"], cwd=str(workspace.path),
-            capture_output=True, timeout=180,
-        )
-        assert r.returncode == 0, f"devm start failed:\n{r.stderr.decode()}"
+    devm.approve()
+    r = subprocess.run(
+        [devm.path, "start"], cwd=str(workspace.path),
+        capture_output=True, timeout=180,
+    )
+    assert r.returncode == 0, f"devm start failed:\n{r.stderr.decode()}"
 
-        name = subprocess.run(
-            [devm.path, "exec", "--", "git", "config", "user.name"],
-            cwd=str(workspace.path), capture_output=True, timeout=30,
-        ).stdout.decode().strip()
-        assert name == _TEST_NAME, f"guest user.name mismatch: got {name!r}, want {_TEST_NAME!r}"
+    name = subprocess.run(
+        [devm.path, "exec", "--", "git", "config", "user.name"],
+        cwd=str(workspace.path), capture_output=True, timeout=30,
+    ).stdout.decode().strip()
+    assert name == _TEST_NAME, f"guest user.name mismatch: got {name!r}, want {_TEST_NAME!r}"
 
-        email = subprocess.run(
-            [devm.path, "exec", "--", "git", "config", "user.email"],
-            cwd=str(workspace.path), capture_output=True, timeout=30,
-        ).stdout.decode().strip()
-        assert email == _TEST_EMAIL, f"guest user.email mismatch: got {email!r}, want {_TEST_EMAIL!r}"
+    email = subprocess.run(
+        [devm.path, "exec", "--", "git", "config", "user.email"],
+        cwd=str(workspace.path), capture_output=True, timeout=30,
+    ).stdout.decode().strip()
+    assert email == _TEST_EMAIL, f"guest user.email mismatch: got {email!r}, want {_TEST_EMAIL!r}"
 
-        # End-to-end proof: a commit inside the guest's hydrated primary
-        # workspace succeeds with no TTY and no identity prompt -- the
-        # actual gap this closes (pre-fix: git commit fails/prompts on a
-        # fresh guest with no [user] block).
-        commit = subprocess.run(
-            [devm.path, "exec", "--", "git", "commit", "--allow-empty", "-m", "e2e identity check"],
-            cwd=str(workspace.path), capture_output=True, timeout=30,
-        )
-        combined = (commit.stdout + commit.stderr).decode(errors="replace")
-        assert commit.returncode == 0, (
-            f"guest git commit failed -- identity mirroring did not take effect:\n{combined}"
-        )
-        assert "Please tell me who you are" not in combined, (
-            f"guest git still prompted for identity:\n{combined}"
-        )
-    finally:
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
+    # End-to-end proof: a commit in a fresh guest repo succeeds with no
+    # TTY and no identity prompt -- the actual gap this closes (pre-fix:
+    # git commit fails/prompts on a fresh guest with no [user] block).
+    # The project has no repo (no_repo=True), so the test makes one.
+    commit = subprocess.run(
+        [devm.path, "exec", "--", "bash", "-c",
+         'cd "$(mktemp -d)" && git init -q && git commit --allow-empty -m "e2e identity check"'],
+        cwd=str(workspace.path), capture_output=True, timeout=30,
+    )
+    combined = (commit.stdout + commit.stderr).decode(errors="replace")
+    assert commit.returncode == 0, (
+        f"guest git commit failed -- identity mirroring did not take effect:\n{combined}"
+    )
+    assert "Please tell me who you are" not in combined, (
+        f"guest git still prompted for identity:\n{combined}"
+    )

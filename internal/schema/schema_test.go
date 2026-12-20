@@ -163,7 +163,7 @@ func TestConfigValidatesPortRange(t *testing.T) {
 
 // TestConfigRejectsServiceOnPort22 pins the reserved-port check: port
 // 22 is always exposed by devm's SSH tunnel via computeExposeMap
-// (internal/serviceapi/expose.go), so a service also claiming it would
+// (internal/host/expose.go), so a service also claiming it would
 // silently lose or win the ingress key in softnet's HostPort-keyed map.
 func TestConfigRejectsServiceOnPort22(t *testing.T) {
 	cfg := Config{
@@ -177,7 +177,7 @@ func TestConfigRejectsServiceOnPort22(t *testing.T) {
 }
 
 func TestConfigRejectsServiceNamesInReservedNamespaces(t *testing.T) {
-	for _, name := range []string{"devm-cron-x", "devm-snapshot-x", "devm-enforce", "gdevm-serve"} {
+	for _, name := range []string{"devm-cron-x", "devm-snapshot-x", "devm-enforce", "devm-serve", "gdevm-serve"} {
 		t.Run(name, func(t *testing.T) {
 			cfg := Config{
 				Project:  Project{Name: "p"},
@@ -1311,16 +1311,17 @@ func TestValidateLabels_Collision(t *testing.T) {
 	})
 }
 
-// ---------- IsValidLabel + SanitizeDerivedLabel ----------
+// ---------- label grammar + SanitizeDerivedLabel ----------
 
-func TestIsValidLabel(t *testing.T) {
+func TestValidateLabels_MutagenNameGrammar(t *testing.T) {
 	for _, tc := range []struct {
 		label string
 		want  bool
 	}{
 		{"claude", true},
 		{"foo-bar", true},
-		{"foo_bar", true},
+		{"foo_bar", false},
+		{"foo-", false},
 		{"a1", true},
 		{"1a", true},
 		{"", false},
@@ -1330,9 +1331,13 @@ func TestIsValidLabel(t *testing.T) {
 		{"foo.bar", false},
 		{"foo bar", false},
 		{"foo/bar", false},
+		{strings.Repeat("a", 63), true},
+		{strings.Repeat("a", 64), false},
 	} {
 		t.Run(tc.label, func(t *testing.T) {
-			assert.Equal(t, tc.want, IsValidLabel(tc.label))
+			label := tc.label
+			c := Config{Volumes: map[string]Volume{"v": {Path: "/home/devm/v", Label: &label}}}
+			assert.Equal(t, tc.want, c.validateLabels("") == nil)
 		})
 	}
 }
@@ -1411,14 +1416,13 @@ func TestValidateLabels_DotClaudePathSanitizesToValid(t *testing.T) {
 	assert.NoError(t, c.validateLabels(""))
 }
 
-// ---------- validateProjectIDReserved ----------
+// ---------- Project.Validate reserved names ----------
 
 func TestValidateProjectID_ReservedNames(t *testing.T) {
-	reserved := []string{"bin", "state", "iron-proxy", "mutagen", "ssh", "secrets", "ca", "softnet-bin", "volumes"}
+	reserved := []string{"bin", "state", "iron-proxy", "mutagen", "ssh", "secrets", "ca", "softnet-bin", "volumes", "recipes"}
 	for _, name := range reserved {
 		t.Run(name, func(t *testing.T) {
-			c := Config{Project: Project{Name: name}}
-			err := c.validateProjectIDReserved()
+			err := Project{Name: name}.Validate()
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), name)
 		})
@@ -1427,8 +1431,19 @@ func TestValidateProjectID_ReservedNames(t *testing.T) {
 	unrelated := []string{"shelfmates", "buzztrack", "my-app"}
 	for _, name := range unrelated {
 		t.Run(name, func(t *testing.T) {
-			c := Config{Project: Project{Name: name}}
-			assert.NoError(t, c.validateProjectIDReserved())
+			assert.NoError(t, Project{Name: name}.Validate())
+		})
+	}
+}
+
+// A project name is a mutagen label value and part of every session
+// name, so a name mutagen refuses as either fails validation.
+func TestValidateProjectID_MustBeAMutagenName(t *testing.T) {
+	for _, name := range []string{"web-", "my_app", "my.app", strings.Repeat("a", 64)} {
+		t.Run(name, func(t *testing.T) {
+			err := Project{Name: name}.Validate()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), name)
 		})
 	}
 }
@@ -1600,4 +1615,60 @@ func TestValidatePeerServices_Shape(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestValidateLabels_ReservedStoreNames pins that no mirror label —
+// explicit or derived, in any case — can name a daemon-owned store in
+// the project's runtime directory, where it would sync guest files
+// into that store.
+func TestValidateLabels_ReservedStoreNames(t *testing.T) {
+	for name, c := range map[string]Config{
+		"derived volume approved-snapshot": {Volumes: map[string]Volume{"cache": {Path: "/home/devm/approved-snapshot"}}},
+		"derived volume snapshots":         {Volumes: map[string]Volume{"lib": {Path: "/var/lib/snapshots"}}},
+		"explicit volume label":            {Volumes: map[string]Volume{"v": {Path: "/x", Label: strPtr("snapshots")}}},
+		"explicit label other case":        {Volumes: map[string]Volume{"v": {Path: "/x", Label: strPtr("Approved-Snapshot")}}},
+		"repo derived":                     {Repos: map[string]RepoConfig{"r": {URL: strPtr("git@github.com:me/snapshots.git")}}},
+	} {
+		err := c.validateLabels("")
+		require.Error(t, err, name)
+		assert.Contains(t, err.Error(), "reserved", name)
+	}
+	cwd := Config{Repos: map[string]RepoConfig{"main": {}}}
+	err := cwd.validateLabels("/Users/me/approved-snapshot")
+	require.Error(t, err, "a primary repo whose checkout is named like a store")
+	assert.Contains(t, err.Error(), "reserved")
+}
+
+// TestValidateLabels_ReservesTheConfigSessionLabel pins that no mirror
+// label, explicit or derived, in any case, is the config session's
+// label: the two would share a session name and a session config file.
+func TestValidateLabels_ReservesTheConfigSessionLabel(t *testing.T) {
+	for name, c := range map[string]Config{
+		"derived volume":            {Volumes: map[string]Volume{"cfg": {Path: "/var/lib/config-sync"}}},
+		"explicit volume label":     {Volumes: map[string]Volume{"v": {Path: "/x", Label: strPtr("config-sync")}}},
+		"explicit label other case": {Volumes: map[string]Volume{"v": {Path: "/x", Label: strPtr("Config-Sync")}}},
+		"repo derived":              {Repos: map[string]RepoConfig{"r": {URL: strPtr("git@github.com:me/config-sync.git")}}},
+	} {
+		err := c.validateLabels("")
+		require.Error(t, err, name)
+		assert.Contains(t, err.Error(), "reserved", name)
+		assert.Contains(t, err.Error(), "config", name)
+	}
+	cwd := Config{Repos: map[string]RepoConfig{"main": {}}}
+	err := cwd.validateLabels("/Users/me/config-sync")
+	require.Error(t, err, "a primary repo whose checkout is named config-sync")
+	assert.Contains(t, err.Error(), "reserved")
+}
+
+// TestValidateLabels_CaseInsensitiveCollision pins that two labels that
+// differ only in case collide: the Mac's default filesystem stores them
+// in one directory.
+func TestValidateLabels_CaseInsensitiveCollision(t *testing.T) {
+	c := Config{Volumes: map[string]Volume{
+		"a": {Path: "/x", Label: strPtr("App")},
+		"b": {Path: "/y", Label: strPtr("app")},
+	}}
+	err := c.validateLabels("")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "both resolve to it")
 }

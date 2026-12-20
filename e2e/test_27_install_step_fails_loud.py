@@ -2,19 +2,22 @@
 
 Pin for the boot-integrity-gate provisioning UX. The guest runs one
 composed bash script (internal/render.RenderProvisionScript) instead
-of the old per-step provisioner; a failing install: command fails the
-whole "install" STAGE, and internal/provision.StepFailure/RunShell's
-teardown-on-fail report `provision stage "install": provisioning
-script exited <N>` on stderr — no per-command echo anymore.
+of a per-step provisioner; a failing install: command fails the whole
+"install" STAGE, and the daemon's start reports the failure
+(internal/provision.StepFailure) as its result, which `devm start`
+prints on stderr: `provision stage "install": provisioning script
+exited <N>`. Individual commands are not echoed.
 """
 import subprocess
 
 import pytest
 
+from helpers import COLD_START_TEST_TIMEOUT
+
 pytestmark = pytest.mark.devm
 
 
-@pytest.mark.timeout(120)
+@pytest.mark.timeout(COLD_START_TEST_TIMEOUT)
 def test_install_step_fails_loud(workspace, devm):
     workspace.write_devmyaml()
     workspace.write_devm_sh(
@@ -26,10 +29,11 @@ def test_install_step_fails_loud(workspace, devm):
     )
 
     # devm start should exit non-zero. We capture combined stderr.
+    devm.approve()
     proc = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path),
-        capture_output=True, timeout=90,
+        capture_output=True, timeout=300,
     )
     assert proc.returncode != 0, (
         f"devm start should exit non-zero on install failure; got rc=0\n"

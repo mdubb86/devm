@@ -19,12 +19,10 @@ exist — see .superpowers/sdd/task-7-report.md for the full list):
     than requesting the singular fixtures, which are scoped to one
     project per test.
   - `devm status --all --json` carries no `project_ip` field
-    (internal/serviceapi/statusall.go's ProjectStatus only has
-    name/vm_running/proxy) — this reads the daemon's persisted
-    StateSnapshot file directly instead, the same on-disk source
-    AdoptIronProxies itself reads back on daemon restart
-    (internal/serviceapi/state.go's `ProjectIP` field,
-    json:"project_ip").
+    (`wire.ProjectStatus` in internal/wire/status.go has none) — this
+    reads the operator's address book (helpers.pool.book_address)
+    instead, the one place an address
+    persists.
   - Reachability is asserted by dialing each project's ProjectIP
     directly rather than resolving the `.test` hostname first, so the
     core assertion doesn't depend on DNS at all. A DNS check is still
@@ -43,7 +41,6 @@ exists — not that the guest's `nc -l` has bound the port yet.
 """
 from __future__ import annotations
 
-import json
 import secrets
 import shutil
 import socket
@@ -57,39 +54,27 @@ import pytest
 from helpers import Devm, Workspace, registry
 from helpers.direct import dig_a, dns_addr, tcp_read_banner, wait_reachable
 from helpers.exec_retry import devm_exec_with_retry
+from helpers.pool import book_address
+from helpers.project_teardown import (
+    ProjectTeardownError,
+    register_project,
+    teardown_project,
+)
+from helpers.slot import POOL_IPS
 
 pytestmark = pytest.mark.devm
 
 DIRECT_PORT = 5432
 
 
-def _runtime_dir() -> Path:
-    return Path.home() / "Library" / "Application Support" / "devm-e2e"
-
-
-def _project_ip(project_id: str) -> str | None:
-    """Read ProjectIP from the daemon's persisted StateSnapshot for
-    project_id — the same on-disk field (json:"project_ip") that
-    AdoptIronProxies reads back on daemon restart
-    (internal/serviceapi/state.go). There is no CLI/HTTP-facing surface
-    for this value today (see module docstring)."""
-    p = _runtime_dir() / "state" / f"{project_id}.json"
-    if not p.exists():
-        return None
-    try:
-        return json.loads(p.read_text()).get("project_ip") or None
-    except (OSError, ValueError):
-        return None
-
-
 def _pool_alias_available() -> bool:
-    """True iff 127.42.0.21 (first member of the e2e pool) is bindable —
+    """True iff the e2e pool's first address is bindable —
     i.e. the devm-e2e-helper's lo0-alias provisioning (`just
     e2e-bootstrap`) has run since the last reboot. EADDRNOTAVAIL(49)
     means the alias is absent."""
     try:
         with socket.socket() as s:
-            s.bind(("127.42.0.21", 0))
+            s.bind((POOL_IPS[0], 0))
         return True
     except OSError as e:
         if e.errno == 49:
@@ -101,6 +86,7 @@ def _mk_project(devm_path: str, label: str) -> tuple[Workspace, Devm]:
     name = f"e2e-ipconc-{label}-{secrets.token_hex(3)}"
     path = Path(tempfile.mkdtemp(prefix=f"devm-e2e-{name}-")).resolve()
     registry.append("workspace", str(path))
+    register_project(name)
     ws = Workspace(path, slug=name, vm_name=name)
     hostname = f"echo.{name}.e2e.test"
     ws.write_devmyaml(
@@ -114,17 +100,25 @@ def _mk_project(devm_path: str, label: str) -> tuple[Workspace, Devm]:
     return ws, d
 
 
-def _teardown_project(ws: Workspace, d: Devm) -> None:
-    subprocess.run(
-        [d.path, "exec", "docker", "rm", "-f", "echo"],
-        cwd=str(ws.path), capture_output=True, timeout=30,
-    )
-    subprocess.run(
-        [d.path, "teardown", "--yes"],
-        cwd=str(ws.path), capture_output=True, timeout=60,
-    )
-    shutil.rmtree(ws.path, ignore_errors=True)
-    registry.remove("workspace", str(ws.path))
+def _teardown_project(ws: Workspace, d: Devm) -> str | None:
+    """Tear down a project no fixture owns. Returns a failure message
+    instead of raising, so the caller can tear down every project
+    before failing."""
+    try:
+        r = teardown_project(d.path, ws.path, ws.slug, timeout=60)
+    except subprocess.TimeoutExpired:
+        return f"teardown of {ws.slug} timed out after 60s"
+    except ProjectTeardownError as e:
+        return str(e)
+    finally:
+        shutil.rmtree(ws.path, ignore_errors=True)
+        registry.remove("workspace", str(ws.path))
+    if r.returncode != 0:
+        return (
+            f"teardown of {ws.slug} exited {r.returncode}:\n"
+            f"stdout:\n{r.stdout}\nstderr:\n{r.stderr}"
+        )
+    return None
 
 
 @pytest.mark.slow
@@ -142,6 +136,7 @@ def test_per_project_ip_concurrent_isolation(devm_path):
     try:
         for ws, d in ((a, devm_a), (b, devm_b)):
             # `devm shell` is warm-attach-only; cold-start via `devm start`.
+            d.approve()
             r = subprocess.run(
                 [d.path, "start"],
                 cwd=str(ws.path), capture_output=True, timeout=480,
@@ -150,8 +145,8 @@ def test_per_project_ip_concurrent_isolation(devm_path):
                 f"cold-start for {ws.slug} failed:\nstderr={r.stderr.decode()!r}"
             )
 
-        ip_a = _project_ip(a.slug)
-        ip_b = _project_ip(b.slug)
+        ip_a = book_address(a.slug)
+        ip_b = book_address(b.slug)
         assert ip_a and ip_a.startswith("127.42.0."), f"bad ProjectIP for A: {ip_a!r}"
         assert ip_b and ip_b.startswith("127.42.0."), f"bad ProjectIP for B: {ip_b!r}"
         assert ip_a != ip_b, (
@@ -207,5 +202,9 @@ def test_per_project_ip_concurrent_isolation(devm_path):
                 f"DNS for {hostname!r} should answer {ip!r}; got {answer!r}"
             )
     finally:
-        _teardown_project(a, devm_a)
-        _teardown_project(b, devm_b)
+        errors = [
+            e for e in (_teardown_project(a, devm_a), _teardown_project(b, devm_b))
+            if e is not None
+        ]
+        if errors:
+            pytest.fail("\n\n".join(errors))

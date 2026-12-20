@@ -1,60 +1,45 @@
-"""03: devm stop brings a running sandbox to 'stopped' via the interactive prompt.
+"""03: devm stop brings a running sandbox to 'stopped' and keeps its disk.
 
-devm shell on a fresh project cold-creates a sandbox. The user exits
-the shell (anchor stays alive). The user then runs `devm stop` and
-answers the confirmation prompt. The sandbox reaches 'stopped' and the
-attached shell dies.
-
-The --yes path (skip the prompt) is pinned in test_52, whose stop step
-already exercises `devm.stop(yes=True)` and checks the running->stopped
-transition en route to its restart assertion — no need for a second
-boot here just to re-prove --yes skips the prompt.
+devm shell attaches to the cold-started sandbox. The user runs
+`devm stop` from another terminal; it does not prompt. The sandbox
+reaches 'stopped', the attached shell dies, and the VM is still listed
+by tart (stopped, not deleted).
 
 What this pins:
-  - Interactive path: `devm stop` prompts; answering 'y' completes the stop.
+  - `devm stop` runs without a confirmation prompt, exits 0 and says
+    "Stopped VM <name>. Disk preserved."
   - The user shell dies when the sandbox stops.
-  - sandbox transitions from 'running' to 'stopped'.
+  - The sandbox transitions from 'running' to 'stopped', not 'absent'.
 
 What it doesn't cover (tested elsewhere):
-  - --yes path (skips prompt) -> test_52.
+  - Guest files surviving stop + start -> test_52.
   - Teardown semantics (sandbox REMOVED, not just stopped) -> test_05.
-  - Non-tty stop flow -> not yet pinned (gap candidate).
 """
 from __future__ import annotations
 
-import re
-import time
-
-import pexpect
 import pytest
 
-from helpers import Shell
+from helpers import COLD_START_TEST_TIMEOUT, Shell
 
 pytestmark = pytest.mark.devm
 
 
-@pytest.mark.timeout(90)
+@pytest.mark.timeout(COLD_START_TEST_TIMEOUT)
 def test_stop(workspace, devm, tart_sandbox):
+    assert tart_sandbox.state() == "running"
+
     with Shell(devm, cwd=str(workspace.path)) as sh:
         sh.expect_prompt(timeout=60)
 
-        # Spawn `devm stop` in a separate pexpect process to answer y.
-        stop = pexpect.spawn(devm.path, ["stop"], cwd=str(workspace.path),
-                             encoding="utf-8", timeout=30, dimensions=(40, 200))
-        stop.expect(
-            re.escape(f"Stop VM {tart_sandbox.name}?") + r".*\[y/N\]:\s*",
-            timeout=30,
-        )
-        stop.sendline("y")
-        stop.expect(pexpect.EOF, timeout=30)
-        stop.close(force=True)
+        r = devm.stop(timeout=60)
+        out = r.stdout.decode() + r.stderr.decode()
+        assert f"Stopped VM {tart_sandbox.name}. Disk preserved." in out, out
 
         # The user shell must die when the sandbox stops.
         sh.expect_eof(timeout=30)
 
-    deadline = time.monotonic() + 15
-    while time.monotonic() < deadline:
-        if tart_sandbox.state() == "stopped":
-            return
-        time.sleep(0.5)
-    pytest.fail("sandbox never reached stopped")
+    state = tart_sandbox.wait_state("stopped", timeout=15)
+    assert state == "stopped", (
+        f"sandbox {tart_sandbox.name} should be stopped with its disk kept; "
+        f"tart reports {state!r}"
+    )

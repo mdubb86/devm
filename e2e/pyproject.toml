@@ -14,19 +14,19 @@ dependencies = [
 ]
 
 [tool.pytest.ini_options]
-# Concurrency (-n) is controlled by scripts/run.sh's two-phase invocation:
-# the parallel phase enables xdist for non-pty tests, the serial phase
-# explicitly disables xdist (`-p no:xdist`) for pty tests. Leaving -n
-# here would conflict with -p no:xdist in the serial phase.
+# scripts/run.sh runs pytest in one process (`-p no:xdist`): the e2e
+# tests share one host daemon and its VMs.
 addopts = "--durations=20 -ra -v"
 timeout = 120
 testpaths = ["."]
 python_files = "test_*.py"
 markers = [
     "devm: drives `devm` as the system under test (test_NN_*.py)",
-    "contract: declarative upstream invariant devm depends on; if red, tart or iron-proxy broke something we use (test_tart_contract_NN_*.py, test_iron_contract_NN_*.py)",
-    "recipe: exercises one of devm's recipes end-to-end (installs the tool, runs a real workload, asserts the recipe's promised behavior). Slow — each recipe install is 5+ min. Requires network access. Kept separate from the devm marker so `just e2e-devm` stays fast and hermetic.",
-    "install: exercises devm's own install lifecycle — `devm install`, `devm uninstall`, `devm service restart`, and iron-proxy adoption across daemon restart. Mutates global system state (LaunchDaemon plist, /etc/resolver/e2e.test, system CA, tart devm-e2e-base image). Must run single-process (concurrent invocations step on each other) and fires macOS Touch ID prompts for sudo. Semantic pair of the `devm` marker: `install` = installing devm itself; `devm` = using it. Run via `just e2e-install`; auto-applied by conftest to tests that invoke `devm install|uninstall` or `service restart`.",
+    "contract: upstream behaviour devm relies on: tart, iron-proxy, mutagen, macOS, OpenSSH, the Debian image",
+    "contract_system: contract pin that changes macOS system state — keychain, /etc/resolver, launchd, socket ownership — and needs sudo. Run via `just e2e-contract-system`; `just e2e-contract` leaves these out. run.sh sweeps their leftovers (e2e/scripts/sweep.sh: purge_contract_system_leftovers) before and after every run.",
+    "recipe: exercises one of devm's recipes end-to-end (installs the tool, runs a real workload, asserts the recipe's promised behavior). Slow — each recipe install is 5+ min. Requires network access. Kept separate from the devm marker so `just e2e` stays fast and hermetic. Run via `just e2e-recipe`.",
+    "install: exercises devm's own install lifecycle — `devm install`, `devm uninstall`, `devm service restart`, and iron-proxy adoption across daemon restart. Mutates global system state (LaunchDaemon plist, /etc/resolver/e2e.test, system CA, tart devm-e2e-base image). Fires macOS Touch ID prompts for sudo. Semantic pair of the `devm` marker: `install` = installing devm itself; `devm` = using it. Run via `just e2e-install`; auto-applied by conftest to tests that invoke `devm install|uninstall` or `service restart`.",
+    "installs_daemon: the test installs and uninstalls the e2e daemon itself, so it runs without the bootstrapped daemon the other devm tests require (conftest's _daemon_matches_devm_bin skips it). It ends with the daemon uninstalled, so it sorts after every other install-marker test.",
+    "selftest: offline tests of the e2e harness itself (helpers, the run lock, the leftover sweep, the sudo wrapper) over stubs and temp paths: no devm, no VM, no sudo, no real system state. macOS only (BSD lockf and ps). Run via `just e2e-selftest`.",
     "slow: test involves a long-running operation (e.g. Tart image build); excluded from fast CI passes",
-    "pty: uses helpers.Shell (pexpect + pty.forkpty). Must NOT run under pytest-xdist workers — those workers have a background RPC thread, and forkpty in a multi-threaded process races on lock inheritance. run.sh selects these into a single-process pass.",
 ]

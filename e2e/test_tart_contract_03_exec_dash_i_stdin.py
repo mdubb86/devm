@@ -1,8 +1,16 @@
 """Pin: `tart exec -i NAME bash -s` reads stdin; without `-i`, it doesn't.
 
-The provisioner pipes provision-base.sh via `tart exec -i sudo bash -s
-< script`. If `-i` ever stops forwarding stdin, the provisioner breaks
-silently (bash starts with no script to read).
+The daemon's guest commands rely on both halves. With stdin, they pass
+`-i` and stream it to the guest command: the guest exec
+(internal/sandbox/tart/guestexec.go, which adds `-i` exactly when a
+command has stdin), `Tart.ExecStdin` and `Tart.ExecBinary` (internal/
+sandbox/tart/tart.go), the image builder's
+`tart exec -i sudo bash -s < provision-base.sh` (internal/image/
+builder.go tartExecStdin) and tart-mutagen-ssh's agent transport.
+Without stdin, the guest exec leaves `-i` out and counts on the command
+getting none, so it never waits on the daemon's stdin. If `-i` ever
+stops forwarding stdin, those break silently (bash starts with no
+script to read).
 """
 import subprocess
 

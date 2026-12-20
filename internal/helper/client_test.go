@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/mdubb86/devm/internal/identity"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -224,4 +225,73 @@ func TestBindTCPViaSock_HelperErrorSurfaces(t *testing.T) {
 	_, err = bindTCPViaSock(sock, "10.0.0.1", 80)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "not in devm pool")
+}
+
+// replyingHelper is a helper socket that reads one request and answers
+// with reply, passing no FD.
+func replyingHelper(t *testing.T, reply string) string {
+	t.Helper()
+	sock := filepath.Join(shortTempDir(t), "helper.sock")
+	ln, err := net.Listen("unix", sock)
+	require.NoError(t, err)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = bufio.NewReader(conn).ReadBytes('\n')
+		_, _ = conn.Write([]byte(reply))
+	}()
+	t.Cleanup(func() {
+		ln.Close()
+		os.Remove(sock)
+	})
+	return sock
+}
+
+func TestTCPInUse_AddressHeldIsInUse(t *testing.T) {
+	c := &Client{socketPath: replyingHelper(t, `{"ok":false,"error":"bind 127.42.0.21:22: address already in use","in_use":true}`)}
+	inUse, err := c.TCPInUse("127.42.0.21", 22)
+	require.NoError(t, err)
+	assert.True(t, inUse)
+}
+
+func TestTCPInUse_BindSucceedsIsFree(t *testing.T) {
+	c := &Client{socketPath: mockHelper(t)}
+	inUse, err := c.TCPInUse("127.42.0.21", 22)
+	require.NoError(t, err)
+	assert.False(t, inUse)
+}
+
+// Any other failure is an error, never a free address.
+func TestTCPInUse_OtherFailureIsAnError(t *testing.T) {
+	c := &Client{socketPath: replyingHelper(t, `{"ok":false,"error":"bind 127.42.0.21:22: permission denied"}`)}
+	_, err := c.TCPInUse("127.42.0.21", 22)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "permission denied")
+
+	c = &Client{socketPath: filepath.Join(shortTempDir(t), "absent.sock")}
+	_, err = c.TCPInUse("127.42.0.21", 22)
+	require.Error(t, err)
+}
+
+// A unit test that reaches an installed root helper fails before
+// anything is dialed.
+func TestBindTCP_RefusesTheInstalledHelpersInTests(t *testing.T) {
+	for _, cfg := range []identity.Config{identity.Prod, identity.E2E} {
+		assert.PanicsWithValue(t,
+			"helper: a unit test dialed the installed root helper at "+cfg.HelperSocketPath+"; point cfg.HelperSocketPath at a mock helper or stub the caller",
+			func() { _, _ = NewClient(cfg).BindTCP("127.42.0.21", 22) })
+	}
+}
+
+// BindTCP's in-use error reads as the helper's message, once, and is
+// syscall.EADDRINUSE.
+func TestBindTCP_InUseErrorReadsOnce(t *testing.T) {
+	sock := replyingHelper(t, `{"ok":false,"error":"bind 127.42.0.21:22: address already in use","in_use":true}`)
+	_, err := bindTCPViaSock(sock, "127.42.0.21", 22)
+	require.Error(t, err)
+	assert.Equal(t, "helper: bind 127.42.0.21:22: address already in use", err.Error())
+	assert.ErrorIs(t, err, syscall.EADDRINUSE)
 }

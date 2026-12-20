@@ -33,20 +33,15 @@ def test_repo_url_derived_from_origin(devm, workspace):
     # No `repo.url:` -> devm must derive it from `origin`.
     workspace.write_devmyaml(repo={"secret": "e2e_default"})
 
-    try:
-        r = subprocess.run(
-            [devm.path, "start"], cwd=str(workspace.path),
-            capture_output=True, timeout=180,
-        )
-        assert r.returncode == 0, (
-            f"derived-URL cold-start failed:\n{r.stderr.decode()}"
-        )
-        assert (workspace.volume_path() / "README.md").exists()
-    finally:
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
+    devm.approve()
+    r = subprocess.run(
+        [devm.path, "start"], cwd=str(workspace.path),
+        capture_output=True, timeout=180,
+    )
+    assert r.returncode == 0, (
+        f"derived-URL cold-start failed:\n{r.stderr.decode()}"
+    )
+    assert (workspace.volume_path() / "README.md").exists()
 
 
 @pytest.mark.timeout(300)
@@ -57,19 +52,14 @@ def test_repo_url_explicit_overrides_origin(devm, workspace):
     # Explicit repo.url: must win over the (bogus) origin remote.
     workspace.write_devmyaml(repo={"url": real_url, "secret": "e2e_default"})
 
-    try:
-        r = subprocess.run(
-            [devm.path, "start"], cwd=str(workspace.path),
-            capture_output=True, timeout=180,
-        )
-        assert r.returncode == 0, (
-            f"explicit repo.url cold-start failed (may indicate devm "
-            f"derived from origin instead of using the explicit URL):\n"
-            f"{r.stderr.decode()}"
-        )
-        assert (workspace.volume_path() / "README.md").exists()
-    finally:
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
+    devm.approve()
+    r = subprocess.run(
+        [devm.path, "start"], cwd=str(workspace.path),
+        capture_output=True, timeout=180,
+    )
+    assert r.returncode == 0, (
+        f"explicit repo.url cold-start failed (may indicate devm "
+        f"derived from origin instead of using the explicit URL):\n"
+        f"{r.stderr.decode()}"
+    )
+    assert (workspace.volume_path() / "README.md").exists()

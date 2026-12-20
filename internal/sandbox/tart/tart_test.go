@@ -5,8 +5,8 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -86,18 +86,12 @@ func TestTart_Run_ConstructsCorrectArgv(t *testing.T) {
 	tr := New()
 	cmd, err := tr.Run(context.Background(), "myvm", RunOpts{
 		NoGraphics: true,
-		DirMounts: []DirMount{
-			{Name: "workspace", HostPath: "/Users/me/proj", Tag: "ws"},
-			{Name: "secrets", HostPath: "/Users/me/.config", ReadOnly: true},
-		},
 	})
 	require.NoError(t, err)
 	// We don't actually run the cmd here — just check the args.
 	args := cmd.Args[1:] // [0] is the binary path
 	assert.Contains(t, args, "run")
 	assert.Contains(t, args, "--no-graphics")
-	assert.Contains(t, args, "--dir=workspace:/Users/me/proj:tag=ws")
-	assert.Contains(t, args, "--dir=secrets:/Users/me/.config:ro")
 	assert.Contains(t, args, "myvm")
 }
 
@@ -130,27 +124,6 @@ func TestRunEmitsNetSoftnet(t *testing.T) {
 	if cmd.Args[len(cmd.Args)-1] != "vm" {
 		t.Fatalf("name must be last positional arg, got %v", cmd.Args)
 	}
-}
-
-func TestExecStream_StreamsLinesAndExit(t *testing.T) {
-	dir := t.TempDir()
-	fake := filepath.Join(dir, "tart")
-	require.NoError(t, os.WriteFile(fake,
-		[]byte("#!/bin/bash\necho out1\necho err1 >&2\necho out2\nexit 3\n"), 0o755))
-	tr := &Tart{Path: fake}
-	var mu sync.Mutex
-	var got []string
-	code, err := tr.ExecStream(context.Background(), "vm", nil,
-		[]string{"true"}, func(stream, line string) {
-			mu.Lock()
-			defer mu.Unlock()
-			got = append(got, stream+":"+line)
-		})
-	require.NoError(t, err)
-	require.Equal(t, 3, code)
-	require.Contains(t, got, "stdout:out1")
-	require.Contains(t, got, "stderr:err1")
-	require.Contains(t, got, "stdout:out2")
 }
 
 func TestExecBinary_StreamsRawBytesAndExit(t *testing.T) {
@@ -232,4 +205,65 @@ func TestTart_SetCPU_PropagatesError(t *testing.T) {
 	tr := New()
 	err := tr.SetCPU(context.Background(), "missing", 6)
 	require.Error(t, err)
+}
+
+// A guest that writes past the stdout limit fails the exec with an
+// *OutputLimitError naming stdout, and the host keeps no more than the
+// limit.
+func TestTart_ExecStdinWithStdoutLimit_FailsPastTheStdoutLimit(t *testing.T) {
+	writeFakeTart(t, t.TempDir(), `head -c 100000 /dev/zero`)
+	r := New().ExecStdinWithStdoutLimit(context.Background(), "foo", strings.NewReader(""), []string{"x"}, 1024)
+	var over *OutputLimitError
+	require.ErrorAs(t, r.Err, &over)
+	assert.Equal(t, "stdout", over.Stream)
+	assert.Equal(t, int64(1024), over.Limit)
+	assert.Equal(t, -1, r.ExitCode)
+	assert.LessOrEqual(t, len(r.Stdout), 1024)
+}
+
+// stderr is bounded by ExecOutputLimit whatever the stdout limit: only
+// a command's stdout is ever legitimately large.
+func TestTart_ExecStdinWithStdoutLimit_BoundsStderrByExecOutputLimit(t *testing.T) {
+	writeFakeTart(t, t.TempDir(), `head -c `+strconv.Itoa(4*ExecOutputLimit)+` /dev/zero >&2`)
+	r := New().ExecStdinWithStdoutLimit(context.Background(), "foo", strings.NewReader(""), []string{"x"}, 8*ExecOutputLimit)
+	var over *OutputLimitError
+	require.ErrorAs(t, r.Err, &over)
+	assert.Equal(t, "stderr", over.Stream)
+	assert.Equal(t, int64(ExecOutputLimit), over.Limit)
+
+	writeFakeTart(t, t.TempDir(), `head -c 100000 /dev/zero >&2`)
+	r = New().ExecStdinWithStdoutLimit(context.Background(), "foo", strings.NewReader(""), []string{"x"}, 1024)
+	require.NoError(t, r.Err, "a small stdout limit does not bound stderr")
+	assert.Len(t, r.Stderr, 100000)
+}
+
+// Output within the limits is captured whole, with no error.
+func TestTart_ExecStdinWithStdoutLimit_KeepsOutputWithinTheLimit(t *testing.T) {
+	writeFakeTart(t, t.TempDir(), `head -c 1024 /dev/zero; exit 2`)
+	r := New().ExecStdinWithStdoutLimit(context.Background(), "foo", strings.NewReader(""), []string{"x"}, 1024)
+	require.NoError(t, r.Err)
+	assert.Len(t, r.Stdout, 1024)
+	assert.Equal(t, 2, r.ExitCode)
+}
+
+// Exec and ExecStdin bound both streams by ExecOutputLimit.
+func TestTart_ExecAndExecStdin_AreBoundedByExecOutputLimit(t *testing.T) {
+	for _, redirect := range []string{"", " >&2"} {
+		writeFakeTart(t, t.TempDir(), `head -c `+strconv.Itoa(ExecOutputLimit+1)+` /dev/zero`+redirect)
+		var over *OutputLimitError
+		require.ErrorAs(t, New().Exec(context.Background(), "foo", []string{"x"}).Err, &over)
+		require.ErrorAs(t, New().ExecStdin(context.Background(), "foo", strings.NewReader(""), []string{"x"}).Err, &over)
+	}
+}
+
+// A LimitedBuffer fails the write that would take it past its limit.
+func TestLimitedBuffer_FailsPastItsLimit(t *testing.T) {
+	b := NewLimitedBuffer("stdout", 4)
+	_, err := b.Write([]byte("abc"))
+	require.NoError(t, err)
+	_, err = b.Write([]byte("de"))
+	var over *OutputLimitError
+	require.ErrorAs(t, err, &over)
+	assert.Equal(t, over, b.Err())
+	assert.Equal(t, "abc", b.String())
 }

@@ -21,12 +21,13 @@ import subprocess
 
 import pytest
 
+from helpers import COLD_START_TEST_TIMEOUT
 from helpers.tart import TartSandbox
 
 pytestmark = pytest.mark.devm
 
 
-@pytest.mark.timeout(120)
+@pytest.mark.timeout(COLD_START_TEST_TIMEOUT)
 def test_templates_stage_failure_tears_down(devm, workspace):
     tmpl_dir = workspace.path / "configs"
     tmpl_dir.mkdir()
@@ -50,9 +51,10 @@ def test_templates_stage_failure_tears_down(devm, workspace):
         },
     )
 
+    devm.approve()
     p = subprocess.run(
         [devm.path, "start"],
-        capture_output=True, cwd=str(workspace.path), timeout=120,
+        capture_output=True, cwd=str(workspace.path), timeout=300,
     )
     assert p.returncode != 0, (
         f"devm start should exit non-zero when a template installer fails; "

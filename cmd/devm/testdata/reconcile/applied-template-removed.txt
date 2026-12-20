@@ -1,0 +1,3 @@
+Applied 1 live change(s):
+  - template: /etc/x.conf (sandbox file persists; recreate to wipe)
+

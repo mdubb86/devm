@@ -13,7 +13,7 @@ import (
 // softnet NAT alias, plus one Host <alias> block per resolved target.
 // IdentityAgent on every target routes signing requests through the
 // guest-side agent proxy at bridgeSockPath (served by
-// gdevm ssh-agent-bridge).
+// devm ssh-agent-bridge).
 func SSHClientConfig(jumpPort int, bridgeSockPath string, targets []schema.ResolvedSSHTarget) []byte {
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "# Written by devm — do not edit; `devm reconcile` overwrites.\n\n")

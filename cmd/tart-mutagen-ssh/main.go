@@ -23,10 +23,25 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/mdubb86/devm/internal/guesthost"
 )
 
-// logf appends one line to the shim's own log file at /tmp/tart-mutagen-ssh.log
-// AND writes it to stderr. The file is defense against mutagen's inconsistent
+// logPathEnv overrides the shim's log file path. Only tests set it, so they
+// never touch the live log that every installed shim appends to.
+const logPathEnv = "TART_MUTAGEN_SSH_LOG"
+
+const defaultLogPath = "/tmp/tart-mutagen-ssh.log"
+
+func logPath() string {
+	if p := os.Getenv(logPathEnv); p != "" {
+		return p
+	}
+	return defaultLogPath
+}
+
+// logf appends one line to the shim's own log file (logPath) AND writes it
+// to stderr. The file is defense against mutagen's inconsistent
 // stderr-capture (its ClientVersionHandshake failure path drops stderr entirely,
 // so stderr-only logging is invisible for some failure modes).
 //
@@ -36,7 +51,7 @@ import (
 func logf(format string, args ...any) {
 	line := fmt.Sprintf("tart-mutagen-ssh: "+format, args...)
 	fmt.Fprintln(os.Stderr, line)
-	if f, err := os.OpenFile("/tmp/tart-mutagen-ssh.log", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
+	if f, err := os.OpenFile(logPath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
 		defer f.Close()
 		fmt.Fprintf(f, "%s %d %s\n", time.Now().Format(time.RFC3339), os.Getpid(), line)
 	}
@@ -108,10 +123,10 @@ func main() {
 	c.Stdin = os.Stdin
 	c.Stdout = os.Stdout
 	// Tee the child's stderr to both mutagen (via os.Stderr) and our
-	// persistent log file at /tmp/tart-mutagen-ssh.log. Mutagen's
+	// persistent log file (logPath). Mutagen's
 	// ClientVersionHandshake failure path drops captured stderr entirely,
 	// so this file is our only reliable view of agent-side output.
-	if f, err := os.OpenFile("/tmp/tart-mutagen-ssh.log", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
+	if f, err := os.OpenFile(logPath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
 		defer f.Close()
 		prefix := fmt.Sprintf("%s %d tart-child: ", time.Now().Format(time.RFC3339), os.Getpid())
 		c.Stderr = io.MultiWriter(os.Stderr, &prefixWriter{w: f, prefix: []byte(prefix), atLine: true})
@@ -155,8 +170,8 @@ func dispatchName(argv0 string) string {
 }
 
 // parseSSHArgs walks ssh's argv skipping -o* flags, extracts the
-// <user@host> positional (mapping to a Tart VM name by stripping the
-// "devm-" prefix), and returns the trailing remote command.
+// <user@host> positional (mapping to a Tart VM name with
+// guesthost.Project), and returns the trailing remote command.
 //
 // Mutagen v0.18.1 only ever emits -o flags in the single-arg form
 // (-oKEY=VAL). If a future mutagen ever emits -o KEY VAL, this parser
@@ -184,7 +199,7 @@ func parseSSHArgs(args []string) (string, []string, error) {
 	if at := strings.LastIndex(userHost, "@"); at >= 0 {
 		host = userHost[at+1:]
 	}
-	vm := strings.TrimPrefix(host, "devm-")
+	vm := guesthost.Project(host)
 	if len(cmd) == 0 {
 		return "", nil, fmt.Errorf("no command in argv: %v", args)
 	}

@@ -1,7 +1,7 @@
 // Package mutagen embeds the mutagen binary and extracts it under
 // devm's runtime dir. Also carries session config helpers and the
 // default-ignore list. Pure library; supervisor glue lives in
-// internal/serviceapi.
+// internal/host.
 package mutagen
 
 import (
@@ -15,6 +15,13 @@ var mutagenGz []byte
 
 //go:embed embed/mutagen-agents.tar.gz
 var mutagenAgentsTarGz []byte
+
+// linuxArm64AgentGz is the guest's agent, taken out of the agents
+// tarball at build time: finding it in the tarball means
+// decompressing a third of 97 MB on every bundle build.
+//
+//go:embed embed/mutagen-agent-linux-arm64.gz
+var linuxArm64AgentGz []byte
 
 var embedSha256Hex string
 

@@ -2,185 +2,190 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
-	"github.com/mdubb86/devm/internal/schema"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mdubb86/devm/internal/client"
+	"github.com/mdubb86/devm/internal/host"
+	"github.com/mdubb86/devm/internal/identity"
+	"github.com/mdubb86/devm/internal/schema"
+	"github.com/mdubb86/devm/internal/wire"
 )
 
-// TestPurgeSkipDirs_MatchesReservedProjectIDs pins the invariant the
-// two comments in purge.go and internal/schema/schema.go both promise:
-// the set of dirs purge protects under RuntimeDir must equal the set
-// of project.name values devm.yaml validation rejects. If either
-// drifts, `devm purge` deletes a live daemon directory (or, less
-// dangerously, refuses to purge a valid project). See mutagen-ssh-dir
-// for the concrete regression this test exists to prevent.
-func TestPurgeSkipDirs_MatchesReservedProjectIDs(t *testing.T) {
-	purge := make([]string, 0, len(purgeSkipDirs))
-	for k := range purgeSkipDirs {
-		purge = append(purge, k)
-	}
-	reserved := make([]string, 0, len(schema.ReservedProjectIDs))
-	for k := range schema.ReservedProjectIDs {
-		reserved = append(reserved, k)
-	}
-	assert.ElementsMatch(t, purge, reserved,
-		"purgeSkipDirs (cmd/devm/purge.go) and schema.ReservedProjectIDs "+
-			"(internal/schema/schema.go) must contain identical entries — "+
-			"see the comments above each map. Add missing keys to BOTH.")
+// purgeDaemon serves a test daemon whose host sees the VMs vms, and
+// returns a client for it.
+func purgeDaemon(t *testing.T, vms ...string) *client.Client {
+	t.Helper()
+	srv, ops := newTestDaemonWithStops(t)
+	ops.VMNames = vms
+	serveTestDaemon(t, srv)
+	return client.New(identity.Prod)
 }
 
-// fakeVMLister is the test double for the tart client so tests don't
-// depend on a live Tart install.
-type fakeVMLister struct{ vms []string }
-
-func (f fakeVMLister) List() ([]string, error) { return f.vms, nil }
+// mirrorDir makes project's directory on the host with a file in it.
+func mirrorDir(t *testing.T, project string) string {
+	t.Helper()
+	dir := filepath.Join(identity.Prod.RuntimeDir(), project)
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "data"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "data", "file"), []byte("x"), 0o644))
+	return dir
+}
 
 func TestRunPurge_NoOrphans_NoCandidates(t *testing.T) {
-	tmp := t.TempDir()
-	// Mirror dir for project "live" exists AND a live VM matches.
-	require.NoError(t, os.MkdirAll(filepath.Join(tmp, "live", "data"), 0700))
-	require.NoError(t, os.WriteFile(filepath.Join(tmp, "live", "data", "file"), []byte("x"), 0644))
-	// State file for "live" exists too.
-	require.NoError(t, os.MkdirAll(filepath.Join(tmp, "state"), 0700))
-	require.NoError(t, os.WriteFile(filepath.Join(tmp, "state", "live.json"), []byte("{}"), 0644))
+	c := purgeDaemon(t, "live")
+	live := mirrorDir(t, "live")
 
 	var buf bytes.Buffer
-	err := runPurge(tmp, fakeVMLister{vms: []string{"live"}}, false, true, &buf)
-	require.NoError(t, err)
-	assert.Contains(t, buf.String(), "skipped 'live'")
-	assert.NotContains(t, buf.String(), "would delete")
-	// Mirror dir still there.
-	_, statErr := os.Stat(filepath.Join(tmp, "live", "data"))
-	assert.NoError(t, statErr)
+	require.NoError(t, runPurge(context.Background(), c, false, true, &buf))
+	assert.Equal(t, "skipped 'live': VM still exists\n", buf.String())
+	assert.DirExists(t, live)
 }
 
 func TestRunPurge_DryRun_ListsOrphans_DeletesNothing(t *testing.T) {
-	tmp := t.TempDir()
-	// Mirror dir for "orphan": no matching VM, no state file.
-	require.NoError(t, os.MkdirAll(filepath.Join(tmp, "orphan", "data"), 0700))
-	require.NoError(t, os.WriteFile(filepath.Join(tmp, "orphan", "data", "file"), []byte("x"), 0644))
+	c := purgeDaemon(t)
+	orphan := mirrorDir(t, "orphan")
 
 	var buf bytes.Buffer
-	err := runPurge(tmp, fakeVMLister{vms: nil}, true, true, &buf) // dryRun=true, yes=true (yes ignored under dry-run)
-	require.NoError(t, err)
-	assert.Contains(t, buf.String(), "orphan")
-	assert.Contains(t, buf.String(), "would delete") // dry-run wording
-	// Still on disk.
-	_, statErr := os.Stat(filepath.Join(tmp, "orphan"))
-	assert.NoError(t, statErr)
-}
-
-func TestRunPurge_YesFlag_DeletesOrphans(t *testing.T) {
-	tmp := t.TempDir()
-	require.NoError(t, os.MkdirAll(filepath.Join(tmp, "orphan", "data"), 0700))
-	require.NoError(t, os.WriteFile(filepath.Join(tmp, "orphan", "data", "file"), []byte("x"), 0644))
-
-	var buf bytes.Buffer
-	err := runPurge(tmp, fakeVMLister{vms: nil}, false, true, &buf) // dryRun=false, yes=true
-	require.NoError(t, err)
-	assert.Contains(t, buf.String(), "deleted 'orphan'")
-	// Gone from disk.
-	_, statErr := os.Stat(filepath.Join(tmp, "orphan"))
-	assert.True(t, os.IsNotExist(statErr))
+	require.NoError(t, runPurge(context.Background(), c, true, true, &buf)) // yes is ignored under dry-run
+	assert.Equal(t, "would delete 'orphan' (1B)\n", buf.String())
+	assert.DirExists(t, orphan)
 }
 
 func TestRunPurge_MixedLiveAndOrphan_SkipsLive_DeletesOrphan(t *testing.T) {
-	tmp := t.TempDir()
-	// Live project.
-	require.NoError(t, os.MkdirAll(filepath.Join(tmp, "live", "data"), 0700))
-	// Orphan project.
-	require.NoError(t, os.MkdirAll(filepath.Join(tmp, "orphan", "data"), 0700))
-	require.NoError(t, os.WriteFile(filepath.Join(tmp, "orphan", "data", "file"), []byte("x"), 0644))
+	c := purgeDaemon(t, "live")
+	live := mirrorDir(t, "live")
+	orphan := mirrorDir(t, "orphan")
+	stated := mirrorDir(t, "stated")
+	require.NoError(t, host.WriteStateSnapshot(identity.Prod, "stated", host.StateSnapshot{Cfg: schema.Config{Project: schema.Project{Name: "stated"}}}))
 
 	var buf bytes.Buffer
-	err := runPurge(tmp, fakeVMLister{vms: []string{"live"}}, false, true, &buf)
-	require.NoError(t, err)
-	assert.Contains(t, buf.String(), "skipped 'live'")
-	assert.Contains(t, buf.String(), "deleted 'orphan'")
-	// live still there; orphan gone.
-	_, statLive := os.Stat(filepath.Join(tmp, "live"))
-	assert.NoError(t, statLive)
-	_, statOrphan := os.Stat(filepath.Join(tmp, "orphan"))
-	assert.True(t, os.IsNotExist(statOrphan))
+	require.NoError(t, runPurge(context.Background(), c, false, true, &buf))
+	assert.Equal(t, "skipped 'live': VM still exists\n"+
+		"skipped 'stated': state file exists\n"+
+		"candidate 'orphan' (1B)\n"+
+		"deleted 'orphan'\n", buf.String())
+	assert.DirExists(t, live)
+	assert.DirExists(t, stated)
+	assert.NoDirExists(t, orphan)
 }
 
-func TestRunPurge_NoRuntimeDir_Reports(t *testing.T) {
-	tmp := t.TempDir()
-	// Point at a subdir that doesn't exist at all.
-	missing := filepath.Join(tmp, "does-not-exist")
+// A deletion the host cannot do fails the command, naming the project;
+// the project it could delete is gone.
+func TestRunPurge_FailedDeleteFailsTheCommand(t *testing.T) {
+	c := purgeDaemon(t)
+	stuck := mirrorDir(t, "stuck")
+	orphan := mirrorDir(t, "orphan")
+	require.NoError(t, os.Chmod(filepath.Join(stuck, "data"), 0o500))
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(stuck, "data"), 0o700) })
+
 	var buf bytes.Buffer
-	err := runPurge(missing, fakeVMLister{vms: nil}, false, true, &buf)
-	require.NoError(t, err)
-	// Nothing to delete, nothing to skip.
-	assert.True(t, strings.Contains(buf.String(), "nothing to purge") || buf.Len() == 0)
+	err := runPurge(context.Background(), c, false, true, &buf)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "could not delete stuck: ")
+	assert.Contains(t, err.Error(), "(deleted: orphan)")
+	assert.NotContains(t, buf.String(), "deleted '")
+	assert.DirExists(t, stuck)
+	assert.NoDirExists(t, orphan)
 }
 
-// TestRunPurge_SkipsDevmInternalDirs pins the skip-list: devm-internal
-// storage dirs living directly under runtimeDir (bin, state,
-// iron-proxy, mutagen, ssh, secrets, ca, softnet-bin, volumes, and any
-// dotfile) must never be walked as if they were project mirror dirs —
-// even when they have no matching VM or state file, which is always
-// true since they aren't project IDs at all.
-func TestRunPurge_SkipsDevmInternalDirs(t *testing.T) {
-	tmp := t.TempDir()
-	internalDirs := []string{
-		"bin", "state", "iron-proxy", "mutagen",
-		"ssh", "secrets", "ca", "softnet-bin", "volumes",
-		".hidden",
+// A candidate whose size the host cannot tell is shown as unknown,
+// with why.
+func TestRunPurge_UnknownSize(t *testing.T) {
+	c := purgeDaemon(t)
+	orphan := mirrorDir(t, "orphan")
+	require.NoError(t, os.Chmod(filepath.Join(orphan, "data"), 0o000))
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(orphan, "data"), 0o700) })
+
+	var buf bytes.Buffer
+	require.NoError(t, runPurge(context.Background(), c, true, false, &buf))
+	assert.Regexp(t, `^would delete 'orphan' \(unknown: .*permission denied\)\n$`, buf.String())
+}
+
+func TestRunPurge_NothingToPurge(t *testing.T) {
+	c := purgeDaemon(t)
+	var buf bytes.Buffer
+	require.NoError(t, runPurge(context.Background(), c, false, true, &buf))
+	assert.Equal(t, "nothing to purge\n", buf.String())
+}
+
+// A purge the host refuses, because what it would delete changed since
+// the plan, prints the host's text as-is and nothing is deleted.
+func TestRunPurge_RefusalIsVerbatim(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "sapi-purge-")
+	require.NoError(t, err)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	t.Setenv("HOME", dir)
+	err = identity.Prod.EnsureRuntimeDir()
+	require.NoError(t, err)
+	const refusal = "nothing was purged: 'orphan' is kept now: VM still exists; run `devm purge` again"
+	mux := http.NewServeMux()
+	mux.HandleFunc("/purge/plan", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"items":[{"project":"orphan","bytes":"1"}]}`))
+	})
+	mux.HandleFunc("/purge", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(refusal))
+	})
+	ln, err := net.Listen("unix", identity.Prod.SocketPath())
+	require.NoError(t, err)
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	var buf bytes.Buffer
+	err = runPurge(context.Background(), client.New(identity.Prod), false, true, &buf)
+	var hostRefusal *client.HostRefusal
+	require.ErrorAs(t, err, &hostRefusal)
+	assert.Equal(t, refusal, err.Error())
+	assert.Equal(t, "candidate 'orphan' (1B)\n", buf.String())
+}
+
+// Purge needs the daemon: with none listening it fails saying so, and
+// deletes nothing.
+func TestPurge_DaemonDown(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "sapi-purge-")
+	require.NoError(t, err)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	t.Setenv("HOME", dir)
+	err = identity.Prod.EnsureRuntimeDir()
+	require.NoError(t, err)
+	abandoned := mirrorDir(t, "p")
+
+	t.Cleanup(func() { purgeYes = false })
+	purgeYes = true
+	err = runE(purgeCmd, nil)
+	var down *client.DaemonDownError
+	require.ErrorAs(t, err, &down)
+	assert.Equal(t, "the devm daemon is not running (nothing answers on "+identity.Prod.SocketPath()+"); start it with `devm service start`", err.Error())
+	assert.DirExists(t, abandoned)
+}
+
+// Against a daemon built from other source, purge and volume ls stop
+// with the out-of-sync error before they ask the daemon anything
+// else, the project included: the handshake daemon answers nothing
+// but its build.
+func TestPurgeVolume_DaemonOutOfSync(t *testing.T) {
+	origFingerprint := Fingerprint
+	Fingerprint = "fp-cli"
+	t.Cleanup(func() { Fingerprint = origFingerprint })
+	startHandshakeDaemon(t, wire.Build{Fingerprint: "fp-daemon", BinaryPath: "/daemon/path"}, nil)
+	stubResolveProjectFn(t, "p", t.TempDir())
+
+	for name, c := range map[string]*cobra.Command{
+		"purge": purgeCmd, "volume ls": volumeLsCmd,
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := runE(c, nil)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "devm daemon is out of sync with this CLI")
+		})
 	}
-	for _, d := range internalDirs {
-		require.NoError(t, os.MkdirAll(filepath.Join(tmp, d, "stuff"), 0700))
-	}
-	// One real orphaned project alongside them.
-	require.NoError(t, os.MkdirAll(filepath.Join(tmp, "orphan", "data"), 0700))
-
-	var buf bytes.Buffer
-	err := runPurge(tmp, fakeVMLister{vms: nil}, false, true, &buf)
-	require.NoError(t, err)
-
-	assert.Contains(t, buf.String(), "deleted 'orphan'")
-	for _, d := range internalDirs {
-		assert.NotContains(t, buf.String(), "'"+d+"'")
-		_, statErr := os.Stat(filepath.Join(tmp, d, "stuff"))
-		assert.NoError(t, statErr, "devm-internal dir %q must survive purge", d)
-	}
-}
-
-// TestRunPurge_StateFilePresence_Skips confirms the state-file check
-// alone is sufficient to protect a project dir, independent of the
-// tart-VM check.
-func TestRunPurge_StateFilePresence_Skips(t *testing.T) {
-	tmp := t.TempDir()
-	require.NoError(t, os.MkdirAll(filepath.Join(tmp, "proj", "data"), 0700))
-	require.NoError(t, os.MkdirAll(filepath.Join(tmp, "state"), 0700))
-	require.NoError(t, os.WriteFile(filepath.Join(tmp, "state", "proj.json"), []byte("{}"), 0644))
-
-	var buf bytes.Buffer
-	// No VM named "proj" — only the state file should protect it.
-	err := runPurge(tmp, fakeVMLister{vms: nil}, false, true, &buf)
-	require.NoError(t, err)
-	assert.Contains(t, buf.String(), "skipped 'proj': state file exists")
-	_, statErr := os.Stat(filepath.Join(tmp, "proj", "data"))
-	assert.NoError(t, statErr)
-}
-
-// TestRunPurge_TartVMPresence_Skips confirms the tart-VM check alone
-// is sufficient to protect a project dir, independent of the
-// state-file check.
-func TestRunPurge_TartVMPresence_Skips(t *testing.T) {
-	tmp := t.TempDir()
-	require.NoError(t, os.MkdirAll(filepath.Join(tmp, "proj", "data"), 0700))
-	// No state dir/file at all — only the live VM should protect it.
-
-	var buf bytes.Buffer
-	err := runPurge(tmp, fakeVMLister{vms: []string{"proj"}}, false, true, &buf)
-	require.NoError(t, err)
-	assert.Contains(t, buf.String(), "skipped 'proj': VM still exists")
-	_, statErr := os.Stat(filepath.Join(tmp, "proj", "data"))
-	assert.NoError(t, statErr)
 }

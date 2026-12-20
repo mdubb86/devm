@@ -18,7 +18,7 @@ const (
 	// InterceptedTestIP is the hairpin address softnet's own DNS answers for
 	// every non-direct `*.test` name. The egress forwarder matches it by
 	// destination IP and dials the daemon's guest-origin listener, which
-	// terminates TLS with the devm CA and dials back into the guest. RFC 5737
+	// terminates TLS with the guest CA and dials back into the guest. RFC 5737
 	// documentation space, so it can never collide with a real destination.
 	// Never appears in guest config — the guest learns it only via DNS.
 	InterceptedTestIP = "192.0.2.2"
@@ -72,7 +72,7 @@ type ForwardTargets struct {
 	// TCP traffic destined for 192.168.127.1:81. One per-project HTTP
 	// listener on the Mac serves every guest-originated daemon-API
 	// call under one mux: /pop, /propose, /passthrough, /refresh-bundle,
-	// /recipes/*. The in-guest `gdevm` CLI is the sole client.
+	// /recipes/*. The in-guest `devm` CLI is the sole client.
 	//
 	// Omitted from setPolicy payloads when unset (projects whose
 	// listener couldn't be bound).

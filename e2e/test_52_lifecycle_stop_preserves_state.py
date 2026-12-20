@@ -9,7 +9,7 @@ One boot now plants both a disk marker and a /tmp probe before the
 same stop+restart cycle and checks both outcomes.
 
 What this pins:
-  - devm stop --yes transitions running -> stopped.
+  - devm stop transitions running -> stopped.
   - Disk state (marker file under /home/devm) survives the stop.
   - Subsequent `devm shell` restarts the existing VM (reuses disk, not
     recreate) — proven by the marker's survival.
@@ -26,6 +26,8 @@ from __future__ import annotations
 import subprocess
 
 import pytest
+
+from helpers.slot import RUNTIME_DIR
 
 pytestmark = pytest.mark.devm
 
@@ -47,11 +49,7 @@ def test_stop_preserves_disk_wipes_tmp(devm, workspace, tart_sandbox):
     r = tart_sandbox.exec("test", "-f", "/tmp/probe-tmp")
     assert r.exit_code == 0, "/tmp/probe-tmp should exist immediately after write"
 
-    # Stop the VM via --yes. (This also subsumes test_03's "yes" param
-    # — the running->stopped transition under --yes is asserted right
-    # here; test_03 keeps only the "prompt" arm, which is otherwise
-    # untested.)
-    devm.stop(yes=True, timeout=30)
+    devm.stop(timeout=30)
 
     stopped_state = tart_sandbox.wait_state("stopped", timeout=15)
     assert stopped_state == "stopped", (
@@ -98,7 +96,6 @@ def test_on_stop_captures_snapshot_before_stop(workspace, devm, sandbox_name):
     """on_stop:true runs the backup hook as part of `devm stop` and one
     archive lands on the Mac side before the VM is stopped."""
     import glob
-    from pathlib import Path
 
     from helpers.tart import TartSandbox
 
@@ -111,6 +108,7 @@ def test_on_stop_captures_snapshot_before_stop(workspace, devm, sandbox_name):
     workspace.write_devm_sh(_ON_STOP_DEVM_SH)
 
     sandbox = TartSandbox(name=sandbox_name)
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=600,
@@ -123,8 +121,7 @@ def test_on_stop_captures_snapshot_before_stop(workspace, devm, sandbox_name):
     assert stopped == "stopped", f"VM should be stopped after `devm stop`; got {stopped!r}"
 
     archive_dir = (
-        Path.home()
-        / "Library" / "Application Support" / "devm-e2e"
+        RUNTIME_DIR
         / workspace.vm_name / "snapshots" / "appstate"
     )
     matches = glob.glob(str(archive_dir / "*.zst"))

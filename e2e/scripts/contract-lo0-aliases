@@ -1,0 +1,6 @@
+# lo0 aliases test_loopback_contract.py adds and removes, one per line.
+# e2e/scripts/sweep.sh removes them if a killed run leaves them behind.
+# They sit above both devm lo0 pools (internal/identity PoolStart..PoolEnd);
+# e2e/tests/test_contract_sweep.py checks that.
+127.42.0.240
+127.42.0.241

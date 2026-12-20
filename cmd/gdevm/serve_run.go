@@ -15,17 +15,21 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/mdubb86/devm/internal/guestpath"
+	"github.com/mdubb86/devm/internal/procid"
+	"golang.org/x/sys/unix"
 )
 
 // logsDir holds per-run merged stdout+stderr. Package var so tests
 // can override to a t.TempDir() without colliding with real guest
 // state. Production value is set by the service unit's LogsDirectory=
-// directive and defaults to /var/log/gdevm.
+// directive and defaults to /var/log/devm.
 var logsDir = func() string {
-	if d := os.Getenv("DEVM_GDEVM_LOGS_DIR"); d != "" {
+	if d := os.Getenv("DEVM_SERVE_LOGS_DIR"); d != "" {
 		return d
 	}
-	return "/var/log/gdevm"
+	return "/var/log/devm"
 }()
 
 // Frame types for the /v1/run streaming response body. One byte of
@@ -37,6 +41,19 @@ const (
 	frameExit   byte = 2
 )
 
+// lookupLeader identifies a run's group leader just after it starts;
+// tests replace it to fail the lookup.
+var lookupLeader = procid.Lookup
+
+// lookupRunLeader is lookupLeader for a just-started bash, bounded.
+// Each start has the only caller for its bash, so the lookup is its own:
+// it never joins another, which could be of an earlier bash that held
+// the same PID.
+func lookupRunLeader(pid int) (procid.Process, error) {
+	lookup := lookupLeader
+	return bounded(fmt.Sprintf("look up pid %d", pid), func() (procid.Process, error) { return lookup(pid) })
+}
+
 // gracefulStopTimeout is the SIGTERM→SIGKILL window applied when
 // stopping a run, either from /v1/stop or from an attached client
 // disconnect. Long enough for a well-behaved service to run its own
@@ -44,28 +61,32 @@ const (
 // operator's follow-up `devm stop`.
 const gracefulStopTimeout = 5 * time.Second
 
+// stopRunGrace is how long stopRun waits for a run to exit after
+// SIGTERM, and then after SIGKILL; tests shorten it.
+var stopRunGrace = gracefulStopTimeout
+
 // run is one active or recently-exited bash invocation of a named
 // function from the project's commands manifest.
 type run struct {
-	name      string
-	cmd       *exec.Cmd
-	pgid      int
+	name string
+	cmd  *exec.Cmd
+	// leader is the run's process-group leader as it started: bash,
+	// which setpgid made the leader, so its PID is the group's ID.
+	// Signals go to the group only while it is still this run's
+	// (procid.SignalGroup).
+	leader    procid.Process
 	startedAt time.Time
 	detach    bool
 	logPath   string
 
 	// attachedCh carries output copies to the attached client, if
-	// one is currently attached. Buffered so a slow network doesn't
-	// block the fan-out goroutine; the forwarder drops bytes when
-	// the buffer is full rather than back-pressure bash.
+	// one is attached. Buffered so a slow network doesn't block the
+	// forwarder, which drops output when the buffer is full rather
+	// than back-pressure bash (the log file keeps it).
 	//
-	// Written under mu by the attached-run handler at attach and
-	// detach; read without the lock inside the forwarder goroutine
-	// (which snapshots via load into a local) and inside the
-	// handler itself. The forwarder sends via a non-blocking select,
-	// so a concurrent close() by the handler is safe as long as the
-	// handler's detach runs after the forwarder has visibility of
-	// the nil swap.
+	// The handler sets it under attachedMu before bash starts and
+	// clears it when it returns; runOutput.pass reads it under
+	// attachedMu. Nothing closes it.
 	attachedMu sync.Mutex
 	attachedCh chan []byte
 
@@ -79,6 +100,11 @@ type run struct {
 	// for orphan runs that had no reaper. Tests wait on it before
 	// restoring globals the reaper reads.
 	reaperDone chan struct{}
+
+	// outputDone is closed once the output forwarder (first-party runs)
+	// has returned. Nil for orphan runs. Tests wait on it before
+	// clearing hooks the forwarder calls.
+	outputDone chan struct{}
 	// pollerDone is closed once pollOrphanExit returns, including
 	// state-file cleanup. Nil for first-party runs. Tests wait on it
 	// before restoring globals the poller reads.
@@ -142,7 +168,7 @@ func (reg *runRegistry) list() []*run {
 }
 
 // runRequest is the /v1/run POST body shape. Cwd is sent because
-// gdevm serve runs under systemd (its own cwd is /) while the
+// devm serve runs under systemd (its own cwd is /) while the
 // client runs under the user's shell — cwd tells the server which
 // repo the client is "in" for manifest resolution.
 type runRequest struct {
@@ -185,7 +211,7 @@ func handleRun(reg *runRegistry) http.HandlerFunc {
 		}
 
 		// Server-side validation against the commands manifest.
-		// Matches the pre-fix gdevm run shape: same manifest, same
+		// Matches the pre-fix devm run shape: same manifest, same
 		// findRepo, same registered check — authoritative here so a
 		// malicious client can't inject arbitrary function names.
 		m, err := loadManifest()
@@ -216,9 +242,10 @@ func handleRun(reg *runRegistry) http.HandlerFunc {
 			logPath:    filepath.Join(logsDir, req.Name+".log"),
 			exitDone:   make(chan struct{}),
 			reaperDone: make(chan struct{}),
+			outputDone: make(chan struct{}),
 		}
 		if existing, ok := reg.startExclusive(req.Name, r1); !ok {
-			http.Error(w, fmt.Sprintf("a run named %q is already active (pid %d)", existing.name, leaderPid(existing)), http.StatusConflict)
+			http.Error(w, fmt.Sprintf("a run named %q is already active (pid %d)", existing.name, existing.leader.PID()), http.StatusConflict)
 			return
 		}
 
@@ -238,14 +265,22 @@ func handleRun(reg *runRegistry) http.HandlerFunc {
 		}
 
 		scriptBody := buildRunScript(guestPath, req.Name)
-		bashArgv := append([]string{"bash", "-c", scriptBody, "gdevm-run"}, req.Args...)
+		bashArgv := append([]string{"bash", "-c", scriptBody, runBashNames[0]}, req.Args...)
 		cmd := exec.Command("/bin/bash", bashArgv[1:]...)
 		cmd.Path = "/bin/bash"
 		cmd.Args = bashArgv
 		cmd.Env = envMapToSlice(req.Env)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		pipeR, pipeW, err := os.Pipe()
+		var out *runOutput
+		if err == nil {
+			out, err = newRunOutput(pipeR, logFile, r1)
+		}
 		if err != nil {
+			if pipeR != nil {
+				pipeR.Close()
+				pipeW.Close()
+			}
 			logFile.Close()
 			reg.unregister(req.Name)
 			http.Error(w, "pipe: "+err.Error(), http.StatusInternalServerError)
@@ -253,6 +288,20 @@ func handleRun(reg *runRegistry) http.HandlerFunc {
 		}
 		cmd.Stdout = pipeW
 		cmd.Stderr = pipeW
+		// An attached client's channel is in place before bash starts,
+		// so it gets bash's first output too.
+		var attachedCh chan []byte
+		if !req.Detach {
+			attachedCh = make(chan []byte, 64)
+			r1.attachedMu.Lock()
+			r1.attachedCh = attachedCh
+			r1.attachedMu.Unlock()
+			defer func() {
+				r1.attachedMu.Lock()
+				r1.attachedCh = nil
+				r1.attachedMu.Unlock()
+			}()
+		}
 		if err := cmd.Start(); err != nil {
 			pipeR.Close()
 			pipeW.Close()
@@ -264,8 +313,24 @@ func handleRun(reg *runRegistry) http.HandlerFunc {
 		// Close the parent's write end so EOF reaches the forwarder
 		// when bash exits.
 		pipeW.Close()
+		// bash is this process's child and is not reaped before the
+		// reaper waits for it, so the process holding its PID now is
+		// bash.
+		leader, err := lookupRunLeader(cmd.Process.Pid)
+		if err != nil {
+			// bash may already have started the function's first
+			// command, so the whole group goes. Until Wait reaps bash
+			// it holds the group's ID, so this reaches no other group.
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			_ = cmd.Wait()
+			pipeR.Close()
+			logFile.Close()
+			reg.unregister(req.Name)
+			http.Error(w, "look up bash: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
 		r1.cmd = cmd
-		r1.pgid = cmd.Process.Pid // first process in the pgroup is its own leader
+		r1.leader = leader
 
 		// Persist rediscovery state right after Start+pgid so a
 		// crash between here and the handler returning still leaves
@@ -278,33 +343,7 @@ func handleRun(reg *runRegistry) http.HandlerFunc {
 
 		// Output forwarder: fan-out from pipeR to log file (always)
 		// and to r1.attachedCh (if set, non-blocking drop on full).
-		go func() {
-			defer pipeR.Close()
-			defer logFile.Close()
-			buf := make([]byte, 4096)
-			for {
-				n, err := pipeR.Read(buf)
-				if n > 0 {
-					_, _ = logFile.Write(buf[:n])
-					r1.attachedMu.Lock()
-					ch := r1.attachedCh
-					r1.attachedMu.Unlock()
-					if ch != nil {
-						chunk := make([]byte, n)
-						copy(chunk, buf[:n])
-						select {
-						case ch <- chunk:
-						default:
-							// Attached buffer full; drop rather than block.
-							// Log file still records.
-						}
-					}
-				}
-				if err != nil {
-					return
-				}
-			}
-		}()
+		go out.forward()
 
 		// Reaper: waits for bash, records exit code, signals
 		// exitDone. Starts immediately so even detached runs settle
@@ -312,6 +351,10 @@ func handleRun(reg *runRegistry) http.HandlerFunc {
 		go func() {
 			defer close(r1.reaperDone)
 			err := cmd.Wait()
+			runEventForTest("reaped")
+			// What bash wrote is in the pipe now; pass it on before
+			// exitDone, which ends an attached stream.
+			out.drain()
 			code := 0
 			if err != nil {
 				var exitErr *exec.ExitError
@@ -331,11 +374,13 @@ func handleRun(reg *runRegistry) http.HandlerFunc {
 			// requires the ordering.
 			removeRunState(r1.name)
 			close(r1.exitDone)
-			// Leave r1 in the registry briefly so `gdevm runs`
+			// Leave r1 in the registry briefly so `devm runs`
 			// right after exit can still report the final state;
 			// startExclusive will reap on the next run with the
 			// same name.
 		}()
+
+		runEventForTest("started")
 
 		// Detached: respond 201 and return. Forwarder + reaper keep
 		// working in the background.
@@ -350,19 +395,8 @@ func handleRun(reg *runRegistry) http.HandlerFunc {
 			return
 		}
 
-		// Attached: stream frames to the client. Register the
-		// attached channel so the forwarder fans output into our
-		// stream.
-		attachedCh := make(chan []byte, 64)
-		r1.attachedMu.Lock()
-		r1.attachedCh = attachedCh
-		r1.attachedMu.Unlock()
-		defer func() {
-			r1.attachedMu.Lock()
-			r1.attachedCh = nil
-			r1.attachedMu.Unlock()
-		}()
-
+		// Attached: stream frames to the client from the channel
+		// registered before bash started.
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.WriteHeader(http.StatusOK)
 		flusher, _ := w.(http.Flusher)
@@ -391,28 +425,31 @@ func streamAttached(w io.Writer, flusher http.Flusher, r1 *run, attachedCh <-cha
 				flusher.Flush()
 			}
 		case <-r1.exitDone:
-			// Drain any remaining buffered bytes so we don't drop
-			// the last chunk bash wrote before exiting. Bounded
-			// by channel buffer capacity.
-			for {
-				select {
-				case chunk := <-attachedCh:
-					_ = writeFrame(w, frameOutput, chunk)
-				default:
-					code := make([]byte, 4)
-					binary.BigEndian.PutUint32(code, uint32(r1.exitCode)) //nolint:gosec // narrow range
-					_ = writeFrame(w, frameExit, code)
-					if flusher != nil {
-						flusher.Flush()
-					}
-					return
-				}
+			runEventForTest("exit-seen")
+			// Pass on what is queued now, then the exit frame: the
+			// reaper queued everything bash wrote before it closed
+			// exitDone. Output queued later comes from processes
+			// bash left running, which could keep the channel from
+			// ever emptying.
+			for n := len(attachedCh); n > 0; n-- {
+				_ = writeFrame(w, frameOutput, <-attachedCh)
+				runEventForTest("catch-up-frame")
 			}
+			code := make([]byte, 4)
+			binary.BigEndian.PutUint32(code, uint32(r1.exitCode)) //nolint:gosec // narrow range
+			_ = writeFrame(w, frameExit, code)
+			runEventForTest("exit-frame")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return
 		case <-ctx.Done():
 			// Client disconnected while the run was still alive.
 			// Attached runs stop on disconnect; detached runs do
 			// not — and we're only here in attached mode.
-			stopRun(r1)
+			if err := stopRun(r1); err != nil {
+				log.Printf("attached run %q: error: client disconnected: %v", r1.name, err)
+			}
 			return
 		}
 	}
@@ -435,18 +472,59 @@ func writeFrame(w io.Writer, typ byte, payload []byte) error {
 }
 
 // stopRun sends SIGTERM to the run's process group, waits up to
-// gracefulStopTimeout, then SIGKILL. Idempotent against an
-// already-exited run (the kills will return ESRCH, which we ignore).
-func stopRun(r1 *run) {
-	_ = syscall.Kill(-r1.pgid, syscall.SIGTERM)
+// stopRunGrace, then SIGKILL, and waits up to stopRunGrace again.
+// Idempotent against an already-exited run: a group that is gone, or
+// whose ID another process now holds, is not signalled (signalGroup).
+// Anything else that keeps it from stopping the run is an error, and
+// the run stays registered: a signal that fails, a check of the group
+// that times out (that signal is not sent), or a run not marked exited
+// in time.
+func stopRun(r1 *run) error {
+	termSent, err := signalGroup(r1.leader, syscall.SIGTERM)
+	if errors.Is(err, errProcReadTimedOut) {
+		return fmt.Errorf("stop run %q: could not verify its state, so nothing was signalled: %w", r1.name, err)
+	} else if err != nil {
+		return fmt.Errorf("stop run %q: SIGTERM process group %d: %w", r1.name, r1.leader.PID(), err)
+	}
+	if !termSent {
+		return awaitGoneRun(r1)
+	}
 	select {
 	case <-r1.exitDone:
-		return
-	case <-time.After(gracefulStopTimeout):
+		return nil
+	case <-time.After(stopRunGrace):
 	}
-	_ = syscall.Kill(-r1.pgid, syscall.SIGKILL)
-	<-r1.exitDone
+	killSent, err := signalGroup(r1.leader, syscall.SIGKILL)
+	if errors.Is(err, errProcReadTimedOut) {
+		return fmt.Errorf("stop run %q: SIGTERM was sent, but its state could not be verified for SIGKILL, which was not sent: %w", r1.name, err)
+	} else if err != nil {
+		return fmt.Errorf("stop run %q: SIGTERM was sent; SIGKILL process group %d: %w", r1.name, r1.leader.PID(), err)
+	}
+	if !killSent {
+		return awaitGoneRun(r1)
+	}
+	select {
+	case <-r1.exitDone:
+		return nil
+	case <-time.After(stopRunGrace):
+		return fmt.Errorf("stop run %q: process group %d did not exit after SIGKILL within %s", r1.name, r1.leader.PID(), stopRunGrace)
+	}
 }
+
+// awaitGoneRun waits up to stopRunGrace for a run whose group is gone
+// to be marked exited, by its reaper or poller.
+func awaitGoneRun(r1 *run) error {
+	select {
+	case <-r1.exitDone:
+		return nil
+	case <-time.After(stopRunGrace):
+		return fmt.Errorf("stop run %q: process group %d is gone, but the run was not marked exited within %s", r1.name, r1.leader.PID(), stopRunGrace)
+	}
+}
+
+// stopRunLimit is the longest stopRun can take: two graces and two
+// bounded checks of the group.
+func stopRunLimit() time.Duration { return 2*stopRunGrace + 2*procReadBound }
 
 // envMapToSlice converts a {KEY: val} map into the []string form
 // exec.Cmd.Env expects. Deterministic order for readable tests.
@@ -467,7 +545,7 @@ func envMapToSlice(m map[string]string) []string {
 func loadManifest() (manifest, error) {
 	path := os.Getenv("DEVM_COMMANDS_MANIFEST")
 	if path == "" {
-		path = defaultManifest
+		path = guestpath.CommandsManifest
 	}
 	body, err := os.ReadFile(path)
 	if err != nil {
@@ -495,4 +573,132 @@ func readFrame(r *bufio.Reader) (byte, []byte, error) {
 		}
 	}
 	return header[0], payload, nil
+}
+
+// runOutput passes a run's output from its pipe to its log file and its
+// attached client. Each read and the passing-on of what it read happen
+// under mu, so once drain holds mu, everything read before is passed on.
+// The forwarder closes the pipe only under mu, after setting ended, so
+// drain never reads a closed pipe.
+type runOutput struct {
+	mu        sync.Mutex
+	pipe      *os.File
+	raw       syscall.RawConn
+	log       *os.File
+	run       *run
+	buf       []byte
+	ended     bool
+	logFailed bool
+}
+
+func newRunOutput(pipe, logFile *os.File, r *run) (*runOutput, error) {
+	raw, err := pipe.SyscallConn()
+	if err != nil {
+		return nil, err
+	}
+	return &runOutput{pipe: pipe, raw: raw, log: logFile, run: r, buf: make([]byte, 4096)}, nil
+}
+
+// forward passes output on as it arrives, until every writer has
+// closed the pipe.
+func (o *runOutput) forward() {
+	defer close(o.run.outputDone)
+	defer runEventForTest("output-ended")
+	for {
+		var ended bool
+		err := o.raw.Read(func(fd uintptr) bool {
+			o.mu.Lock()
+			defer o.mu.Unlock()
+			n, err := o.readOnce(fd, len(o.buf))
+			if errors.Is(err, syscall.EAGAIN) {
+				return false
+			}
+			if err != nil {
+				log.Printf("run %q: error: read its output: %v", o.run.name, err)
+			}
+			ended = n == 0 || err != nil
+			o.ended = ended
+			return true
+		})
+		if err != nil {
+			log.Printf("run %q: error: read its output: %v", o.run.name, err)
+		}
+		if err != nil || ended {
+			o.mu.Lock()
+			o.ended = true
+			o.pipe.Close()
+			o.log.Close()
+			o.mu.Unlock()
+			return
+		}
+	}
+}
+
+// drain passes on what was in the pipe when it started, without waiting
+// for more: a pipe is FIFO, so that is everything written before. Bytes a
+// background process writes meanwhile are left to the forwarder.
+func (o *runOutput) drain() {
+	runEventForTest("catching-up")
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.ended {
+		return
+	}
+	err := o.raw.Control(func(fd uintptr) {
+		queued, err := unix.IoctlGetInt(int(fd), fionread)
+		if err != nil {
+			log.Printf("run %q: error: size the output bash left: %v", o.run.name, err)
+			return
+		}
+		for queued > 0 {
+			n, err := o.readOnce(fd, min(queued, len(o.buf)))
+			if err != nil && !errors.Is(err, syscall.EAGAIN) {
+				log.Printf("run %q: error: read the output bash left: %v", o.run.name, err)
+			}
+			if n <= 0 || err != nil {
+				return
+			}
+			queued -= n
+		}
+	})
+	if err != nil {
+		log.Printf("run %q: error: read the output bash left: %v", o.run.name, err)
+	}
+}
+
+// readOnce reads at most max bytes from the pipe once and passes on what
+// it read; the caller holds mu. EINTR is retried.
+func (o *runOutput) readOnce(fd uintptr, max int) (int, error) {
+	for {
+		n, err := syscall.Read(int(fd), o.buf[:max])
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if n > 0 {
+			o.pass(o.buf[:n])
+		}
+		return n, err
+	}
+}
+
+func (o *runOutput) pass(p []byte) {
+	runEventForTest("forward")
+	if _, err := o.log.Write(p); err != nil && !o.logFailed {
+		o.logFailed = true
+		log.Printf("run %q: error: write its log: %v", o.run.name, err)
+	}
+	o.run.attachedMu.Lock()
+	ch := o.run.attachedCh
+	o.run.attachedMu.Unlock()
+	if ch != nil {
+		chunk := make([]byte, len(p))
+		copy(chunk, p)
+		select {
+		case ch <- chunk:
+		default:
+			// Attached buffer full; drop rather than block. The log
+			// file still records it.
+		}
+	}
+	runEventForTest("forwarded")
 }

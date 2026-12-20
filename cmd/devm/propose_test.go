@@ -2,25 +2,32 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
-	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/mdubb86/devm/internal/client"
+	"github.com/mdubb86/devm/internal/daemon/daemontest"
+	"github.com/mdubb86/devm/internal/host"
+	"github.com/mdubb86/devm/internal/hostapi/hostv1"
 	"github.com/mdubb86/devm/internal/identity"
-	"github.com/mdubb86/devm/internal/serviceapi"
+	"github.com/mdubb86/devm/internal/route"
+	"github.com/mdubb86/devm/internal/wire"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protojson"
 )
 
 // TestProposeCmd_FingerprintDrift_SurfacesActionableErrorBeforeDaemon
 // pins that `devm propose` runs the daemon fingerprint handshake at
 // RunE entry and short-circuits with the "run `devm install`" error
-// when the daemon is stale. Without this gate, propose fell through
-// to the daemon's /vm/propose handler and surfaced whatever field-
+// when the daemon is stale. Without this gate, propose would fall
+// through to the daemon's propose route and surface whatever field-
 // level rejection the old daemon produced (e.g. "unknown field:
-// swap" from a pre-swap daemon), which looked like a devm.yaml bug
+// swap" from a pre-swap daemon), which looks like a devm.yaml bug
 // to the user after a `brew upgrade` had swapped the CLI but not
 // the daemon.
 func TestProposeCmd_FingerprintDrift_SurfacesActionableErrorBeforeDaemon(t *testing.T) {
@@ -28,14 +35,13 @@ func TestProposeCmd_FingerprintDrift_SurfacesActionableErrorBeforeDaemon(t *test
 	Fingerprint = "fp-cli-new"
 	t.Cleanup(func() { Fingerprint = origFingerprint })
 
-	// Stand up a handshake daemon with a different fingerprint.
-	// RegisterHandshakeHandler only mounts /handshake — /vm/propose
-	// is NOT registered, so if the handshake gate were missing,
-	// runMacProposeWithClient would reach the daemon, hit 404, and
-	// return 1 ("transport error"). The gate catches it first and
+	// Stand up a handshake daemon with a different fingerprint. Its
+	// host answers resolve and propose, so if the handshake gate were
+	// missing, runPropose would resolve the project, propose it to that
+	// host and never report the drift. The gate catches it first and
 	// returns the actionable error.
 	cleanup := startHandshakeDaemon(t,
-		serviceapi.Build{Fingerprint: "fp-daemon-old", BinaryPath: "/daemon/old"},
+		wire.Build{Fingerprint: "fp-daemon-old", BinaryPath: "/daemon/old"},
 		nil)
 	defer cleanup()
 
@@ -68,90 +74,185 @@ func withDiscoverProject(t *testing.T, rp LocalProject, err error) {
 	t.Cleanup(func() { discoverProjectFn = orig })
 }
 
-func TestPropose_SendsMetadataWithSource(t *testing.T) {
-	withDiscoverProject(t, LocalProject{MacCwd: "/Users/x/proj", Name: "p"}, nil)
-
-	var captured struct {
-		Cwd    string `json:"cwd"`
-		Reason string `json:"reason"`
-		Source string `json:"source"`
-	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, "/vm/propose", r.URL.Path)
-		require.Equal(t, "p", r.URL.Query().Get("project"))
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&captured))
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer srv.Close()
-
-	code := runMacPropose(srv.URL, "add example.com")
-	assert.Equal(t, 0, code)
-	assert.Equal(t, "/Users/x/proj", captured.Cwd)
-	assert.Equal(t, "add example.com", captured.Reason)
-	assert.Equal(t, "mac", captured.Source)
+// proposeDaemon serves a daemon that resolves projects as the daemon
+// does, and one that answers the propose route with h, and returns the
+// second's client and the folder of the cwd's project, p.
+func proposeDaemon(t *testing.T, h http.HandlerFunc) (*client.Client, string) {
+	t.Helper()
+	serveTestDaemon(t, newTestDaemon(t))
+	mux := http.NewServeMux()
+	mux.HandleFunc("/project/propose", h)
+	srv := unixTestServer(mux)
+	t.Cleanup(srv.Close)
+	dir := t.TempDir()
+	withDiscoverProject(t, LocalProject{MacCwd: dir, Name: "p"}, nil)
+	return client.NewWithSocket(srv.Listener.Addr().String()), dir
 }
 
-func TestPropose_EmptyReasonOK(t *testing.T) {
-	withDiscoverProject(t, LocalProject{MacCwd: "/Users/x/proj", Name: "p"}, nil)
+// proposeRequest is the propose request r carries.
+func proposeRequest(t *testing.T, r *http.Request) *hostv1.ProposeRequest {
+	t.Helper()
+	body, err := io.ReadAll(r.Body)
+	require.NoError(t, err)
+	req := &hostv1.ProposeRequest{}
+	require.NoError(t, protojson.Unmarshal(body, req))
+	return req
+}
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, "/vm/propose", r.URL.Path)
-		var body struct{ Reason string }
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		assert.Equal(t, "", body.Reason, "empty reason should be sent as-is")
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer srv.Close()
+// runProposeTest runs `devm propose`'s work against c's daemon.
+func runProposeTest(t *testing.T, c *client.Client, reason string) int {
+	t.Helper()
+	return runPropose(t.Context(), c, reason)
+}
 
-	code := runMacPropose(srv.URL, "")
+func TestPropose_SendsMetadata(t *testing.T) {
+	var captured *hostv1.ProposeRequest
+	c, dir := proposeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
+		captured = proposeRequest(t, r)
+		writeProto(t, w, &hostv1.ProposeResponse{Message: "propose: recorded — changed: devm.yaml; approve it on the Mac with `devm approve`\n"})
+	})
+
+	code := runProposeTest(t, c, "add example.com")
 	assert.Equal(t, 0, code)
+	require.NotNil(t, captured)
+	assert.Equal(t, "p", captured.GetProject())
+	assert.Equal(t, dir, captured.GetMacCwd())
+	assert.Equal(t, "add example.com", captured.GetReason())
+}
+
+// No reason is sent as none.
+func TestPropose_EmptyReasonOK(t *testing.T) {
+	var captured *hostv1.ProposeRequest
+	c, _ := proposeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
+		captured = proposeRequest(t, r)
+		writeProto(t, w, &hostv1.ProposeResponse{Message: "propose: recorded — changed: devm.yaml; approve it on the Mac with `devm approve`\n"})
+	})
+
+	code := runProposeTest(t, c, "")
+	assert.Equal(t, 0, code)
+	require.NotNil(t, captured)
+	assert.Nil(t, captured.Reason)
+}
+
+// The daemon answers a proposal with 200 and says what it recorded, or
+// that nothing changed (the host's recordProposal); both are a
+// success, and the answer is shown on stdout.
+func TestPropose_PrintsTheDaemonsAnswer(t *testing.T) {
+	for _, answer := range []string{
+		"propose: recorded — changed: devm.yaml, devm.sh; approve it on the Mac with `devm approve`\n",
+		"propose: no changes since last approval — nothing to review\n",
+	} {
+		t.Run(answer, func(t *testing.T) {
+			c, _ := proposeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
+				writeProto(t, w, &hostv1.ProposeResponse{Message: answer})
+			})
+
+			orig := os.Stdout
+			r, w, err := os.Pipe()
+			require.NoError(t, err)
+			os.Stdout = w
+			t.Cleanup(func() { os.Stdout = orig })
+			code := runProposeTest(t, c, "test")
+			require.NoError(t, w.Close())
+			os.Stdout = orig
+			out, err := io.ReadAll(r)
+			require.NoError(t, err)
+
+			assert.Equal(t, 0, code)
+			assert.Equal(t, answer, string(out))
+		})
+	}
 }
 
 func TestPropose_DiscoverFails_Returns2(t *testing.T) {
+	noDaemonHome(t)
 	withDiscoverProject(t, LocalProject{}, errors.New("discover-project: no devm.yaml found"))
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Fatalf("unexpected request to daemon: %s", r.URL.Path)
-	}))
-	defer srv.Close()
-
-	code := runMacPropose(srv.URL, "test")
+	code := runProposeTest(t, client.New(identity.Prod), "test")
 	assert.Equal(t, 2, code)
 }
 
-// TestPropose_TransportError_Returns1 pins the exit-code split: a
-// propose call that never reaches the daemon (socket down, nothing
-// listening) must exit 1, not 2 — 2 is reserved for a daemon HTTP error
-// response, which never happened here.
-func TestPropose_TransportError_Returns1(t *testing.T) {
-	withDiscoverProject(t, LocalProject{MacCwd: "/Users/x/proj", Name: "p"}, nil)
+// A daemon that is not running exits 1, not 2 — 2 is reserved for the
+// daemon refusing the request — and says so as every command does.
+func TestPropose_DaemonDown_Returns1(t *testing.T) {
+	noDaemonHome(t)
+	withDiscoverProject(t, LocalProject{MacCwd: t.TempDir(), Name: "p"}, nil)
 
-	code := runMacPropose("http://127.0.0.1:1", "test")
+	var code int
+	out := captureStderr(t, func() { code = runProposeTest(t, client.New(identity.Prod), "test") })
 	assert.Equal(t, 1, code)
+	assert.Contains(t, out, "the devm daemon is not running (nothing answers on "+identity.Prod.SocketPath()+")")
 }
 
-func TestPropose_DaemonBadRequest_Returns2(t *testing.T) {
-	withDiscoverProject(t, LocalProject{MacCwd: "/Users/x/proj", Name: "p"}, nil)
+func TestPropose_DaemonRefusal_Returns2(t *testing.T) {
+	c, _ := proposeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "propose: invalid yaml", http.StatusConflict)
+	})
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, "/vm/propose", r.URL.Path)
-		http.Error(w, "propose: invalid yaml", http.StatusBadRequest)
-	}))
-	defer srv.Close()
-
-	code := runMacPropose(srv.URL, "test")
+	code := runProposeTest(t, c, "test")
 	assert.Equal(t, 2, code)
 }
 
 func TestPropose_DaemonError_Returns1(t *testing.T) {
-	withDiscoverProject(t, LocalProject{MacCwd: "/Users/x/proj", Name: "p"}, nil)
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, "/vm/propose", r.URL.Path)
+	c, _ := proposeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "propose: internal error", http.StatusInternalServerError)
-	}))
-	defer srv.Close()
+	})
 
-	code := runMacPropose(srv.URL, "test")
+	code := runProposeTest(t, c, "test")
 	assert.Equal(t, 1, code)
+}
+
+// The daemon's refusal can quote config text the guest wrote; its
+// escape sequences are shown, not acted on.
+func TestPropose_DaemonRefusalIsShownNotActedOn(t *testing.T) {
+	c, _ := proposeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "propose: devm.yaml: line 3: \x1b[2Kbad\r value\ufe0f", http.StatusConflict)
+	})
+
+	var code int
+	out := captureStderr(t, func() { code = runProposeTest(t, c, "test") })
+	assert.Equal(t, 2, code)
+	assert.Contains(t, out, `line 3: <U+001B>[2Kbad<U+000D> value<U+FE0F>`)
+	assert.NotContains(t, out, "\x1b")
+}
+
+// The Mac CLI against the daemon's real propose route: a recorded
+// proposal exits 0, its answer (with the approve hint) is shown, and the
+// metadata is written. Pins the status-code contract between the two
+// sides, which hand-written fakes cannot.
+func TestPropose_AgainstTheDaemonsHandler(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "sapi-propose-")
+	require.NoError(t, err)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	t.Setenv("HOME", dir)
+	err = identity.Prod.EnsureRuntimeDir()
+	require.NoError(t, err)
+	srv, _ := daemontest.New(t, identity.Prod, wire.Build{}, host.NewStateCache(), route.New(identity.Prod.TLD))
+	ln, err := srv.Listen()
+	require.NoError(t, err)
+	srv.ServeForTest(t, ln)
+
+	project := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(project, "devm.yaml"), []byte("project:\n  name: p\n"), 0o644))
+	withDiscoverProject(t, LocalProject{MacCwd: project, Name: "p"}, nil)
+
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stdout = w
+	t.Cleanup(func() { os.Stdout = orig })
+	code := runProposeTest(t, client.New(identity.Prod), "add x")
+	require.NoError(t, w.Close())
+	os.Stdout = orig
+	out, err := io.ReadAll(r)
+	require.NoError(t, err)
+
+	assert.Equal(t, 0, code)
+	assert.Contains(t, string(out), "propose: recorded — changed: devm.yaml")
+	assert.Contains(t, string(out), "devm approve")
+	meta, ok, err := host.ReadLastProposal(identity.Prod, "p")
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, "mac", meta.Source)
+	assert.Equal(t, "add x", meta.Reason)
 }

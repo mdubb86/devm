@@ -35,21 +35,21 @@ func TestRenderInstallScript_PreservesLiterals(t *testing.T) {
 		"ssh unmask must survive templating")
 }
 
-func TestRenderInstallScript_EnablesAndRestartsGdevmServe(t *testing.T) {
+func TestRenderInstallScript_EnablesAndRestartsDevmServe(t *testing.T) {
 	// Pins that a cold-start (and any re-run of install.sh, which is
 	// also the bundle-refresh / reconcile path — see
 	// devmbundle.GuestInstallScript) reloads systemd, enables
-	// gdevm-serve, and restarts it so a refreshed binary is picked up.
+	// devm-serve, and restarts it so a refreshed binary is picked up.
 	body, err := RenderInstallScript("0.18.1")
 	require.NoError(t, err)
 	s := string(body)
 	assert.Contains(t, s, "systemctl daemon-reload")
-	assert.Contains(t, s, "systemctl enable gdevm-serve.service")
-	assert.Contains(t, s, "systemctl restart gdevm-serve.service")
+	assert.Contains(t, s, "systemctl enable devm-serve.service")
+	assert.Contains(t, s, "systemctl restart devm-serve.service")
 }
 
-func TestRenderInstallScript_ChownsGdevmLogsBeforeRestart(t *testing.T) {
-	// gdevm-serve runs as the devm user, so /var/log/gdevm must be
+func TestRenderInstallScript_ChownsDevmLogsBeforeRestart(t *testing.T) {
+	// devm-serve runs as the devm user, so /var/log/devm must be
 	// devm-owned before the service restarts; systemd's LogsDirectory=
 	// only chowns on create, so this chown is what covers the directory
 	// surviving across reinstalls. Ordering matters — chown before
@@ -58,26 +58,26 @@ func TestRenderInstallScript_ChownsGdevmLogsBeforeRestart(t *testing.T) {
 	require.NoError(t, err)
 	s := string(body)
 
-	chownIdx := strings.Index(s, "chown -R devm:devm /var/log/gdevm")
-	require.NotEqual(t, -1, chownIdx, "chown of /var/log/gdevm must be present")
+	chownIdx := strings.Index(s, "chown -R devm:devm /var/log/devm")
+	require.NotEqual(t, -1, chownIdx, "chown of /var/log/devm must be present")
 
-	restartIdx := strings.Index(s, "systemctl restart gdevm-serve.service")
-	require.NotEqual(t, -1, restartIdx, "gdevm-serve restart must be present")
+	restartIdx := strings.Index(s, "systemctl restart devm-serve.service")
+	require.NotEqual(t, -1, restartIdx, "devm-serve restart must be present")
 
 	assert.Less(t, chownIdx, restartIdx,
-		"chown of /var/log/gdevm must run before the gdevm-serve restart")
+		"chown of /var/log/devm must run before the devm-serve restart")
 
 	// The install -d ahead of the chown must also be present so the
 	// cold-install case (directory absent) lands here with the right
 	// ownership and mode without relying on systemd's create path.
-	installDirIdx := strings.Index(s, "install -d -o devm -g devm -m 0755 /var/log/gdevm")
-	require.NotEqual(t, -1, installDirIdx, "install -d of /var/log/gdevm must be present")
+	installDirIdx := strings.Index(s, "install -d -o devm -g devm -m 0755 /var/log/devm")
+	require.NotEqual(t, -1, installDirIdx, "install -d of /var/log/devm must be present")
 	assert.Less(t, installDirIdx, chownIdx,
-		"install -d of /var/log/gdevm must precede its chown")
+		"install -d of /var/log/devm must precede its chown")
 }
 
-func TestRenderInstallScript_RestartsGdevmServeAfterBinInstalled(t *testing.T) {
-	// gdevm-serve's ExecStart points at /usr/local/bin/gdevm, which the
+func TestRenderInstallScript_RestartsDevmServeAfterBinInstalled(t *testing.T) {
+	// devm-serve's ExecStart points at /usr/local/bin/devm, which the
 	// "for f in /opt/devm/bin/*" loop is what installs. On a cold VM
 	// boot nothing else puts a binary there first, so the restart must
 	// come strictly after that loop — restarting before it exists makes
@@ -90,11 +90,11 @@ func TestRenderInstallScript_RestartsGdevmServeAfterBinInstalled(t *testing.T) {
 	binLoopIdx := strings.Index(s, "for f in /opt/devm/bin/*")
 	require.NotEqual(t, -1, binLoopIdx, "bin install loop must be present")
 
-	restartIdx := strings.Index(s, "systemctl restart gdevm-serve.service")
-	require.NotEqual(t, -1, restartIdx, "gdevm-serve restart must be present")
+	restartIdx := strings.Index(s, "systemctl restart devm-serve.service")
+	require.NotEqual(t, -1, restartIdx, "devm-serve restart must be present")
 
 	assert.Less(t, binLoopIdx, restartIdx,
-		"gdevm-serve restart must run after the /opt/devm/bin/* install loop, not before")
+		"devm-serve restart must run after the /opt/devm/bin/* install loop, not before")
 }
 
 func TestRenderInstallScript_RejectsEmptyVersion(t *testing.T) {
@@ -134,7 +134,7 @@ func TestRenderInstallScript_HasClientSSHSection(t *testing.T) {
 	require.NotEqual(t, -1, rmIdx, "else-branch rm step must be present")
 	// Pin the reload to the else-branch itself (before the closing `fi`
 	// of the client-SSH block) so we don't silently match a later
-	// daemon-reload from the gdevm-serve or filestash sections.
+	// daemon-reload from the devm-serve or filestash sections.
 	elseEnd := strings.Index(s[rmIdx:], "\nfi\n")
 	require.NotEqual(t, -1, elseEnd, "else-branch close must follow the rm")
 	elseBranch := s[rmIdx : rmIdx+elseEnd]
@@ -228,14 +228,14 @@ func TestRenderInstallScript_OrphanSnapshotCleanup(t *testing.T) {
 		"orphan cleanup must remove the stale unit files")
 }
 
-func TestRenderInstallScript_SnapshotBlockAfterUserUnitsBeforeGdevm(t *testing.T) {
+func TestRenderInstallScript_SnapshotBlockAfterUserUnitsBeforeDevm(t *testing.T) {
 	body, err := RenderInstallScript("0.18.1")
 	require.NoError(t, err)
 	s := string(body)
 	// The snapshot section depends on the user-units loop having
 	// landed `.service`/`.timer` files under /opt/devm/systemd — and
-	// on the bin loop having staged /usr/local/bin/gdevm (ExecStart
-	// target) — before we enable any timer. The gdevm-serve restart
+	// on the bin loop having staged /usr/local/bin/devm (ExecStart
+	// target) — before we enable any timer. The devm-serve restart
 	// block must stay last so a timer can't fire before the serve
 	// binary is in place.
 	userUnitsIdx := strings.Index(s, "for f in /opt/devm/systemd/*.service")
@@ -244,13 +244,13 @@ func TestRenderInstallScript_SnapshotBlockAfterUserUnitsBeforeGdevm(t *testing.T
 	snapshotIdx := strings.Index(s, "/opt/devm/snapshots/manifest")
 	require.NotEqual(t, -1, snapshotIdx, "snapshot block must be present")
 
-	gdevmRestartIdx := strings.Index(s, "systemctl restart gdevm-serve.service")
-	require.NotEqual(t, -1, gdevmRestartIdx, "gdevm-serve restart must be present")
+	devmRestartIdx := strings.Index(s, "systemctl restart devm-serve.service")
+	require.NotEqual(t, -1, devmRestartIdx, "devm-serve restart must be present")
 
 	assert.Less(t, userUnitsIdx, snapshotIdx,
 		"snapshot block must run after the user-units loop that stages /etc/systemd/system/")
-	assert.Less(t, snapshotIdx, gdevmRestartIdx,
-		"snapshot block must precede the gdevm-serve restart")
+	assert.Less(t, snapshotIdx, devmRestartIdx,
+		"snapshot block must precede the devm-serve restart")
 }
 
 func TestRenderInstallScript_DifferentVersionsProduceDifferentOutput(t *testing.T) {
@@ -366,4 +366,121 @@ func TestRenderInstallScript_PassesShSyntaxCheck(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, body, 0o600))
 	out, err := exec.Command(dash, "-n", path).CombinedOutput()
 	require.NoError(t, err, string(out))
+}
+
+// The bundle is extracted over /opt/devm without clearing it, so a
+// script the approved config no longer has (a deleted devm.me.sh) must
+// be removed by install.sh, or the snapshot hooks keep sourcing it.
+func TestRenderInstallScript_RemovesUserScriptsTheBundleDoesNotList(t *testing.T) {
+	body, err := RenderInstallScript("0.18.1")
+	require.NoError(t, err)
+	block := section(t, string(body), "# --- User scripts", "# --- Snapshot timers")
+
+	cases := []struct {
+		name     string
+		manifest string
+		want     map[string]bool
+	}{
+		{"both listed", "devm.sh\ndevm.me.sh\n", map[string]bool{"devm.sh": true, "devm.me.sh": true}},
+		{"devm.me.sh deleted", "devm.sh\n", map[string]bool{"devm.sh": true, "devm.me.sh": false}},
+		{"neither", "", map[string]bool{"devm.sh": false, "devm.me.sh": false}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			require.NoError(t, os.MkdirAll(filepath.Join(root, "user-scripts"), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(root, "user-scripts", "manifest"), []byte(tc.manifest), 0o644))
+			for _, f := range []string{"devm.sh", "devm.me.sh", "install.sh"} {
+				require.NoError(t, os.WriteFile(filepath.Join(root, f), []byte("x"), 0o644))
+			}
+			script := "set -e\n" + strings.ReplaceAll(block, "/opt/devm", root)
+			out, err := exec.Command("/bin/sh", "-c", script).CombinedOutput()
+			require.NoError(t, err, string(out))
+			for f, kept := range tc.want {
+				_, statErr := os.Stat(filepath.Join(root, f))
+				assert.Equal(t, kept, statErr == nil, "%s kept", f)
+			}
+			_, statErr := os.Stat(filepath.Join(root, "install.sh"))
+			assert.NoError(t, statErr, "only the two user scripts are ever removed")
+		})
+	}
+}
+
+// A guest installed before the binary was named devm runs
+// gdevm-serve.service from /usr/local/bin/gdevm. install.sh stops and
+// removes both, and moves the old daemon's run state to /var/log/devm,
+// before any unit or binary is installed and before devm-serve starts:
+// otherwise the bundle's stale staged copies are reinstalled, and two
+// daemons bind the guest API port.
+func TestRenderInstallScript_RemovesTheFormerGuestBinaryAndDaemon(t *testing.T) {
+	body, err := RenderInstallScript("0.18.1")
+	require.NoError(t, err)
+	s := string(body)
+	const start = "# --- Former guest binary name"
+	block := section(t, s, start, "# --- CA install")
+	for _, later := range []string{"# --- systemd unit files", "for f in /opt/devm/bin/*; do", "systemctl restart devm-serve.service"} {
+		i := strings.Index(s, later)
+		require.NotEqual(t, -1, i, "missing %q", later)
+		assert.Less(t, strings.Index(s, start), i, "the cleanup must run before %q", later)
+	}
+
+	run := func(t *testing.T, root string) string {
+		t.Helper()
+		stubs := t.TempDir()
+		calls := filepath.Join(root, "systemctl.calls")
+		require.NoError(t, os.WriteFile(filepath.Join(stubs, "systemctl"), []byte("#!/bin/sh\necho \"$*\" >> "+calls+"\n"), 0o755))
+		script := "set -e\n" + block
+		for _, dir := range []string{"/etc/systemd/system", "/usr/local/bin", "/opt/devm", "/var/log"} {
+			script = strings.ReplaceAll(script, dir+"/", root+dir+"/")
+			script = strings.ReplaceAll(script, dir+" ", root+dir+" ")
+		}
+		cmd := exec.Command("/bin/sh", "-c", script)
+		cmd.Env = append(os.Environ(), "PATH="+stubs+":"+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+		got, err := os.ReadFile(calls)
+		if os.IsNotExist(err) {
+			return ""
+		}
+		require.NoError(t, err)
+		return string(got)
+	}
+
+	t.Run("a guest with the former binary", func(t *testing.T) {
+		root := t.TempDir()
+		files := map[string]string{
+			"/etc/systemd/system/gdevm-serve.service": "unit",
+			"/usr/local/bin/gdevm":                    "elf",
+			"/opt/devm/bin/gdevm":                     "elf",
+			"/opt/devm/systemd/gdevm-serve.service":   "unit",
+			"/var/log/gdevm/web.state":                `{"version":1}`,
+			"/var/log/gdevm/web.log":                  "output",
+		}
+		for p, body := range files {
+			require.NoError(t, os.MkdirAll(filepath.Dir(root+p), 0o755))
+			require.NoError(t, os.WriteFile(root+p, []byte(body), 0o644))
+		}
+
+		calls := run(t, root)
+
+		assert.Equal(t, "disable --now gdevm-serve.service\ndaemon-reload\n", calls)
+		for p := range files {
+			_, err := os.Stat(root + p)
+			assert.True(t, os.IsNotExist(err), "%s is still there", p)
+		}
+		_, err := os.Stat(root + "/var/log/gdevm")
+		assert.True(t, os.IsNotExist(err), "/var/log/gdevm is still there")
+		for name, want := range map[string]string{"web.state": `{"version":1}`, "web.log": "output"} {
+			got, err := os.ReadFile(root + "/var/log/devm/" + name)
+			require.NoError(t, err, "%s was not moved to /var/log/devm", name)
+			assert.Equal(t, want, string(got))
+		}
+	})
+
+	t.Run("a guest without it", func(t *testing.T) {
+		root := t.TempDir()
+		assert.Empty(t, run(t, root))
+		_, err := os.Stat(root + "/var/log/devm")
+		assert.True(t, os.IsNotExist(err), "nothing to move, so nothing is created")
+	})
 }

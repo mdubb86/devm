@@ -17,7 +17,8 @@ Two routing patterns are combined:
 
 - **HTTP services** — Kong (`api`), Studio, Mailpit — are HTTP-fronted
   on both sides: the daemon's ProxyServer serves them to the Mac, its
-  guest-origin listener serves them inside the VM, both with devm's CA.
+  guest-origin listener serves them inside the VM (browser CA on the Mac,
+  guest CA in the VM).
   One `hostname:` per service.
 - **Postgres** (raw TCP) — `direct: true`, so it's raw TCP end-to-end
   instead of HTTP-fronted. A reverse proxy can't front the Postgres
@@ -93,9 +94,6 @@ install() {
   rm /tmp/supabase.deb
 }
 ```
-
-Then `devm route vm` (auto-applied on `devm start` when no routes exist)
-points every hostname at the VM.
 
 ## Container image egress: pick one
 

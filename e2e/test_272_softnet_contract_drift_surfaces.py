@@ -20,7 +20,7 @@ Steps:
      in the running process).
   5. Assert `devm status` prints the drift block (project name + the
      restart hint `devm stop && devm start`).
-  6. Assert the daemon out log carries the one-line `softnet-drift:`
+  6. Assert the daemon log carries the one-line `softnet-drift:`
      notice emitted during daemon-startup VM rediscovery.
 
 Marked `install` (auto-applied by conftest via the `service restart`
@@ -30,22 +30,22 @@ test_205.
 """
 from __future__ import annotations
 import os
-import shutil
 import subprocess
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+
+from helpers.daemon_log import daemon_log_msgs
+from helpers.slot import DEVM_E2E_BIN
 
 pytestmark = pytest.mark.install
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONTRACT_GO = REPO_ROOT / "internal" / "softnet" / "contract.go"
-DEVM_E2E_BIN = REPO_ROOT / "bin" / "devm-e2e"
+BUILT_BIN = REPO_ROOT / "bin" / "devm-e2e"
 DRIFT_VARIANT_BIN = REPO_ROOT / "bin" / "devm-e2e-drift"
-INSTALLED_BIN = Path("/usr/local/bin/devm-e2e")
-DAEMON_OUT_LOG = Path.home() / "Library" / "Logs" / "com.devm.e2e.service.out.log"
-DAEMON_SOCK = Path.home() / "Library" / "Application Support" / "devm-e2e" / "devm.sock"
 
 # One comment appended to contract.go — enough to shift the sha256.
 # Lives inline here because this test is the ONLY caller that builds
@@ -73,11 +73,12 @@ def _build_drift_variant() -> None:
         ldflags = (
             f"-X main.Commit={commit}-drift "
             f"-X main.Fingerprint={fingerprint} "
-            f"-X github.com/mdubb86/devm/internal/identity.Profile=e2e"
+            "-X github.com/mdubb86/devm/internal/identity.Profile=e2e"
         )
         subprocess.run(
             ["go", "build", "-ldflags", ldflags, "-o", str(DRIFT_VARIANT_BIN), "./cmd/devm"],
             cwd=str(REPO_ROOT), check=True, timeout=180,
+            env={**os.environ, "CGO_ENABLED": "0"},
         )
         subprocess.run(
             ["codesign", "--sign", "-", "--force", "--options=runtime",
@@ -88,33 +89,12 @@ def _build_drift_variant() -> None:
         CONTRACT_GO.write_bytes(original)
 
 
-def _wait_daemon_socket(timeout: float = 30.0) -> None:
-    """Daemon-restart handoff: the LaunchDaemon tears down the old
-    process and brings up a new one. During that window the socket
-    file briefly disappears. `devm status` returns rc=0 even then
-    (test_205 documents the same quirk), so poll the socket directly.
-    """
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if DAEMON_SOCK.exists():
-            return
-        time.sleep(0.1)
-    raise AssertionError(f"devm-e2e socket never appeared at {DAEMON_SOCK} within {timeout}s")
-
-
-def _tail_log(path: Path, start_offset: int) -> str:
-    with path.open("rb") as f:
-        f.seek(start_offset)
-        return f.read().decode(errors="replace")
-
-
 @pytest.mark.timeout(300)
 def test_softnet_drift_surfaces_in_status(devm, workspace):
-    assert DEVM_E2E_BIN.exists(), (
-        f"bin/devm-e2e missing — run `just e2e-install test_272_softnet_contract_drift_surfaces` "
-        f"rather than invoking pytest directly; e2e-install's prereq builds it."
+    assert BUILT_BIN.exists(), (
+        "bin/devm-e2e missing — run `just e2e-install test_272_softnet_contract_drift_surfaces` "
+        "rather than invoking pytest directly; e2e-install's prereq builds it."
     )
-    assert DAEMON_OUT_LOG.exists(), f"daemon out log missing at {DAEMON_OUT_LOG}"
 
     # 1. Build the drift variant (inline — only this test needs it).
     _build_drift_variant()
@@ -124,7 +104,7 @@ def test_softnet_drift_surfaces_in_status(devm, workspace):
         # 2. Install drift variant + restart daemon → softnet will spawn
         #    with the drift ContractSHA on the next `devm start`.
         r = subprocess.run(
-            ["sudo", "install", "-m", "755", str(DRIFT_VARIANT_BIN), str(INSTALLED_BIN)],
+            ["sudo", "install", "-m", "755", str(DRIFT_VARIANT_BIN), str(DEVM_E2E_BIN)],
             capture_output=True, timeout=30,
         )
         assert r.returncode == 0, f"install drift variant failed:\n{r.stderr.decode()!r}"
@@ -136,10 +116,10 @@ def test_softnet_drift_surfaces_in_status(devm, workspace):
         assert r.returncode == 0, (
             f"service restart (drift) failed:\n{r.stderr.decode()!r}"
         )
-        _wait_daemon_socket()
 
         # 3. Start the VM. Softnet carries the drift ContractSHA.
         workspace.write_devmyaml(no_repo=True)
+        devm.approve()
         r = subprocess.run(
             [devm.path, "start"],
             cwd=str(workspace.path), capture_output=True, timeout=240,
@@ -150,12 +130,12 @@ def test_softnet_drift_surfaces_in_status(devm, workspace):
         #    restart daemon. Softnet keeps its drift-binary mmap; the
         #    daemon now has the current ContractSHA.
         r = subprocess.run(
-            ["sudo", "install", "-m", "755", str(DEVM_E2E_BIN), str(INSTALLED_BIN)],
+            ["sudo", "install", "-m", "755", str(BUILT_BIN), str(DEVM_E2E_BIN)],
             capture_output=True, timeout=30,
         )
         assert r.returncode == 0, f"reinstall current failed:\n{r.stderr.decode()!r}"
 
-        log_cursor = DAEMON_OUT_LOG.stat().st_size
+        t0 = datetime.now(timezone.utc)
         r = subprocess.run(
             [devm.path, "service", "restart"],
             capture_output=True, timeout=90,
@@ -163,7 +143,6 @@ def test_softnet_drift_surfaces_in_status(devm, workspace):
         assert r.returncode == 0, (
             f"service restart (current) failed:\n{r.stderr.decode()!r}"
         )
-        _wait_daemon_socket()
         # Daemon runs discoverSoftnet per project on startup; give the
         # per-project goroutine a beat to probe + log drift.
         time.sleep(3)
@@ -184,35 +163,40 @@ def test_softnet_drift_surfaces_in_status(devm, workspace):
             f"devm status drift block missing restart hint:\n{out}"
         )
 
-        # 6. Daemon startup drift notice landed in the out log.
-        time.sleep(0.5)  # log buffer flush
-        new_log = _tail_log(DAEMON_OUT_LOG, log_cursor)
+        # 6. Daemon startup drift notice landed in the daemon log.
+        new_log = "\n".join(daemon_log_msgs(devm.path, t0))
         assert "softnet-drift" in new_log, (
-            f"daemon out log missing softnet-drift notice after restart.\n"
+            "daemon log missing softnet-drift notice after restart.\n"
             f"got (tail):\n{new_log[-2000:]}"
         )
         assert workspace.vm_name in new_log, (
-            f"daemon out log drift line doesn't name the drifted project.\n"
+            "daemon log drift line doesn't name the drifted project.\n"
             f"got (tail):\n{new_log[-2000:]}"
         )
 
     finally:
-        # Teardown the VM, then restore the current devm-e2e so later
-        # tests see a non-drifted environment. Best-effort — a teardown
-        # failure here shouldn't mask the earlier assertion result.
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=90,
-        )
-        subprocess.run(
-            ["sudo", "install", "-m", "755", str(DEVM_E2E_BIN), str(INSTALLED_BIN)],
-            capture_output=True, timeout=30,
-        )
-        subprocess.run(
-            [devm.path, "service", "restart"],
-            capture_output=True, timeout=90,
-        )
-        try:
-            DRIFT_VARIANT_BIN.unlink()
-        except FileNotFoundError:
-            pass
+        # Tear down under the drifted daemon first, then restore the
+        # current devm-e2e so later tests see a non-drifted environment.
+        # Every step runs; a failure is raised once the restore has been
+        # attempted.
+        failures = []
+        for argv, cwd, timeout in (
+            ([devm.path, "teardown", "--yes"], str(workspace.path), 90),
+            (["sudo", "install", "-m", "755", str(BUILT_BIN), str(DEVM_E2E_BIN)], None, 30),
+            ([devm.path, "service", "restart"], None, 90),
+        ):
+            try:
+                r = subprocess.run(
+                    argv, cwd=cwd, capture_output=True, text=True, timeout=timeout,
+                )
+            except subprocess.TimeoutExpired:
+                failures.append(f"{' '.join(argv)} timed out after {timeout}s")
+                continue
+            if r.returncode != 0:
+                failures.append(
+                    f"{' '.join(argv)} exited {r.returncode}:\n"
+                    f"stdout:\n{r.stdout}\nstderr:\n{r.stderr}"
+                )
+        DRIFT_VARIANT_BIN.unlink(missing_ok=True)
+        if failures:
+            pytest.fail("cleanup failed:\n\n" + "\n\n".join(failures))

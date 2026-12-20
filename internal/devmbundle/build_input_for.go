@@ -1,11 +1,7 @@
 package devmbundle
 
 import (
-	"errors"
 	"fmt"
-	"io/fs"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/mdubb86/devm/internal/docker"
@@ -20,20 +16,25 @@ import (
 // (new bundled binary, new env template, new blob) gets added
 // here and every bundle-pipe entry point picks it up.
 //
-// macCwd is the project's Mac-side directory — where devm.yaml
-// lives and where devm.sh / devm.me.sh are read from so the
-// in-guest snapshot hook runner can source them. Empty macCwd
-// (e.g. the drift-refresh path where only the StateSnapshot.Cfg
-// is available) leaves the hook-source fields empty.
+// The devm.sh and devm.me.sh the bundle ships, for the in-guest
+// snapshot hook runner to source, are cfg's own (cfg.Files): the bytes
+// it was parsed from, never the working copies the guest can rewrite.
 //
-// The paths differ ONLY in which cfg they pass — reconcile passes
-// on-disk cfg (approve-gated), RefreshGuestBundle passes
-// StateSnapshot.Cfg (last-applied). This helper does not know
-// which caller invoked it and does not enforce approve semantics —
-// that is the caller's responsibility.
+// repoRoot is the project's Mac-side directory, where devm.yaml lives.
+// The commands manifest derives a URL-nil, label-nil repo's guest path
+// from its basename.
+//
+// templates are cfg's template installers by basename (see
+// BuildInput.Templates). The paths differ ONLY in which cfg and
+// templates they pass — reconcile passes the approved cfg and its fresh
+// rendering, RefreshGuestBundle passes StateSnapshot.Cfg (last-applied)
+// and the rendering it recorded. This helper does not know which caller
+// invoked it and does not enforce approve semantics — that is the
+// caller's responsibility.
 func BuildInputFor(
 	cfg schema.Config,
-	repoRoot, macCwd, daemonRuntimeDir, tld string,
+	templates map[string]string,
+	repoRoot, daemonRuntimeDir, tld string,
 	caPEM, sshAuthPub, sshHostPriv, sshHostPub []byte,
 ) (BuildInput, error) {
 	commandsManifest, err := render.RenderCommandsManifest(cfg, repoRoot)
@@ -44,30 +45,21 @@ func BuildInputFor(
 	if err != nil {
 		return BuildInput{}, fmt.Errorf("extract mutagen agent: %w", err)
 	}
-	devmSh, err := ReadOptionalFile(macCwd, "devm.sh")
-	if err != nil {
-		return BuildInput{}, fmt.Errorf("read devm.sh: %w", err)
-	}
-	devmMeSh, err := ReadOptionalFile(macCwd, "devm.me.sh")
-	if err != nil {
-		return BuildInput{}, fmt.Errorf("read devm.me.sh: %w", err)
-	}
 	in := BuildInput{
 		Cfg:                    cfg,
-		RepoRoot:               repoRoot,
-		DaemonRuntimeDir:       daemonRuntimeDir,
+		Templates:              templates,
 		TLD:                    tld,
 		CARootPEM:              caPEM,
 		SSHAuthorizedPubkey:    sshAuthPub,
 		SSHHostPriv:            sshHostPriv,
 		SSHHostPub:             sshHostPub,
-		Gdevm:                  guestbin.Gdevm(),
+		GuestDevm:              guestbin.Devm(),
 		CommandsManifest:       commandsManifest,
 		MutagenAgentLinuxArm64: mutagenAgent,
 		MutagenVersion:         strings.TrimPrefix(mutagen.EmbeddedVersion(), "v"),
 		SizingConf:             render.RenderSizingConf(cfg),
-		DevmSh:                 devmSh,
-		DevmMeSh:               devmMeSh,
+		DevmSh:                 cfg.Files.DevmSH,
+		DevmMeSh:               cfg.Files.DevmMeSH,
 	}
 	if cfg.DockerEnabled() {
 		in.DockerRuncShim = docker.Shim()
@@ -87,23 +79,4 @@ func BuildInputFor(
 		in.SSHAgentBridgeUnit = f.AgentBridgeUnit
 	}
 	return in, nil
-}
-
-// ReadOptionalFile returns the bytes of dir/name when the file exists,
-// nil when it does not, and a real error for anything else. An empty
-// dir short-circuits to nil — callers without a macCwd (drift-refresh)
-// don't attempt the read. Shared with the cold-start provisioner so
-// both paths read the user's devm.sh / devm.me.sh the same way.
-func ReadOptionalFile(dir, name string) ([]byte, error) {
-	if dir == "" {
-		return nil, nil
-	}
-	body, err := os.ReadFile(filepath.Join(dir, name))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return body, nil
 }

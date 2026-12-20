@@ -5,7 +5,7 @@ devm's mutagen.CLI.SyncList (internal/mutagen/cli.go) parses this
 output with `json.Unmarshal`. `null` would unmarshal to a nil slice
 (handled fine but semantically wrong); a non-zero exit code with
 "no sessions" in stderr would surface as a fatal error to callers
-(BuildEntities → SetupPhase → provisionAndAttach). Both alternatives
+(BuildEntities → SetupVolumesPhase → provisionAndAttach). Both alternatives
 would break devm's expectation that an empty session list is a normal,
 non-error state — the exact state a fresh mutagen daemon is in every
 time devm boots one.
@@ -27,7 +27,7 @@ def test_sync_list_empty_returns_json_array():
         )
         # Non-zero exit would surface as an error in devm's SyncList
         # and break every code path that lists (BuildEntities,
-        # SetupPhase's find-existing check, StopPhase's flush pass).
+        # SetupVolumesPhase's find-existing check, StopPhase's flush pass).
         assert r.returncode == 0, (
             f"empty-state `sync list` must exit 0, got rc={r.returncode!r} "
             f"stderr={r.stderr!r}"

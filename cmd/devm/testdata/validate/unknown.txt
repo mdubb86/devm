@@ -1,0 +1,2 @@
+-- error
+<cwd>/devm.yaml: unknown field "not_a_real_field" at top-level — valid: project, base_image, docker, network, env, services, snapshots, cron, path, packages, disk, memory, cpu, swap, volumes, repos, guest, mac_services, peer_services, ssh

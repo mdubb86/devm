@@ -24,7 +24,7 @@ export class DaemonHTTPError extends Error {
 // devm-testproxy's TCP listener instead via window.__DEVM_API_BASE__ — e.g.
 // "http://127.0.0.1:PORT", with no "/vm" segment, since devm-testproxy
 // forwards paths straight through to the daemon's actual routes
-// (/status/all, /version, /handshake — see internal/serviceapi), which
+// (/status/all, /version, /handshake — see internal/operator), which
 // aren't "/vm"-prefixed.
 function resolveBaseURL(): string {
   return window.__DEVM_API_BASE__ ?? 'devm-api://vm';

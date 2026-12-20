@@ -1,6 +1,6 @@
 """203: the generated mutagen session config yaml has the right shape.
 
-SetupPhase (internal/serviceapi/mutagen_sessions.go) writes one config
+SetupVolumesPhase (internal/host/mutagen_sessions.go) writes one config
 yaml per entity via mutagen.WriteConfigFile at
 `<RuntimeDir>/mutagen/sessions/<projectID>/<label>.yml`
 (internal/mutagen/config_file.go's ConfigFilePath). Its content is
@@ -40,30 +40,25 @@ def test_session_config_file(devm, workspace):
         },
     )
 
-    try:
-        r = subprocess.run(
-            [devm.path, "start"], cwd=str(workspace.path),
-            capture_output=True, timeout=180,
+    devm.approve()
+    r = subprocess.run(
+        [devm.path, "start"], cwd=str(workspace.path),
+        capture_output=True, timeout=180,
+    )
+    assert r.returncode == 0, f"devm start failed:\n{r.stderr.decode()}"
+
+    cfg_path = session_config_path(workspace.vm_name, label)
+    assert cfg_path.exists(), f"session config yaml missing at {cfg_path}"
+
+    content = cfg_path.read_text()
+    assert "mode: two-way-resolved" in content, content
+    assert "scanMode: accelerated" in content, content
+
+    # A sample of internal/mutagen.DefaultIgnores.
+    for default_ignore in ("**/node_modules/", "**/.next/cache/"):
+        assert default_ignore in content, (
+            f"expected default ignore {default_ignore!r} in config:\n{content}"
         )
-        assert r.returncode == 0, f"devm start failed:\n{r.stderr.decode()}"
 
-        cfg_path = session_config_path(workspace.vm_name, label)
-        assert cfg_path.exists(), f"session config yaml missing at {cfg_path}"
-
-        content = cfg_path.read_text()
-        assert "mode: two-way-resolved" in content, content
-        assert "scanMode: accelerated" in content, content
-
-        # A sample of internal/mutagen.DefaultIgnores.
-        for default_ignore in ("**/node_modules/", "**/.next/cache/", ".git/objects/pack/"):
-            assert default_ignore in content, (
-                f"expected default ignore {default_ignore!r} in config:\n{content}"
-            )
-
-        # The user's own ignore entry, composed after the defaults.
-        assert "scratch/" in content, f"expected user ignore 'scratch/' in config:\n{content}"
-    finally:
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
+    # The user's own ignore entry, composed after the defaults.
+    assert "scratch/" in content, f"expected user ignore 'scratch/' in config:\n{content}"

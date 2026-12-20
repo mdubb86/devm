@@ -16,6 +16,7 @@ def test_disk_override_grows_root_fs(workspace, devm, sandbox_name):
     # to come up well above the default after growpart/resize2fs.
     workspace.write_devmyaml(disk="64G")
 
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path),

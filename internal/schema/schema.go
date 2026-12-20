@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/mdubb86/devm/internal/mutagen/syncname"
+	"github.com/mdubb86/devm/internal/projectdir"
 	"gopkg.in/yaml.v3"
 )
 
@@ -21,6 +23,15 @@ import (
 // it. tart disk resize is grow-only, so overrides below this are
 // rejected.
 const DefaultDiskSizeGB = 32
+
+// DefaultMemoryMB and DefaultCPU are devm's defaults: the memory (in
+// MB) and virtual CPU count every VM gets when its config sets no
+// `memory:` or `cpu:`. devm sets them on each start, so they are the
+// same for every VM whatever it was cloned from.
+const (
+	DefaultMemoryMB = 4096
+	DefaultCPU      = 4
+)
 
 // SecretRef is the in-memory representation of a YAML `!secret <name>`
 // tagged value. Resolved to a literal at iron-proxy spawn time by
@@ -119,7 +130,7 @@ var volumeNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
 // validateVolumes checks the top-level Volumes map. Emitted errors
 // name the offending volume key so users see exactly which entry to
 // fix.
-func (c Config) validateVolumes(workspaceRoot string) error {
+func (c Config) validateVolumes(macCwd string) error {
 	if len(c.Volumes) == 0 {
 		return nil
 	}
@@ -163,26 +174,45 @@ func (c Config) validateVolumes(workspaceRoot string) error {
 		byPath[path] = name
 	}
 
-	// Third: no overlap with the workspace mount root. The workspace
-	// is virtiofs-mounted at the same absolute path in the guest as
-	// on the Mac (mirrored per vm.go). A volume mounted at the
-	// workspace root or any subpath would collide with the workspace
-	// bind. Only enforceable when workspaceRoot is known
-	// (ValidateWithRoot); plain Validate() with empty workspaceRoot
-	// skips this check.
-	if workspaceRoot == "" {
-		return nil
+	// Third: no overlap with a repo clone. Every repo is cloned at
+	// GuestHomeDir/<label>, so a volume at GuestHomeDir or above it
+	// would sync over every clone, and one at a clone or inside it
+	// would sync over that repo's files. A URL-nil primary's label
+	// comes from the Mac cwd; with macCwd unknown (plain Validate)
+	// that one clone path is skipped.
+	repoNames := make([]string, 0, len(c.Repos))
+	for n := range c.Repos {
+		repoNames = append(repoNames, n)
 	}
-	cleanedRoot := filepath.Clean(workspaceRoot)
-	rootPrefix := cleanedRoot + string(filepath.Separator)
+	sort.Strings(repoNames)
 	for _, name := range names {
 		vp := filepath.Clean(c.Volumes[name].Path)
-		if vp == cleanedRoot || strings.HasPrefix(vp, rootPrefix) {
-			return fmt.Errorf(`volumes.%s: guest path %q overlaps the workspace mount root %q`,
-				name, c.Volumes[name].Path, cleanedRoot)
+		if isPathWithin(GuestHomeDir, vp) {
+			return fmt.Errorf(`volumes.%s: guest path %q contains %s, where repos are cloned`,
+				name, c.Volumes[name].Path, GuestHomeDir)
+		}
+		for _, repoName := range repoNames {
+			r := c.Repos[repoName]
+			if r.Label == nil && r.URL == nil && macCwd == "" {
+				continue
+			}
+			clone := filepath.Join(GuestHomeDir, r.ResolveLabel(macCwd))
+			if isPathWithin(vp, clone) {
+				return fmt.Errorf(`volumes.%s: guest path %q is inside repos.%s's clone at %q`,
+					name, c.Volumes[name].Path, repoName, clone)
+			}
 		}
 	}
 	return nil
+}
+
+// isPathWithin reports whether path is dir or lies under it. Both are
+// clean absolute paths.
+func isPathWithin(path, dir string) bool {
+	if path == dir || dir == "/" {
+		return true
+	}
+	return strings.HasPrefix(path, dir+string(filepath.Separator))
 }
 
 type Template struct {
@@ -532,6 +562,12 @@ func (p Project) Validate() error {
 	if strings.ContainsAny(p.Name, "/\\") || strings.Contains(p.Name, "..") {
 		return fmt.Errorf("project.name %q: '/', '\\', and '..' not allowed", p.Name)
 	}
+	if err := syncname.CheckName(p.Name); err != nil {
+		return fmt.Errorf("project.name %q cannot name the project's mutagen sessions: %w", p.Name, err)
+	}
+	if ReservedProjectIDs[p.Name] {
+		return fmt.Errorf("project.name %q collides with a devm-internal storage dir — pick another name", p.Name)
+	}
 	return nil
 }
 
@@ -812,6 +848,23 @@ type DockerConfig struct {
 	BuildCache *string `yaml:"buildCache,omitempty"`
 }
 
+// ConfigFiles holds the bytes of a project's four config files:
+// devm.yaml, devm.me.yaml, devm.sh and devm.me.sh. A nil field is a file
+// that is absent; DevmYAML is required.
+type ConfigFiles struct {
+	DevmYAML []byte
+	MeYAML   []byte
+	DevmSH   []byte
+	DevmMeSH []byte
+	// Origin is the project folder's git `origin` URL as approved with
+	// these files: the URL of a `repos:` entry with no `url:`. The guest
+	// can rewrite the folder's .git/config, so nothing reads the live
+	// origin to route a credential; `devm approve` records it, and start
+	// and reconcile refuse while the live one differs. nil when the
+	// files declare no such entry, or the folder had no origin.
+	Origin *string
+}
+
 type Config struct {
 	Project   Project   `yaml:"project"`
 	BaseImage BaseImage `yaml:"base_image,omitempty"`
@@ -886,14 +939,13 @@ type Config struct {
 	Disk *string `yaml:"disk,omitempty"`
 
 	// Memory optionally overrides the VM's RAM, e.g. "8G", "16G".
-	// nil = use image default (baked into devm-base). Applied via
-	// `tart set --memory` at VM start; a change reconciles as
-	// BucketRestartVM.
+	// nil = DefaultMemoryMB. Applied via `tart set --memory` at VM
+	// start; a change reconciles as BucketRestartVM.
 	Memory *string `yaml:"memory,omitempty"`
 
 	// Cpu optionally overrides the VM's virtual CPU count.
-	// nil = use image default. Applied via `tart set --cpu` at VM
-	// start; a change reconciles as BucketRestartVM.
+	// nil = DefaultCPU. Applied via `tart set --cpu` at VM start; a
+	// change reconciles as BucketRestartVM.
 	Cpu *int `yaml:"cpu,omitempty"`
 
 	// Functions is the sorted, deduplicated union of top-level function
@@ -901,10 +953,18 @@ type Config struct {
 	// Populated by config.Load; ignored on YAML (un)marshal via the "-" tag.
 	Functions []string `yaml:"-"`
 
-	// Guest gates the requests gdevm — the guest-side dispatcher —
-	// may send to the daemon. Both sub-fields default to true; set to
+	// Files are the bytes this config was parsed from (config.Parse).
+	// The guest can rewrite the working copies of all four files, so
+	// whatever devm takes from them after parsing (the devm.sh and
+	// devm.me.sh the guest bundle ships, a template whose source is one
+	// of them) comes from these bytes: the approved ones for an approved
+	// config, the applied ones for a baseline.
+	Files ConfigFiles `yaml:"-"`
+
+	// Guest gates the requests the guest's devm may send to the
+	// daemon. Both sub-fields default to true; set to
 	// false to block a request class entirely. The daemon rejects
-	// gdevm requests whose gate is off with 403 so a guest agent
+	// a guest request whose gate is off with 403 so a guest agent
 	// sees a real error, not a silent no-op.
 	Guest Guest `yaml:"guest,omitempty"`
 
@@ -927,19 +987,18 @@ type Config struct {
 	SSH *[]string `yaml:"ssh,omitempty"`
 }
 
-// Guest gates capabilities exposed to gdevm (the guest-side
-// dispatcher). Each field is optional; a nil field means the default
+// Guest gates capabilities exposed to the guest's devm. Each field is optional; a nil field means the default
 // (true). Only two request classes exist right now — propose and
-// passthrough — because those are the two things gdevm can ask the
+// passthrough — because those are the two things the guest can ask the
 // daemon to do on the Mac side that a human would care about
 // authorizing.
 type Guest struct {
-	// Propose controls whether `gdevm propose` may signal devm.yaml /
+	// Propose controls whether `devm propose` may signal devm.yaml /
 	// devm.sh / devm.me.yaml / devm.me.sh edits from the guest.
 	// Nil ⇒ true.
 	Propose *bool `yaml:"propose,omitempty"`
 
-	// Passthrough controls whether `gdevm passthrough <duration> --reason ...`
+	// Passthrough controls whether `devm passthrough <duration> --reason ...`
 	// may register a passthrough-window request pending human
 	// approval on the Mac side. Nil ⇒ true.
 	Passthrough *bool `yaml:"passthrough,omitempty"`
@@ -951,7 +1010,7 @@ func (c Config) DockerEnabled() bool {
 	return c.Docker != nil && c.Docker.Enabled
 }
 
-// GuestProposeAllowed reports whether `gdevm propose` is enabled for
+// GuestProposeAllowed reports whether `devm propose` is enabled for
 // this project. Defaults to true when Guest.Propose is unset.
 func (c *Config) GuestProposeAllowed() bool {
 	if c.Guest.Propose == nil {
@@ -960,7 +1019,7 @@ func (c *Config) GuestProposeAllowed() bool {
 	return *c.Guest.Propose
 }
 
-// GuestPassthroughAllowed reports whether `gdevm passthrough` is
+// GuestPassthroughAllowed reports whether `devm passthrough` is
 // enabled for this project. Defaults to true when Guest.Passthrough
 // is unset.
 func (c *Config) GuestPassthroughAllowed() bool {
@@ -1022,26 +1081,18 @@ const (
 // ReservedServicePrefixes are service-name prefixes owned by devm's own
 // guest units. A service name is its systemd unit name, so a user service
 // under one of these would overwrite or be deleted alongside devm's units.
+// gdevm- is the guest binary's former name: install.sh removes
+// gdevm-serve.service on every run.
 var ReservedServicePrefixes = []string{"devm-", "gdevm-"}
 
 // ReservedProjectIDs are devm-internal storage directory names under
 // the daemon's Application Support root. A project.name colliding
-// with one of these would shadow devm's own storage layout. Must
-// agree with cmd/devm's purgeSkipDirs — same set of reserved names.
+// with one of these would shadow devm's own storage layout, and purge
+// never treats one as a project's directory.
 var ReservedProjectIDs = map[string]bool{
 	"bin": true, "state": true, "iron-proxy": true,
 	"mutagen": true, "mutagen-ssh-dir": true, "ssh": true, "secrets": true,
-	"ca": true, "softnet-bin": true, "volumes": true,
-}
-
-// validateProjectIDReserved rejects a project.name that collides with
-// a devm-internal storage directory name.
-func (c *Config) validateProjectIDReserved() error {
-	name := c.Project.Name
-	if ReservedProjectIDs[name] {
-		return fmt.Errorf("project.name %q collides with a devm-internal storage dir — pick another name", name)
-	}
-	return nil
+	"ca": true, "softnet-bin": true, "volumes": true, "recipes": true,
 }
 
 // reservedMacPorts are ports mac_services may not declare — softnet
@@ -1095,18 +1146,19 @@ func (c Config) validatePeerServicesShape() error {
 // GuestHomeDir is the guest-side parent for every repo clone. Every
 // repo entity's guest path is `<GuestHomeDir>/<label>` and every
 // $WORKSPACE substitution in cfg.Env resolves to the primary repo's
-// guest path here (not the Mac cwd — under mutagen-volumes the guest
-// no longer mirrors the Mac's absolute path).
+// guest path here (not the Mac cwd — the guest does not
+// mirror the Mac's absolute path).
 const GuestHomeDir = "/home/devm"
 
-// PrimaryRepoName returns the name of cfg.Repos' primary entry: the
-// one explicitly marked Primary, or else the sole entry with a nil
-// URL. Returns "" if no entry qualifies (no repos declared, or an
-// ambiguous configuration that validateRepos would reject).
-func (c *Config) PrimaryRepoName() string {
+// PrimaryRepoName returns the name of repos' primary entry: the one
+// explicitly marked Primary, or else the sole entry with a nil URL.
+// Returns "" if no entry qualifies (no repos declared, or an ambiguous
+// configuration that validateRepos would reject). It is the one
+// definition of "the primary repo".
+func PrimaryRepoName(repos map[string]RepoConfig) string {
 	var urlNilName string
 	urlNilCount := 0
-	for name, r := range c.Repos {
+	for name, r := range repos {
 		if r.Primary != nil && *r.Primary {
 			return name
 		}
@@ -1121,24 +1173,11 @@ func (c *Config) PrimaryRepoName() string {
 	return ""
 }
 
-// mutagenLabelRE is mutagen's session-name component grammar: an
-// alphanumeric followed by alphanumerics/underscores/dashes. Any label
-// devm ships to `mutagen sync create --name devm-<project>-<label>`
-// must satisfy this — a `.` or other special char surfaces later as an
-// invalid-session-name error mid-provision.
-var mutagenLabelRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
-
-// IsValidLabel reports whether s is a legal mutagen session-component
-// label under mutagenLabelRE. Empty strings are invalid.
-func IsValidLabel(s string) bool {
-	return mutagenLabelRE.MatchString(s)
-}
-
 // SanitizeDerivedLabel strips a leading '.' from a derived-label leaf
 // so common dotfile-rooted paths (e.g. /home/devm/.claude, whose leaf
 // `.claude` mutagen rejects) produce a usable default. Applied only to
 // derivations; explicit `label:` values are pass-through and validated
-// as-is by IsValidLabel.
+// as-is by validateLabels.
 func SanitizeDerivedLabel(leaf string) string {
 	return strings.TrimPrefix(leaf, ".")
 }
@@ -1163,7 +1202,7 @@ func (r RepoConfig) ResolveLabel(macCwd string) string {
 // the guest workspace lives at a label-derived path, not the Mac
 // project directory's absolute path.
 func (c *Config) PrimaryGuestPath(macCwd string) string {
-	name := c.PrimaryRepoName()
+	name := PrimaryRepoName(c.Repos)
 	if name == "" {
 		return ""
 	}
@@ -1276,20 +1315,11 @@ func (c *Config) validateLabels(macCwd string) error {
 	sort.Strings(repoNames)
 	for _, name := range repoNames {
 		r := c.Repos[name]
-		var label string
-		explicit := false
-		switch {
-		case r.Label != nil:
-			label = *r.Label
-			explicit = true
-		case r.URL != nil:
-			label = BareCloneName(*r.URL)
-		case macCwd != "":
-			label = SanitizeDerivedLabel(filepath.Base(macCwd))
-		default:
+		label := r.ResolveLabel(macCwd)
+		if r.Label == nil && r.URL == nil && macCwd == "" {
 			label = cwdLabelPlaceholder
 		}
-		owners = append(owners, labelOwner{"repos", name, label, explicit})
+		owners = append(owners, labelOwner{"repos", name, label, r.Label != nil})
 	}
 
 	volNames := make([]string, 0, len(c.Volumes))
@@ -1312,38 +1342,58 @@ func (c *Config) validateLabels(macCwd string) error {
 			// deferred: real macCwd unknown at this validate site
 			continue
 		}
-		if !IsValidLabel(o.label) {
+		if err := syncname.CheckName(o.label); err != nil {
 			if o.explicit {
 				return fmt.Errorf(
-					"%s.%s: label %q is not a valid mutagen session name "+
-						"(must match [A-Za-z0-9][A-Za-z0-9_-]*)",
-					o.kind, o.name, o.label)
+					"%s.%s: label %q is not a valid mutagen session name: %w",
+					o.kind, o.name, o.label, err)
 			}
 			return fmt.Errorf(
-				"%s.%s: derived label %q is not a valid mutagen session name "+
-					"(must match [A-Za-z0-9][A-Za-z0-9_-]*); "+
+				"%s.%s: derived label %q is not a valid mutagen session name: %w; "+
 					"add an explicit `label:` to this entry",
+				o.kind, o.name, o.label, err)
+		}
+	}
+
+	// A mirror lives at <RuntimeDir>/<project>/<label>, beside the
+	// daemon's own stores; a label naming one would sync guest files
+	// into it. A label that is the config session's would share its
+	// session name and session config file. The Mac's default
+	// filesystem ignores case, so none of the checks below does.
+	for _, o := range owners {
+		if o.label == cwdLabelPlaceholder {
+			continue
+		}
+		if projectdir.IsStore(o.label) {
+			return fmt.Errorf(
+				"%s.%s: label %q is reserved — devm keeps its own data under that name in the project's directory; set a different explicit `label:`",
+				o.kind, o.name, o.label)
+		}
+		if strings.EqualFold(o.label, syncname.ConfigSyncLabel) {
+			return fmt.Errorf(
+				"%s.%s: label %q is reserved — devm's session syncing the project's config files uses it; set a different explicit `label:`",
 				o.kind, o.name, o.label)
 		}
 	}
 
 	seen := map[string]labelOwner{}
 	for _, o := range owners {
-		if prior, ok := seen[o.label]; ok {
+		key := strings.ToLower(o.label)
+		if prior, ok := seen[key]; ok {
 			return fmt.Errorf(
 				"label %q: %s.%s and %s.%s both resolve to it — set an explicit `label:` on one",
 				o.label, prior.kind, prior.name, o.kind, o.name)
 		}
-		seen[o.label] = o
+		seen[key] = o
 	}
 	return nil
 }
 
-// ValidateWithRoot is like Validate but additionally checks
-// project-root-relative config (volumes, labels) against the
-// filesystem. Callers that have the project root (devm's config
-// loader) should prefer ValidateWithRoot; the parameter-free Validate
-// skips those checks.
+// ValidateWithRoot is like Validate but also resolves the label of a
+// primary repo with neither `url:` nor `label:` from the project
+// folder's name, so the volume and label checks cover that repo too.
+// Callers that have the project folder (devm's config loader) should
+// prefer ValidateWithRoot; the parameter-free Validate skips that repo.
 func (c Config) ValidateWithRoot(projectRoot string) error {
 	if err := c.Validate(); err != nil {
 		return err
@@ -1428,7 +1478,7 @@ func (c Config) Validate() error {
 			}
 			// Port 22 is reserved for devm's guest SSH tunnel — the
 			// per-project softnet ingress always exposes the guest's
-			// :22 on the host at :22 (see internal/serviceapi/expose.go
+			// :22 on the host at :22 (see internal/host/expose.go
 			// computeExposeMap). A service that also claims :22 collides
 			// with SSH in ingress.apply, which keys by HostPort and
 			// last-write-wins silently.
@@ -1469,9 +1519,6 @@ func (c Config) Validate() error {
 		return err
 	}
 	if err := c.validateCron(); err != nil {
-		return err
-	}
-	if err := c.validateProjectIDReserved(); err != nil {
 		return err
 	}
 	if err := c.validateMacServices(); err != nil {

@@ -1,0 +1,28 @@
+Daemon:
+  state: running
+  binary: /usr/local/bin/devm
+  fingerprint: fp (matches CLI)
+
+Snapshot warnings:
+  snapshot "old" orphaned (no yaml entry); run 'devm snapshot clear old' or re-add to yaml
+
+Sandbox: p
+State:   running
+
+Active sessions (2):
+  pts/0: bash (PID 42, owner devm)
+  pts/1: evil\x1b[2J (PID 77, owner devm)
+
+
+Routing:
+  proxy:  (unreachable)
+
+LAN listener: not bound
+
+snapshots:
+  pg       last: 2026-11-16 03:00  [32mok  [0m  (2.4s, 12.0 MiB)  [31m⚠ 2 recent failures[0m
+  redis    last: 2026-11-15 03:00  [31mfail (exit 3)[0m
+  cache    last: <never>
+  logs     last: 2026-11-14 03:00  error: unmarshal meta: invalid character 'n' looking for beginning of object key string
+  queue    last: 2026-11-13 03:00  [32mok  [0m  (150ms, 900 B)  (recent-failures check failed: parse failures log line: invalid character 'g' looking for beginning of value)
+  Bad Name error: snapshot: invalid snapshot name "Bad Name": a snapshot name starts with a letter or digit and contains only letters, digits, '.', '_' and '-'

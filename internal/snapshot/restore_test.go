@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -16,8 +17,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/mdubb86/devm/internal/daemonlog"
 	"github.com/mdubb86/devm/internal/identity"
 	"github.com/mdubb86/devm/internal/schema"
+	"github.com/mdubb86/devm/internal/wire"
 )
 
 // captureAndRestoreRunner is a HookRunner for restore tests. RunBackup
@@ -173,7 +176,7 @@ func TestRestore_RoundTripAgainstCapture(t *testing.T) {
 		Ident:      ident,
 		ProjectID:  "proj",
 		EntryName:  "pg-data",
-		Source:     SourceCLI,
+		Source:     wire.SnapshotSourceCLI,
 		HookRunner: runner,
 		Now:        stepClock(),
 	})
@@ -204,7 +207,7 @@ func TestRestore_LatestSymlinkDefault(t *testing.T) {
 		Ident:      ident,
 		ProjectID:  "proj",
 		EntryName:  "pg-data",
-		Source:     SourceCLI,
+		Source:     wire.SnapshotSourceCLI,
 		HookRunner: runner,
 		Now:        clock,
 	})
@@ -215,13 +218,13 @@ func TestRestore_LatestSymlinkDefault(t *testing.T) {
 		Ident:      ident,
 		ProjectID:  "proj",
 		EntryName:  "pg-data",
-		Source:     SourceCLI,
+		Source:     wire.SnapshotSourceCLI,
 		HookRunner: runner2,
 		Now:        clock,
 	})
 	require.NoError(t, err)
 
-	dir := EntryDir(ident, "proj", "pg-data")
+	dir := mustEntryDir(t, ident, "proj", "pg-data")
 	latest, err := LatestTS(dir)
 	require.NoError(t, err)
 	require.Equal(t, second.TS, latest)
@@ -248,7 +251,7 @@ func TestRestore_ExplicitTSWins(t *testing.T) {
 		Ident:      ident,
 		ProjectID:  "proj",
 		EntryName:  "pg-data",
-		Source:     SourceCLI,
+		Source:     wire.SnapshotSourceCLI,
 		HookRunner: runner1,
 		Now:        clock,
 	})
@@ -259,7 +262,7 @@ func TestRestore_ExplicitTSWins(t *testing.T) {
 		Ident:      ident,
 		ProjectID:  "proj",
 		EntryName:  "pg-data",
-		Source:     SourceCLI,
+		Source:     wire.SnapshotSourceCLI,
 		HookRunner: runner2,
 		Now:        clock,
 	})
@@ -323,7 +326,7 @@ func TestRestore_MissingExplicitTSErrors(t *testing.T) {
 
 func TestRestore_ArchiveWithoutEntryErrors(t *testing.T) {
 	ident := newTestIdentity(t)
-	dir := EntryDir(ident, "proj", "pg-data")
+	dir := mustEntryDir(t, ident, "proj", "pg-data")
 
 	// Pre-plant an archive directory and a fake archive so the error
 	// has something real to describe. Restore must bail before reading
@@ -349,7 +352,7 @@ func TestRestore_ArchiveWithoutEntryErrors(t *testing.T) {
 
 func TestRestore_SerialisesWithCapture(t *testing.T) {
 	ident := newTestIdentity(t)
-	dir := EntryDir(ident, "proj", "pg-data")
+	dir := mustEntryDir(t, ident, "proj", "pg-data")
 	clock := stepClock()
 
 	var active, maxActive atomic.Int32
@@ -360,7 +363,7 @@ func TestRestore_SerialisesWithCapture(t *testing.T) {
 		Ident:      ident,
 		ProjectID:  "proj",
 		EntryName:  "pg-data",
-		Source:     SourceCLI,
+		Source:     wire.SnapshotSourceCLI,
 		HookRunner: seed,
 		Now:        clock,
 	})
@@ -388,7 +391,7 @@ func TestRestore_SerialisesWithCapture(t *testing.T) {
 			Ident:      ident,
 			ProjectID:  "proj",
 			EntryName:  "pg-data",
-			Source:     SourceCLI,
+			Source:     wire.SnapshotSourceCLI,
 			HookRunner: slowCapture,
 			Now:        clock,
 		})
@@ -435,9 +438,9 @@ func TestRestore_SerialisesWithCapture(t *testing.T) {
 // mode/captured-path/status combination without actually running
 // path-mode capture.
 type metaOverrides struct {
-	Mode         Mode
+	Mode         wire.SnapshotMode
 	CapturedPath string
-	Status       Status
+	Status       wire.SnapshotStatus
 	IsDir        bool
 }
 
@@ -483,7 +486,7 @@ func makeRestoreSetup(t *testing.T, overrides metaOverrides) *restoreSetup {
 		Ident:      ident,
 		ProjectID:  projectID,
 		EntryName:  name,
-		Source:     SourceCLI,
+		Source:     wire.SnapshotSourceCLI,
 		HookRunner: seed,
 		Now:        stepClock(),
 	})
@@ -495,7 +498,7 @@ func makeRestoreSetup(t *testing.T, overrides metaOverrides) *restoreSetup {
 		meta.Status = overrides.Status
 	}
 	meta.IsDir = overrides.IsDir
-	dir := EntryDir(ident, projectID, name)
+	dir := mustEntryDir(t, ident, projectID, name)
 	require.NoError(t, WriteMeta(dir, meta.TS, meta))
 
 	return &restoreSetup{
@@ -512,28 +515,31 @@ func makeRestoreSetup(t *testing.T, overrides metaOverrides) *restoreSetup {
 }
 
 func TestRestore_ModeDriftRefused(t *testing.T) {
-	setup := makeRestoreSetup(t, metaOverrides{Mode: ModeStream})
+	setup := makeRestoreSetup(t, metaOverrides{Mode: wire.SnapshotModeStream})
 	setup.entry.Path = ptr("/foo")
 	err := setup.run()
-	require.Error(t, err)
+	var drift *DriftError
+	require.ErrorAs(t, err, &drift)
 	require.ErrorContains(t, err, "archive is stream-mode")
 	require.ErrorContains(t, err, "yaml now declares path")
 	require.ErrorContains(t, err, "--force")
 	require.ErrorContains(t, err, "devm snapshot clear pg-data")
+	require.EqualError(t, err, "snapshot restore pg-data: archive is stream-mode; yaml now declares path. Run 'devm snapshot clear pg-data' to start fresh, or use --force.")
 }
 
 func TestRestore_PathDriftRefused(t *testing.T) {
-	setup := makeRestoreSetup(t, metaOverrides{Mode: ModePath, CapturedPath: "/old"})
+	setup := makeRestoreSetup(t, metaOverrides{Mode: wire.SnapshotModePath, CapturedPath: "/old"})
 	setup.entry.Path = ptr("/new")
 	err := setup.run()
-	require.Error(t, err)
+	var drift *DriftError
+	require.ErrorAs(t, err, &drift)
 	require.ErrorContains(t, err, "captured from /old")
 	require.ErrorContains(t, err, "yaml now says /new")
 	require.ErrorContains(t, err, "--force")
 }
 
 func TestRestore_ForceBypassesDrift(t *testing.T) {
-	setup := makeRestoreSetup(t, metaOverrides{Mode: ModeStream})
+	setup := makeRestoreSetup(t, metaOverrides{Mode: wire.SnapshotModeStream})
 	setup.entry.Path = ptr("/foo")
 	setup.cfg.Force = true
 	// Force bypasses drift and the subsequent stream-mode RunRestore
@@ -544,7 +550,7 @@ func TestRestore_ForceBypassesDrift(t *testing.T) {
 
 func TestRestore_V031EmptyMetaMode_TreatedAsStream_NoDriftWhenYamlStream(t *testing.T) {
 	// v0.31 sidecars have no mode field; EffectiveMode() resolves to
-	// ModeStream. Yaml here has Path == nil (stream), so no drift.
+	// wire.SnapshotModeStream. Yaml here has Path == nil (stream), so no drift.
 	setup := makeRestoreSetup(t, metaOverrides{Mode: ""})
 	setup.entry.Path = nil
 	err := setup.run()
@@ -557,10 +563,11 @@ func TestRestore_V031EmptyMetaMode_TreatedAsStream_NoDriftWhenYamlStream(t *test
 // above. If the drift check is ever narrowed to fire only when yaml is
 // path-mode, this test fails.
 func TestRestore_StreamMode_RefusesPathArchive(t *testing.T) {
-	setup := makeRestoreSetup(t, metaOverrides{Mode: ModePath, CapturedPath: "/foo"})
+	setup := makeRestoreSetup(t, metaOverrides{Mode: wire.SnapshotModePath, CapturedPath: "/foo"})
 	setup.entry.Path = nil // yaml says stream
 	err := setup.run()
-	require.Error(t, err)
+	var drift *DriftError
+	require.ErrorAs(t, err, &drift)
 	require.ErrorContains(t, err, "archive is path-mode")
 	require.ErrorContains(t, err, "yaml now declares stream")
 }
@@ -569,7 +576,7 @@ func TestRestore_StreamMode_RefusesPathArchive(t *testing.T) {
 // path: stream-mode yaml + stream-mode archive restores cleanly
 // through the bytes-in-bytes-out hook contract.
 func TestRestore_StreamMode_AcceptsStreamArchive(t *testing.T) {
-	setup := makeRestoreSetup(t, metaOverrides{Mode: ModeStream})
+	setup := makeRestoreSetup(t, metaOverrides{Mode: wire.SnapshotModeStream})
 	setup.entry.Path = nil
 	require.NoError(t, setup.run())
 }
@@ -707,7 +714,7 @@ func makePathModeRestoreSetup(t *testing.T, overrides metaOverrides) *pathRestor
 		Ident:      ident,
 		ProjectID:  projectID,
 		EntryName:  name,
-		Source:     SourceCLI,
+		Source:     wire.SnapshotSourceCLI,
 		HookRunner: seed,
 		Now:        stepClock(),
 	})
@@ -719,14 +726,14 @@ func makePathModeRestoreSetup(t *testing.T, overrides metaOverrides) *pathRestor
 	}
 	meta.Mode = overrides.Mode
 	if meta.Mode == "" {
-		meta.Mode = ModePath
+		meta.Mode = wire.SnapshotModePath
 	}
 	meta.CapturedPath = captured
 	meta.IsDir = overrides.IsDir
 	if overrides.Status != "" {
 		meta.Status = overrides.Status
 	}
-	dir := EntryDir(ident, projectID, name)
+	dir := mustEntryDir(t, ident, projectID, name)
 	require.NoError(t, WriteMeta(dir, meta.TS, meta))
 
 	runner := &pathRestoreFakeRunner{}
@@ -748,7 +755,7 @@ func makePathModeRestoreSetup(t *testing.T, overrides metaOverrides) *pathRestor
 }
 
 func TestRestore_PathMode_ExtractsToDeclaredPath(t *testing.T) {
-	setup := makePathModeRestoreSetup(t, metaOverrides{Mode: ModePath, CapturedPath: "/target/thing"})
+	setup := makePathModeRestoreSetup(t, metaOverrides{Mode: wire.SnapshotModePath, CapturedPath: "/target/thing"})
 	var extractDest string
 	setup.cfg.TarRunner = tarRunnerStub{
 		restoreTar: func(entry, path string, isDir bool, r io.Reader) (int, error) {
@@ -770,7 +777,7 @@ func TestRestore_PathMode_ExtractsToDeclaredPath(t *testing.T) {
 func TestRestore_PathMode_TarRunnerSeesDeclaredPath(t *testing.T) {
 	freshParent := filepath.Join(t.TempDir(), "newparent")
 	target := filepath.Join(freshParent, "thing")
-	setup := makePathModeRestoreSetup(t, metaOverrides{Mode: ModePath, CapturedPath: target})
+	setup := makePathModeRestoreSetup(t, metaOverrides{Mode: wire.SnapshotModePath, CapturedPath: target})
 	var gotPath string
 	setup.cfg.TarRunner = tarRunnerStub{
 		restoreTar: func(entry, path string, isDir bool, r io.Reader) (int, error) {
@@ -784,7 +791,7 @@ func TestRestore_PathMode_TarRunnerSeesDeclaredPath(t *testing.T) {
 
 func TestRestore_PathMode_PreRestoreFails_SkipsExtract_PostStillRuns(t *testing.T) {
 	var extractCalled, postCalled bool
-	setup := makePathModeRestoreSetup(t, metaOverrides{Mode: ModePath})
+	setup := makePathModeRestoreSetup(t, metaOverrides{Mode: wire.SnapshotModePath})
 	setup.hookExists = map[string]bool{"pre_restore_foo": true, "post_restore_foo": true}
 	setup.preRestore = func(name string, env map[string]string) (int, error) { return 2, nil }
 	setup.cfg.TarRunner = tarRunnerStub{
@@ -806,7 +813,7 @@ func TestRestore_PathMode_PreRestoreFails_SkipsExtract_PostStillRuns(t *testing.
 
 func TestRestore_PathMode_PostRestoreGetsRestoredPathEnv(t *testing.T) {
 	var gotEnv map[string]string
-	setup := makePathModeRestoreSetup(t, metaOverrides{Mode: ModePath, CapturedPath: "/home/devm/.claude"})
+	setup := makePathModeRestoreSetup(t, metaOverrides{Mode: wire.SnapshotModePath, CapturedPath: "/home/devm/.claude"})
 	setup.hookExists = map[string]bool{"post_restore_foo": true}
 	setup.postRestore = func(name string, env map[string]string) (int, error) {
 		gotEnv = env
@@ -822,7 +829,7 @@ func TestRestore_PathMode_PostRestoreGetsRestoredPathEnv(t *testing.T) {
 }
 
 func TestRestore_PathMode_PostFailedArchiveRestoresCleanly(t *testing.T) {
-	setup := makePathModeRestoreSetup(t, metaOverrides{Mode: ModePath, Status: StatusPostFailed})
+	setup := makePathModeRestoreSetup(t, metaOverrides{Mode: wire.SnapshotModePath, Status: wire.SnapshotStatusPostFailed})
 	require.NoError(t, setup.run(),
 		"Status doesn't gate restore — only Mode/CapturedPath do")
 }
@@ -838,7 +845,7 @@ func TestRestore_NonzeroExitErrors(t *testing.T) {
 		Ident:      ident,
 		ProjectID:  "proj",
 		EntryName:  "pg-data",
-		Source:     SourceCLI,
+		Source:     wire.SnapshotSourceCLI,
 		HookRunner: runner,
 		Now:        stepClock(),
 	})
@@ -858,21 +865,19 @@ func TestRestore_NonzeroExitErrors(t *testing.T) {
 
 // --- M-1 / M-4: force-log drift guard and errors.Join aggregation ---
 
-// captureLog redirects the stdlib logger's output to a buffer for the
-// duration of t, restoring it on cleanup. Used by the --force log-guard
-// test; the fix narrows the "bypassing drift" log line to the cases
-// where drift actually exists.
+// captureLog routes the daemon's records to a buffer for the duration
+// of t. Used by the --force log-guard test; the fix narrows the
+// "bypassing drift" log line to the cases where drift actually exists.
 func captureLog(t *testing.T) *bytes.Buffer {
 	t.Helper()
-	prevOut := log.Writer()
-	prevFlags := log.Flags()
-	var buf bytes.Buffer
-	log.SetOutput(&buf)
-	log.SetFlags(0)
+	prev, out, flags := slog.Default(), log.Writer(), log.Flags()
 	t.Cleanup(func() {
-		log.SetOutput(prevOut)
-		log.SetFlags(prevFlags)
+		slog.SetDefault(prev)
+		log.SetOutput(out)
+		log.SetFlags(flags)
 	})
+	var buf bytes.Buffer
+	daemonlog.SetOutput(&buf)
 	return &buf
 }
 
@@ -882,7 +887,7 @@ func captureLog(t *testing.T) *bytes.Buffer {
 // regardless of whether anything was being bypassed.
 func TestRestore_ForceWithoutDrift_EmitsNoLog(t *testing.T) {
 	buf := captureLog(t)
-	setup := makeRestoreSetup(t, metaOverrides{Mode: ModeStream})
+	setup := makeRestoreSetup(t, metaOverrides{Mode: wire.SnapshotModeStream})
 	setup.entry.Path = nil // yaml agrees — stream mode
 	setup.cfg.Force = true
 	require.NoError(t, setup.run())
@@ -895,7 +900,7 @@ func TestRestore_ForceWithoutDrift_EmitsNoLog(t *testing.T) {
 // mode mismatch, so operator decisions stay visible.
 func TestRestore_ForceWithDrift_StillLogs(t *testing.T) {
 	buf := captureLog(t)
-	setup := makeRestoreSetup(t, metaOverrides{Mode: ModeStream})
+	setup := makeRestoreSetup(t, metaOverrides{Mode: wire.SnapshotModeStream})
 	setup.entry.Path = ptr("/foo") // yaml now says path — drift
 	setup.cfg.Force = true
 	require.NoError(t, setup.run())
@@ -926,7 +931,7 @@ func (r *sentinelPostRunner) RunPostRestore(ctx context.Context, entry string, e
 // that errors.Is finds each phase's sentinel through the aggregate.
 // strings.Join on err.Error() loses this (plain text, not wrapping).
 func TestRestore_PathMode_MultiPhaseError_UnwrapsToEachSentinel(t *testing.T) {
-	setup := makePathModeRestoreSetup(t, metaOverrides{Mode: ModePath})
+	setup := makePathModeRestoreSetup(t, metaOverrides{Mode: wire.SnapshotModePath})
 	setup.hookExists = map[string]bool{"pre_restore_foo": true, "post_restore_foo": true}
 	setup.runner = &pathRestoreFakeRunner{presence: setup.presence()}
 
@@ -946,4 +951,27 @@ func TestRestore_PathMode_MultiPhaseError_UnwrapsToEachSentinel(t *testing.T) {
 	// strings.Join does not.
 	assert.True(t, errors.Is(err, errsAllPostFailSentinel),
 		"errors.Is must find the post sentinel through the joined multi-phase error: got %v", err)
+}
+
+// TestRestore_RefusesTSThatIsNotATimestamp pins that a traversal ts is
+// refused before any file outside the entry dir is read or streamed.
+func TestRestore_RefusesTSThatIsNotATimestamp(t *testing.T) {
+	ident := newTestIdentity(t)
+	runner := &captureAndRestoreRunner{backupPayload: []byte("x")}
+	_, err := Capture(context.Background(), CaptureConfig{
+		Ident: ident, ProjectID: "proj", EntryName: "pg-data", Source: wire.SnapshotSourceCLI,
+		HookRunner: runner, Now: stepClock(),
+	})
+	require.NoError(t, err)
+
+	for _, ts := range []string{"../../../../../../etc/hosts", "../x", "a/b"} {
+		restored, err := Restore(context.Background(), RestoreConfig{
+			Ident: ident, ProjectID: "proj", EntryName: "pg-data", TS: ts,
+			HookRunner: runner, Entries: entriesWith("pg-data"),
+		})
+		require.Error(t, err, "ts %q", ts)
+		assert.Contains(t, err.Error(), "not a snapshot timestamp", "ts %q", ts)
+		assert.False(t, restored)
+		assert.Nil(t, runner.received, "nothing may be streamed into the guest")
+	}
 }

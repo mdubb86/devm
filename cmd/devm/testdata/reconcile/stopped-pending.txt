@@ -1,0 +1,7 @@
+Sandbox stopped; config changes will apply on next `devm start`.
+
+3 change(s) will apply on next `devm start`:
+  ~ memory: 4G → 8G
+  ~ secret rotated: tok
+  ~ template: web → /etc/x.conf
+

@@ -17,10 +17,12 @@ import time
 
 import pytest
 
+from helpers import COLD_START_TEST_TIMEOUT
+
 pytestmark = pytest.mark.devm
 
 
-@pytest.mark.timeout(120)
+@pytest.mark.timeout(COLD_START_TEST_TIMEOUT)
 def test_teardown_destroys_vm(devm, tart_sandbox):
     # tart_sandbox fixture already cold-started the VM.
     before = tart_sandbox.state()

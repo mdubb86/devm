@@ -12,7 +12,7 @@ daemon-internal SSH tunnel). But raw `ssh devm-<proj>` at 127.42.0.x:22
 failed instantly with `kex_exchange_identification: read: Connection
 reset by peer` — softnet accepted the TCP but couldn't forward it
 through gvisor to the guest sshd. Fix that recovered service was
-`devm stop -y && devm start` (fresh softnet). This test would have
+`devm stop && devm start` (fresh softnet). This test would have
 caught the regression before shipping.
 
 Sequence:
@@ -39,18 +39,14 @@ orthogonal to the mutagen transport swap.
 from __future__ import annotations
 
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
 
+from helpers import wait
+from helpers.slot import SSH_CONFIG
+
 pytestmark = pytest.mark.devm
-
-
-def _get_runtime_dir() -> Path:
-    """The bootstrapped devm-e2e daemon's runtime directory. Mirrors
-    test_93_ssh_access.py's helper of the same name."""
-    return Path.home() / "Library" / "Application Support" / "devm-e2e"
 
 
 def _ssh_ok(ssh_config: Path, vm_name: str) -> subprocess.CompletedProcess:
@@ -69,66 +65,57 @@ def _ssh_ok(ssh_config: Path, vm_name: str) -> subprocess.CompletedProcess:
 
 @pytest.mark.timeout(900)
 @pytest.mark.slow
-def test_ssh_via_softnet_survives_devm_install(devm, workspace, sandbox_name, devm_installed):
-    runtime_dir = _get_runtime_dir()
-    ssh_config = runtime_dir / "ssh_config"
+def test_ssh_via_softnet_survives_devm_install(devm, workspace, sandbox_name):
+    ssh_config = SSH_CONFIG
 
     workspace.write_devmyaml()
 
-    try:
-        # 1. Cold-start.
-        r = subprocess.run(
-            [devm.path, "start"],
-            cwd=str(workspace.path), capture_output=True, timeout=300,
-        )
-        assert r.returncode == 0, f"cold-start failed:\n{r.stderr.decode()}"
+    # 1. Cold-start.
+    devm.approve()
+    r = subprocess.run(
+        [devm.path, "start"],
+        cwd=str(workspace.path), capture_output=True, timeout=300,
+    )
+    assert r.returncode == 0, f"cold-start failed:\n{r.stderr.decode()}"
 
-        # ssh_config emit races the shell exit slightly — short settle.
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            if ssh_config.is_file() and \
-               f"Host devm-{workspace.vm_name}" in ssh_config.read_text():
-                break
-            time.sleep(0.5)
+    # ssh_config emit races the shell exit slightly — short settle.
+    wait.wait_until(lambda: ssh_config.is_file() and f"Host devm-{workspace.vm_name}" in ssh_config.read_text(),
+                    "the project's ssh_config Host block", timeout=10)
 
-        # 2. Baseline: SSH works pre-install. If this fails, the test's
-        # premise is invalid — not the bug this test targets.
-        r = _ssh_ok(ssh_config, workspace.vm_name)
-        assert r.returncode == 0, (
-            f"baseline ssh failed BEFORE install (not the target regression):\n"
-            f"stderr={r.stderr.decode(errors='replace')!r}"
-        )
+    # 2. Baseline: SSH works pre-install. If this fails, the test's
+    # premise is invalid — not the bug this test targets.
+    r = _ssh_ok(ssh_config, workspace.vm_name)
+    assert r.returncode == 0, (
+        f"baseline ssh failed BEFORE install (not the target regression):\n"
+        f"stderr={r.stderr.decode(errors='replace')!r}"
+    )
 
-        # 3. `devm install` — full lifecycle: bootout daemon, reinstall,
-        # bootstrap. Timeout matches test_133.
-        r = subprocess.run(
-            [devm.path, "install"],
-            capture_output=True, timeout=780, check=False,
-        )
-        assert r.returncode == 0, (
-            f"devm install failed:\n"
-            f"stdout={r.stdout.decode()!r}\n"
-            f"stderr={r.stderr.decode()!r}"
-        )
+    # 3. `devm install` — full lifecycle: bootout daemon, reinstall,
+    # bootstrap. Timeout matches test_133.
+    r = subprocess.run(
+        [devm.path, "install"],
+        capture_output=True, timeout=780, check=False,
+    )
+    assert r.returncode == 0, (
+        f"devm install failed:\n"
+        f"stdout={r.stdout.decode()!r}\n"
+        f"stderr={r.stderr.decode()!r}"
+    )
 
-        # 4. Settle: daemon needs to complete adoption of the running
-        # tart process + its softnet child. Matches test_133's settle.
-        time.sleep(2)
+    # 4. Wait for the new daemon to adopt the running project
+    # (DiscoverIronProxies + Adopt).
+    wait.wait_until(devm.project_adopted,
+                    "the reinstalled daemon to adopt the running project", timeout=60)
 
-        # 5. The crux: softnet's SSH forward must still work. Failure
-        # here reproduces the everstone/buzztrack breakage — softnet
-        # adoption didn't preserve port-forwarding state.
-        r = _ssh_ok(ssh_config, workspace.vm_name)
-        assert r.returncode == 0, (
-            f"ssh via softnet BROKE after `devm install` — this is the exact "
-            f"failure mode observed on everstone/buzztrack after v0.10.0.\n"
-            f"stderr={r.stderr.decode(errors='replace')!r}\n"
-            f"Investigate: does softnet get adopted-in-place or respawned "
-            f"by the new daemon? Does the new daemon's port-forwarding "
-            f"table for the adopted VM include :22?"
-        )
-    finally:
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
+    # 5. The crux: softnet's SSH forward must still work. Failure
+    # here reproduces the everstone/buzztrack breakage — softnet
+    # adoption didn't preserve port-forwarding state.
+    r = _ssh_ok(ssh_config, workspace.vm_name)
+    assert r.returncode == 0, (
+        f"ssh via softnet BROKE after `devm install` — this is the exact "
+        f"failure mode observed on everstone/buzztrack after v0.10.0.\n"
+        f"stderr={r.stderr.decode(errors='replace')!r}\n"
+        f"Investigate: does softnet get adopted-in-place or respawned "
+        f"by the new daemon? Does the new daemon's port-forwarding "
+        f"table for the adopted VM include :22?"
+    )

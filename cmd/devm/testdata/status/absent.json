@@ -1,0 +1,28 @@
+{
+  "daemon": {
+    "running": true,
+    "installed": true,
+    "binary_path": "/usr/local/bin/devm",
+    "fingerprint": "fp",
+    "fingerprint_matches_cli": true
+  },
+  "health": {
+    "dns_healthy": true,
+    "ca_trusted": true,
+    "proxy_healthy": true
+  },
+  "project": {
+    "sandbox": "p",
+    "state": "absent",
+    "sessions": [],
+    "pending_changes": null,
+    "drift": [],
+    "routing": {
+      "proxy": "",
+      "proxy_reachable": false,
+      "routes": null,
+      "lan_exposed_count": 0
+    },
+    "approve_state": null
+  }
+}

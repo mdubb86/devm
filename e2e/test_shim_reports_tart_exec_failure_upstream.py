@@ -6,6 +6,8 @@ import os
 import subprocess
 import pytest
 
+from helpers.slot import RUNTIME_DIR
+
 pytestmark = pytest.mark.devm
 
 
@@ -22,7 +24,7 @@ def test_shim_propagates_tart_failure(devm, workspace, tmp_path):
     # Runtime dir under devm-e2e state (test infra uses e2e identity).
     # The shim is extracted at daemon startup regardless of any
     # project, so it's already present here.
-    home = os.path.expanduser("~/Library/Application Support/devm-e2e")
+    home = str(RUNTIME_DIR)
     shim = os.path.join(home, "mutagen-ssh-dir", "ssh")
     assert os.path.exists(shim), f"shim ssh missing at {shim}"
 

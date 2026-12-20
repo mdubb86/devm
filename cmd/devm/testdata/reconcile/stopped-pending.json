@@ -1,0 +1,23 @@
+{
+  "rendered": true,
+  "sandbox_state": "stopped",
+  "applied": [],
+  "pending": [
+    {
+      "kind": "memory_change",
+      "old": "4G",
+      "new": "8G"
+    },
+    {
+      "kind": "secret_change",
+      "key": "tok"
+    },
+    {
+      "kind": "template_change",
+      "service": "web",
+      "old": "w",
+      "new": "x"
+    }
+  ],
+  "next_action": "start_required"
+}

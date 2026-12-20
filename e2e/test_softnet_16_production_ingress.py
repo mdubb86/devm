@@ -1,4 +1,4 @@
-"""Contract e2e: the PRODUCTION `devm` binary, exec'd as `softnet` (via a
+"""e2e: the PRODUCTION `devm` binary, exec'd as `softnet` (via a
 symlink, exactly as tart resolves `--net-softnet` on $PATH), driven purely
 through the control-socket protocol — proving Plan 2's host<->guest INGRESS
 (`setExposeMap`) and UDP/NTP EGRESS forward (`udp:123` under ENFORCED),
@@ -50,7 +50,7 @@ NAT_ALIAS = "192.168.127.254"
 SOFTNET_SUBNET_PREFIX = "192.168.127."
 
 
-@pytest.mark.contract
+@pytest.mark.devm
 def test_softnet_production_ingress_and_ntp():
     # --- build the PRODUCTION binary and symlink it as `softnet` on $PATH ---
     bindir = Path(

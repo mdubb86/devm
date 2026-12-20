@@ -1,6 +1,7 @@
 package schema
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -392,4 +393,27 @@ snapshots:
 `, []string{"backup_pg", "restore_pg"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `"steps"`)
+}
+
+// TestValidateSnapshots_NameIsOneSafePathSegment pins that a snapshot
+// name — which becomes a directory under the runtime dir — can never
+// leave that directory or name it.
+func TestValidateSnapshots_NameIsOneSafePathSegment(t *testing.T) {
+	for _, name := range []string{"../x", "../../../../../Documents", "../approved-snapshot", "a/b", ".", "..", "/abs", "a\\b", ".hidden"} {
+		body := "snapshots:\n  \"" + strings.ReplaceAll(name, "\\", "\\\\") + "\":\n    path: /a\n"
+		_, err := loadYAMLWithFuncs(t, body, nil)
+		require.Error(t, err, "name %q must be refused", name)
+		assert.Contains(t, err.Error(), "snapshot name", "name %q", name)
+	}
+	_, err := loadYAMLWithFuncs(t, "snapshots:\n  pg-data.v2:\n    path: /a\n", nil)
+	assert.NoError(t, err)
+}
+
+// TestValidateSnapshots_CaseInsensitiveCollision pins that two entry
+// names that differ only in case are refused: they share one archive
+// directory on the Mac's default filesystem.
+func TestValidateSnapshots_CaseInsensitiveCollision(t *testing.T) {
+	_, err := loadYAMLWithFuncs(t, "snapshots:\n  pg:\n    path: /a\n  PG:\n    path: /b\n", nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "differ only in case")
 }

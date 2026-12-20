@@ -5,12 +5,12 @@ transform is present. Present with `domains: []` is the deny-all shape:
 an HTTP request to an unlisted host through http_listen returns 403.
 With the transform ABSENT there is no check at all and every host is
 proxied — which is why devm always emits the transform, empty domains
-included (internal/serviceapi/ironproxy.go).
+included (internal/host/ironproxy.go).
 
-The probe host must be one that genuinely resolves and serves: an
-unreachable host would fail upstream and return 5xx no matter what the
-allowlist says, so a "blocked" assertion against it would pass even
-under allow-all.
+The deny is iron-proxy's own 403 with an empty body, returned before any
+dial. An allowed host is dialed instead; the helper denies every
+non-loopback upstream, so that dial fails with 502 "bad gateway" — the
+two outcomes cannot be confused.
 
 Implementation note: iron-proxy's MITM architecture means TLS to
 https_listen always succeeds (it mints a leaf cert regardless of the
@@ -56,19 +56,11 @@ def test_default_deny_blocks_unknown(tmp_path):
     )
 
     with spawn(cfg):
-        # example.com resolves and serves 200 when allowed, so a
-        # non-200 here can only come from the allowlist.
         conn = http.client.HTTPConnection("127.0.0.1", http_port, timeout=10)
-        try:
-            conn.request(
-                "GET",
-                "http://example.com/",
-                headers={"Host": "example.com"},
-            )
-            resp = conn.getresponse()
-            assert resp.status == 403, (
-                f"expected 403 for an unlisted host, got {resp.status}"
-            )
-        except (ConnectionError, OSError, http.client.RemoteDisconnected):
-            # iron-proxy may drop the connection entirely — also counts as blocking.
-            pass
+        conn.request("GET", "http://unlisted.invalid/")
+        resp = conn.getresponse()
+        body = resp.read()
+        assert (resp.status, body) == (403, b""), (
+            f"expected iron-proxy's empty 403 for an unlisted host, got "
+            f"{resp.status} {body!r}"
+        )

@@ -5,11 +5,12 @@ devm.yaml. The Workspace knows how to write a minimal config and
 how to patch named sections without breaking YAML.
 """
 from __future__ import annotations
-import shutil
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+from .mutagen_e2e import mirror_path
 
 
 # github.com/octocat/Hello-World is github's canonical demo repo: public,
@@ -60,12 +61,6 @@ class Workspace:
         `path.name + "-repo"` silently broke). Read this instead."""
         return "Hello-World"
 
-    def teardown(self) -> None:
-        """Clean up daemon state directory for this workspace."""
-        state_dir = Path.home() / "Library" / "Application Support" / "devm-e2e" / self.vm_name
-        if state_dir.exists():
-            shutil.rmtree(state_dir, ignore_errors=True)
-
     def volume_path(self, name: str | None = None) -> Path:
         """Return the Mac-side volume storage path for a project volume.
 
@@ -74,19 +69,13 @@ class Workspace:
         fixture (github.com/octocat/Hello-World.git) that resolves to
         `bare_repo_label()` = "Hello-World".
 
-        Hardcoded to the devm-e2e identity's RuntimeDir to match the
-        daemon under test (see internal/identity.E2E.RuntimeDir()) and
-        to serviceapi.mirrorMacDir's <RuntimeDir>/<projectID>/<label>
-        layout (internal/serviceapi/volumes.go) — projectID is the
-        devm.yaml project name, which equals vm_name here. There is no
-        `volumes/` path segment: that layout was dropped in 97d1030
-        ("mirror storage under <runtimeDir>/<projectID>/<label>/"); a
-        leftover `volumes/` dir under RuntimeDir is a legacy artifact
-        `devm purge` knows to clean up, not a live mirror location.
+        The path is helpers.mutagen_e2e.mirror_path's
+        <RuntimeDir>/<projectID>/<label>; projectID is the devm.yaml
+        project name, which equals vm_name here.
         """
         if name is None:
             name = self.bare_repo_label()
-        return Path.home() / "Library/Application Support/devm-e2e" / self.vm_name / name
+        return mirror_path(self.vm_name, name)
 
     def write_devmyaml(self, *, no_repo: bool = False, **sections: Any) -> None:
         """Write a fresh devm.yaml. Extra sections (install, services, env,
@@ -145,7 +134,7 @@ class Workspace:
         }
         # git is a hard requirement in-guest for mutagen cold-start clone.
         # Base image doesn't ship it yet; declare here so RunOpen apt-installs
-        # it before SetupPhase runs. Remove once the base image bakes git in.
+        # it before SetupVolumesPhase runs. Remove once the base image bakes git in.
         if not no_repo and "packages" not in sections:
             cfg["packages"] = ["git"]
         # bare_repo_url() points at github.com's canonical demo repo; guest
@@ -174,23 +163,6 @@ class Workspace:
             cfg[k] = v
         yaml_path.parent.mkdir(parents=True, exist_ok=True)
         yaml_path.write_text(yaml.safe_dump(cfg, sort_keys=False))
-
-    def proxy_log_path(self) -> Path:
-        """Mac-side path to this project's iron-proxy audit log under the
-        devm-e2e identity's LogDir (~/Library/Logs/devm-e2e/). Filename is
-        `<project-name>-proxy.log` — supervisor.Key{ProjectID, RoleProxy}
-        keys the log file on project.name, which is this workspace's
-        vm_name (see internal/identity.Config.LogDir,
-        internal/supervisor.New's log naming)."""
-        return Path.home() / "Library" / "Logs" / "devm-e2e" / f"{self.vm_name}-proxy.log"
-
-    def read_proxy_log(self) -> list[str]:
-        """Return the iron-proxy audit log's lines for this project, or
-        an empty list if iron-proxy hasn't written one yet."""
-        path = self.proxy_log_path()
-        if not path.exists():
-            return []
-        return path.read_text(errors="replace").splitlines(keepends=True)
 
     def add_systemd_service(self, name: str, exec: list[str], restart: str = "always", **extra) -> None:
         """Add (or replace) a systemd service block under services.<name>.

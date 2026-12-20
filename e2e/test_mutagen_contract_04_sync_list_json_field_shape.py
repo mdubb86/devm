@@ -5,6 +5,7 @@ devm's mutagen.CLI.SyncList parses this JSON into
         Identifier string `json:"identifier"`
         Name       string `json:"name"`
         Status     string `json:"status"`
+        Paused     bool   `json:"paused"`
     }
 
 Any rename or type change (e.g. `.status` becoming a nested object)
@@ -16,11 +17,10 @@ install, session goes straight to a syncing state. All four core fields
 appear immediately.
 
 Bonus pin: the JSON must expose `paused` as its OWN top-level key (not a
-nested field on `.status`). devm's resume logic keyed off
-`existing.Status == "paused"` incorrectly for months — the real signal is
+nested field on `.status`). devm's resume logic keys off
 `.paused: true`, and `.status` is the transport/activity state (e.g.
-`Watching`, `Disconnected`). This test locks that split explicitly so
-future refactors of SetupPhase's resume branch have something to point at.
+`watching`, `disconnected`). This test locks that split explicitly so
+future refactors of SetupVolumesPhase's resume branch have something to point at.
 """
 from __future__ import annotations
 
@@ -77,14 +77,14 @@ def test_sync_list_json_field_shape():
 
             # The paused/status split. `paused` is a top-level bool and
             # is orthogonal to `status`. A watching session has
-            # paused=false and status="Watching" (or similar transient
+            # paused=false and status="watching" (or similar transient
             # states); a paused session gets paused=true and status
             # becomes the disconnected/idle transport state.
             assert "paused" in row, (
                 f"expected top-level `paused` boolean in sync list JSON — "
                 f"this is the field devm's resume-branch logic MUST key "
-                f"off (not `.status == \"paused\"`, which is where the "
-                f"real-world bug crept in). Got row: {row!r}"
+                f"off (not `.status == \"paused\"`, which mutagen never "
+                f"reports). Got row: {row!r}"
             )
             assert isinstance(row["paused"], bool), (
                 f"`paused` must be a bool, not str/int; got "
@@ -92,7 +92,7 @@ def test_sync_list_json_field_shape():
             )
             assert row["paused"] is False, (
                 f"a freshly-created session must be paused=false — the "
-                f"resume path in SetupPhase relies on this default. Got "
+                f"resume path in SetupVolumesPhase relies on this default. Got "
                 f"paused={row['paused']!r}"
             )
     finally:

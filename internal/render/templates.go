@@ -12,9 +12,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"text/template"
 
 	"github.com/mdubb86/devm/internal/schema"
+	"github.com/mdubb86/devm/internal/shellquote"
 )
 
 // TemplateData is the data context exposed to user templates.
@@ -47,6 +47,11 @@ type ServiceData struct {
 // their content and basename are consumed. Template sources are read
 // from repoRoot, the project's Mac-side directory.
 //
+// A source that is one of the four config files the guest syncs
+// (devm.yaml, devm.me.yaml, devm.sh, devm.me.sh) is read from cfg.Files,
+// the bytes cfg was parsed from, and never from repoRoot; see
+// templateSource. A template that calls itself is refused.
+//
 // Empty result on no templates. Errors on: missing source file, source
 // outside repoRoot, undefined template variable, parse errors.
 func RenderTemplates(cfg schema.Config, repoRoot, daemonRuntimeDir, projectID string) (map[string]string, error) {
@@ -68,7 +73,7 @@ func RenderTemplates(cfg schema.Config, repoRoot, daemonRuntimeDir, projectID st
 	idx := 0
 	for _, svc := range svcNames {
 		for _, tmpl := range cfg.Services.Entries[svc].Templates {
-			rendered, err := renderOne(repoRoot, svc, tmpl, data)
+			rendered, err := renderOne(repoRoot, cfg.Files, svc, tmpl, data)
 			if err != nil {
 				return nil, err
 			}
@@ -85,7 +90,7 @@ func RenderTemplates(cfg schema.Config, repoRoot, daemonRuntimeDir, projectID st
 // RenderTemplatesByBasename renders cfg's templates like RenderTemplates
 // but keys the result by basename (e.g. "00-web-nginx.conf.sh") instead of
 // full path. This is the keying reconcile.ComputeTemplateChanges expects
-// for its last-applied baseline (serviceapi.StateSnapshot.TemplateContents),
+// for its last-applied baseline (host.StateSnapshot.TemplateContents),
 // since that baseline is persisted independently of any particular
 // project's rendering location.
 func RenderTemplatesByBasename(cfg schema.Config, repoRoot, daemonRuntimeDir, projectID string) (map[string]string, error) {
@@ -128,15 +133,57 @@ func buildTemplateData(cfg schema.Config) TemplateData {
 	}
 }
 
-func renderOne(repoRoot, svc string, tmpl schema.Template, data TemplateData) (string, error) {
+func renderOne(repoRoot string, files schema.ConfigFiles, svc string, tmpl schema.Template, data TemplateData) (string, error) {
+	raw, err := templateSource(repoRoot, files, tmpl)
+	if err != nil {
+		return "", fmt.Errorf("template %s/%s: %w", svc, tmpl.Output, err)
+	}
+	if len(raw) == 0 {
+		return "", fmt.Errorf("template %s/%s: source %q is empty", svc, tmpl.Output, tmpl.Source)
+	}
+	rendered, err := execute(tmpl.Source, string(raw), data)
+	if err != nil {
+		return "", fmt.Errorf("template %s/%s: %w", svc, tmpl.Output, err)
+	}
+	return rendered, nil
+}
+
+// SyncedConfigFiles are the names the config sync carries between the
+// project folder and the guest (the host's configSyncIgnores is built
+// from this list). Its negations match at any depth, so the guest can
+// write a file with one of these names anywhere in the folder.
+var SyncedConfigFiles = []string{"devm.yaml", "devm.me.yaml", "devm.sh", "devm.me.sh"}
+
+// approvedBytes is files' copy of the synced config file name.
+func approvedBytes(files schema.ConfigFiles, name string) []byte {
+	switch name {
+	case "devm.yaml":
+		return files.DevmYAML
+	case "devm.me.yaml":
+		return files.MeYAML
+	case "devm.sh":
+		return files.DevmSH
+	default:
+		return files.DevmMeSH
+	}
+}
+
+// templateSource reads tmpl's source from repoRoot, refusing a path
+// that resolves outside it. A source that is (or links to) one of the
+// four top-level config files comes from files instead: the guest can
+// rewrite the working copy after the approval. One with a synced name
+// below the top level is refused, since the guest can write it and no
+// approval covers it. Names compare without case, as the Mac's
+// filesystem does.
+func templateSource(repoRoot string, files schema.ConfigFiles, tmpl schema.Template) ([]byte, error) {
 	srcAbs := filepath.Join(repoRoot, tmpl.Source)
 	cleaned, err := filepath.Abs(srcAbs)
 	if err != nil {
-		return "", fmt.Errorf("template %s/%s: abs(%s): %w", svc, tmpl.Output, srcAbs, err)
+		return nil, fmt.Errorf("abs(%s): %w", srcAbs, err)
 	}
 	rootAbs, err := filepath.Abs(repoRoot)
 	if err != nil {
-		return "", fmt.Errorf("template %s/%s: abs(repoRoot): %w", svc, tmpl.Output, err)
+		return nil, fmt.Errorf("abs(repoRoot): %w", err)
 	}
 	// Resolve symlinks on BOTH sides so the containment check is on
 	// the real filesystem path. filepath.Abs alone won't catch a
@@ -144,31 +191,58 @@ func renderOne(repoRoot, svc string, tmpl schema.Template, data TemplateData) (s
 	// (or a project root that is itself a symlink, like /tmp on macOS).
 	resolvedRoot, err := filepath.EvalSymlinks(rootAbs)
 	if err != nil {
-		return "", fmt.Errorf("template %s/%s: eval symlinks for repoRoot %q: %w", svc, tmpl.Output, repoRoot, err)
+		return nil, fmt.Errorf("eval symlinks for repoRoot %q: %w", repoRoot, err)
+	}
+	if name, ok := syncedName(rootAbs, cleaned); ok {
+		return approvedSource(files, tmpl.Source, name)
 	}
 	resolvedSrc, err := filepath.EvalSymlinks(cleaned)
 	if err != nil {
-		return "", fmt.Errorf("template %s/%s: source %q: %w", svc, tmpl.Output, tmpl.Source, err)
+		return nil, fmt.Errorf("source %q: %w", tmpl.Source, err)
 	}
 	if !strings.HasPrefix(resolvedSrc, resolvedRoot+string(filepath.Separator)) && resolvedSrc != resolvedRoot {
-		return "", fmt.Errorf("template %s/%s: source %q resolves outside project root", svc, tmpl.Output, tmpl.Source)
+		return nil, fmt.Errorf("source %q resolves outside project root", tmpl.Source)
+	}
+	if name, ok := syncedName(resolvedRoot, resolvedSrc); ok {
+		return approvedSource(files, tmpl.Source, name)
 	}
 	raw, err := os.ReadFile(resolvedSrc)
 	if err != nil {
-		return "", fmt.Errorf("template %s/%s: read source %q: %w", svc, tmpl.Output, tmpl.Source, err)
+		return nil, fmt.Errorf("read source %q: %w", tmpl.Source, err)
 	}
-	if len(raw) == 0 {
-		return "", fmt.Errorf("template %s/%s: source %q is empty", svc, tmpl.Output, tmpl.Source)
-	}
-	t, err := template.New(tmpl.Source).Option("missingkey=error").Parse(string(raw))
+	return raw, nil
+}
+
+// syncedName reports whether path, under root, has a synced config
+// file's name, and which; name is "" for one below the top level.
+func syncedName(root, path string) (name string, ok bool) {
+	rel, err := filepath.Rel(root, path)
 	if err != nil {
-		return "", fmt.Errorf("template %s/%s: parse %q: %w", svc, tmpl.Output, tmpl.Source, err)
+		return "", false
 	}
-	var b strings.Builder
-	if err := t.Execute(&b, data); err != nil {
-		return "", fmt.Errorf("template %s/%s: execute %q: %w", svc, tmpl.Output, tmpl.Source, err)
+	base := filepath.Base(rel)
+	for _, n := range SyncedConfigFiles {
+		if strings.EqualFold(base, n) {
+			if rel == base {
+				return n, true
+			}
+			return "", true
+		}
 	}
-	return b.String(), nil
+	return "", false
+}
+
+// approvedSource is the approved bytes of synced config file name, for
+// a template whose source names it; name "" is a nested one.
+func approvedSource(files schema.ConfigFiles, source, name string) ([]byte, error) {
+	if name == "" {
+		return nil, fmt.Errorf("source %q has the name of a config file the guest syncs, below the top level, so the guest can write it and no approval covers it", source)
+	}
+	raw := approvedBytes(files, name)
+	if raw == nil {
+		return nil, fmt.Errorf("source %q is %s, which is not in the approved config", source, name)
+	}
+	return raw, nil
 }
 
 // installerScript builds the per-template bash installer. The heredoc
@@ -193,7 +267,7 @@ func installerScript(dest, content string, useSudo bool) string {
 	b.WriteString("# Generated by devm. DO NOT EDIT.\n")
 	b.WriteString(fmt.Sprintf("# template -> %s (sudo=%v)\n", dest, useSudo))
 	b.WriteString("set -euo pipefail\n")
-	b.WriteString(fmt.Sprintf("DEST=%s\n", shellSingleQuoted(dest)))
+	b.WriteString(fmt.Sprintf("DEST=%s\n", shellquote.Quote(dest)))
 	if useSudo {
 		b.WriteString("TMP=\"$(mktemp)\"\n")
 		b.WriteString("trap 'rm -f \"$TMP\"' EXIT\n")
@@ -234,9 +308,4 @@ func lineMatches(content, delim string) bool {
 		}
 	}
 	return false
-}
-
-// shellSingleQuoted wraps s in single quotes for use as a bash literal.
-func shellSingleQuoted(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

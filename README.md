@@ -50,8 +50,10 @@ installer drops to `.agents/skills/…` and Claude Code won't see it.
 ```bash
 cd ~/your-project
 devm validate     # check devm.yaml
-devm reconcile    # apply devm.yaml changes
+devm approve      # review and approve devm.yaml (nothing starts until it is approved)
+devm start        # boot and provision the sandbox
 devm shell        # drop into the sandbox
+devm reconcile    # apply later devm.yaml changes
 devm version      # current version + build info
 devm upgrade      # self-update (no-op for brew installs)
 ```

@@ -29,8 +29,8 @@ type nudgeCache struct {
 
 // FetchLatestFunc returns the latest stable release tag string
 // (without "v" prefix, matching ldflag-injected Version) or empty
-// on any error. Callers inject this so internal/release stays
-// independent of go-selfupdate.
+// on any error. LatestVersion is the production one; tests inject a
+// stand-in so no check reaches GitHub.
 type FetchLatestFunc func(context.Context) string
 
 // MaybeNudge prints one line to w when a newer release exists:
@@ -66,7 +66,7 @@ func MaybeNudge(ctx context.Context, w io.Writer, currentVersion string, fetchLa
 	if currentVersion == "" || currentVersion == "dev" {
 		return
 	}
-	if execPath := resolvedExec(); execPath != "" {
+	if execPath := SelfPath(); execPath != "" {
 		if Classify(ctx, execPath, brewLister) == SourceBrew {
 			return
 		}
@@ -146,15 +146,4 @@ func writeNudgeCache(path string, c nudgeCache) error {
 		return err
 	}
 	return os.WriteFile(path, data, 0o644)
-}
-
-func resolvedExec() string {
-	p, err := os.Executable()
-	if err != nil {
-		return ""
-	}
-	if abs, err := filepath.EvalSymlinks(p); err == nil {
-		return abs
-	}
-	return p
 }

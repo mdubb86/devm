@@ -64,6 +64,7 @@ def test_wildcard_hostname_round_trip(workspace, devm, sandbox_name):
         },
     )
 
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=480,
@@ -83,14 +84,8 @@ def test_wildcard_hostname_round_trip(workspace, devm, sandbox_name):
     )
     assert run.returncode == 0, f"docker run nginx failed: {run.stderr.decode()!r}"
 
-    r = subprocess.run(
-        [devm.path, "route", "vm"],
-        cwd=str(workspace.path), capture_output=True, timeout=15,
-    )
-    assert r.returncode == 0, f"devm route vm failed: {r.stderr.decode()!r}"
-
     # Mac side: the concrete name under the wildcard reaches nginx,
-    # and TLS verifies against devm's CA (no -k).
+    # and TLS verifies against devm's browser CA (no -k).
     got = _poll_until_200(f"https://{concrete}/", deadline_s=30)
     assert got == "200", (
         f"curl https://{concrete}/ (under wildcard {wildcard}) expected 200, got {got!r}"

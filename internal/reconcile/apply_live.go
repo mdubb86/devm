@@ -3,27 +3,26 @@ package reconcile
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"sort"
-	"strconv"
 	"strings"
+	"time"
 
 	"github.com/mdubb86/devm/internal/caenv"
 	"github.com/mdubb86/devm/internal/daemonlog"
 	"github.com/mdubb86/devm/internal/devmbundle"
-	"github.com/mdubb86/devm/internal/docker"
+	"github.com/mdubb86/devm/internal/guestexec"
+	"github.com/mdubb86/devm/internal/guesthost"
+	"github.com/mdubb86/devm/internal/guestpath"
 	"github.com/mdubb86/devm/internal/identity"
 	"github.com/mdubb86/devm/internal/mutagen"
 	"github.com/mdubb86/devm/internal/sandbox/tart"
 	"github.com/mdubb86/devm/internal/schema"
+	"github.com/mdubb86/devm/internal/shellquote"
+	"github.com/mdubb86/devm/internal/syncguard"
 )
 
 // ApplyLive runs every BucketLive change through the corresponding
@@ -50,31 +49,35 @@ import (
 // A BucketRestartVM change (e.g. KindMemoryChange) is NOT live-applied —
 // the caller routes it through the recreate path (VM stop + cold start)
 // instead. For each changed template, this function logs a "consuming
-// services may need restart" line to stderr.
+// services may need restart" record.
 //
 // KindRepoChange/KindVolumeChange entries ALSO route through
 // applyMutagenSessionChange, which needs a live mutagen daemon
-// (mutagenCLI), the daemon's identity (identCfg, for runtime-dir-scoped
-// mirror paths and TLD), and the project's current iron-proxy CONNECT
-// URL (ironProxyURL, needed only for a repo cold-start clone; pass ""
-// when no repo add/volume-toggle-on is pending).
+// (mutagenCLI) and the daemon's identity (identCfg, for runtime-dir-scoped
+// mirror paths and TLD).
+//
+// A KindOriginChange sets the guest checkout's origin to the newly
+// approved one (applyOriginChanges); the credential's new host is the
+// iron-proxy respawn's, which the reconcile handler dispatches.
 //
 // KindNetworkAdd/KindNetworkRemove entries are batched: any number of
-// them in one call dispatch a SINGLE applyNetworkChange, carrying cfg's
-// full new effective allowlist (docker.EffectiveAllowlist(cfg) —
-// user-declared hosts plus docker's implicit hosts on docker:true)
-// rather than a delta summed from the individual changes. The
-// PolicyAuthority's Set API takes the whole list atomically via
-// allowlistClient; the same expansion recoverProjectState applies on
-// daemon-restart adopt, so the live path and the adopt path stay in
-// lockstep on the exact set the authority sees.
+// them in one call dispatch a SINGLE applyNetworkChange, handing
+// allowlistClient cfg, from which it sets the whole allowlist cfg
+// applies rather than a delta summed from the individual changes. The
+// allowlist is derived daemon-side, by the same function an iron-proxy
+// spawn and recoverProjectState use, so every path gives the authority
+// the same set.
+//
+// templates are cfg's template installers by basename, rendered by the
+// caller, which records the same map as the baseline's when the bundle
+// is piped.
 //
 // Returns the first error encountered; later changes are not attempted
 // after a failure so the snapshot stays coherent on retry.
-func ApplyLive(tr *tart.Tart, vmName string, changes []Change, cfg schema.Config, repoRoot, daemonRuntimeDir string, caPEM, sshAuthPub, sshHostPriv, sshHostPub []byte, mutagenCLI *mutagen.CLI, identCfg identity.Config, ironProxyURL string, allowlistClient AllowlistSetter) error {
+func ApplyLive(ctx context.Context, tr *tart.Tart, vmName string, changes []Change, cfg schema.Config, templates map[string]string, repoRoot, daemonRuntimeDir string, caPEM, sshAuthPub, sshHostPriv, sshHostPub []byte, mutagenCLI *mutagen.CLI, identCfg identity.Config, allowlistClient AllowlistSetter, repos GuestRepos) error {
 	var templateChanges []Change
 	var mutagenChanges []Change
-	var bundleRebuildNeeded bool
+	var originChanges []Change
 	var networkChangesPresent bool
 	for _, c := range changes {
 		if c.Bucket() != BucketLive {
@@ -88,13 +91,12 @@ func ApplyLive(tr *tart.Tart, vmName string, changes []Change, cfg schema.Config
 		case KindTemplateChange:
 			templateChanges = append(templateChanges, c)
 		case KindEnvAdd, KindEnvRemove, KindEnvChange, KindPathChange, KindCommandsChange,
-			KindCronAdd, KindCronRemove, KindCronChange:
-			bundleRebuildNeeded = true
-		case KindBundleRefresh:
-			// Daemon-side blob drift (gdevm, env template,
-			// commands manifest) detected by ComputeAllChanges. Route
-			// into the existing bundle-pipe path.
-			bundleRebuildNeeded = true
+			KindCronAdd, KindCronRemove, KindCronChange, KindBundleRefresh,
+			KindScriptAdd, KindScriptRemove, KindScriptChange:
+			// The bundle rebuild below (PipesBundle) applies these.
+		case KindGuestGateChange:
+			// Nothing runs in the guest: the daemon's guest-request gates
+			// read the applied config, which the snapshot merge updates.
 		case KindServiceDirectChange:
 			// Ingress for direct services is pushed to softnet's
 			// declarative expose map by the daemon, not applied in-guest.
@@ -104,10 +106,11 @@ func ApplyLive(tr *tart.Tart, vmName string, changes []Change, cfg schema.Config
 			// /etc/environment, so it needs the same bundle rebuild as an
 			// env/path/commands change, ON TOP OF its mutagen session
 			// update below.
-			bundleRebuildNeeded = true
 			mutagenChanges = append(mutagenChanges, c)
 		case KindVolumeChange:
 			mutagenChanges = append(mutagenChanges, c)
+		case KindOriginChange:
+			originChanges = append(originChanges, c)
 		case KindNetworkAdd, KindNetworkRemove:
 			// Batched: any number of KindNetworkAdd/Remove entries in this
 			// change set dispatch as ONE applyNetworkChange call carrying
@@ -118,14 +121,14 @@ func ApplyLive(tr *tart.Tart, vmName string, changes []Change, cfg schema.Config
 		}
 	}
 
-	if bundleRebuildNeeded || len(templateChanges) > 0 {
+	if PipesBundle(changes) {
 		// Rebuild the bundle and pipe it into the guest at /opt/devm/ —
 		// same mechanism the provisioner uses at cold-start. Nothing is
 		// written to the host workspace; with-devm-env sources the new
 		// /etc/environment on every subsequent exec, and (for template changes) the
 		// dispatcher below reads the freshly-piped installers. Running
 		// shells keep their old env until they re-exec — hence BucketLive.
-		in, err := devmbundle.BuildInputFor(cfg, repoRoot, repoRoot, daemonRuntimeDir, identCfg.TLD, caPEM, sshAuthPub, sshHostPriv, sshHostPub)
+		in, err := devmbundle.BuildInputFor(cfg, templates, repoRoot, daemonRuntimeDir, identCfg.TLD, caPEM, sshAuthPub, sshHostPriv, sshHostPub)
 		if err != nil {
 			return fmt.Errorf("apply_live: build bundle input: %w", err)
 		}
@@ -133,12 +136,8 @@ func ApplyLive(tr *tart.Tart, vmName string, changes []Change, cfg schema.Config
 		if err != nil {
 			return fmt.Errorf("apply_live: build bundle: %w", err)
 		}
-		r := tr.ExecStdin(context.Background(), vmName,
-			bytes.NewReader(tar),
-			[]string{"bash", "-e", "-o", "pipefail", "-c", devmbundle.GuestInstallScript},
-		)
-		if r.ExitCode != 0 {
-			return fmt.Errorf("apply_live: pipe bundle: exit %d (stderr: %s)", r.ExitCode, r.Stderr)
+		if err := pipeBundle(ctx, tr, vmName, tar); err != nil {
+			return err
 		}
 	}
 
@@ -147,13 +146,10 @@ func ApplyLive(tr *tart.Tart, vmName string, changes []Change, cfg schema.Config
 		// in above. Wrapper sources /etc/environment (sets $WORKSPACE etc.)
 		// and cd's into the workspace before exec'ing the dispatcher, which
 		// itself reads the fixed /opt/devm/templates path.
-		wrapperPath := devmbundle.GuestWrapper
-		dispatcherPath := devmbundle.GuestDispatcher
-		r := tr.ExecWithRetry(context.Background(), vmName, []string{wrapperPath, "bash", dispatcherPath})
-		if r.ExitCode != 0 {
-			return fmt.Errorf("apply_live: install-templates: exit %d (stderr: %s)", r.ExitCode, r.Stderr)
+		if err := runTemplateDispatcher(ctx, tr, vmName); err != nil {
+			return err
 		}
-		// User-facing "you might need to restart your service" hint.
+		// A "you might need to restart your service" hint.
 		for _, c := range templateChanges {
 			// Structural invariants (same as the rest of the Change contract):
 			//   add    -> Old == "" && New != ""
@@ -161,8 +157,8 @@ func ApplyLive(tr *tart.Tart, vmName string, changes []Change, cfg schema.Config
 			//   remove -> Old != "" && New == ""
 			if c.New == "" {
 				// removed: the on-disk artifact in the sandbox persists.
-				fmt.Fprintf(os.Stderr,
-					"template %s removed from config; sandbox file persists until recreate.\n",
+				daemonlog.Warnf(ctx,
+					"template %s removed from config; sandbox file persists until recreate.",
 					c.Detail)
 				continue
 			}
@@ -170,27 +166,30 @@ func ApplyLive(tr *tart.Tart, vmName string, changes []Change, cfg schema.Config
 			if c.Old == "" {
 				action = "installed"
 			}
-			fmt.Fprintf(os.Stderr,
-				"template %s (service %s) %s; restart consuming services in the shell if needed.\n",
+			daemonlog.Warnf(ctx,
+				"template %s (service %s) %s; restart consuming services in the shell if needed.",
 				c.Detail, c.Service, action)
 		}
 	}
 
 	if len(mutagenChanges) > 0 {
-		exec := func(script string) (string, string, int, error) {
-			r := tr.ExecStdin(context.Background(), vmName, strings.NewReader(script),
-				[]string{"bash", "-e", "-o", "pipefail"})
-			return r.Stdout, r.Stderr, r.ExitCode, nil
-		}
+		exec := tartScriptExec(ctx, tart.NewGuestExec(tr), vmName, GuestExecTimeout, GuestScriptOutputLimit)
 		for _, c := range mutagenChanges {
-			if err := applyMutagenSessionChange(context.Background(), exec, mutagenCLI, identCfg, vmName, ironProxyURL, c); err != nil {
+			if err := applyMutagenSessionChange(ctx, exec, mutagenCLI, identCfg, vmName, repos, c); err != nil {
 				return err
 			}
 		}
 	}
 
+	if len(originChanges) > 0 {
+		exec := tartScriptExec(ctx, tart.NewGuestExec(tr), vmName, GuestExecTimeout, GuestScriptOutputLimit)
+		if err := applyOriginChanges(ctx, exec, repos, repoRoot, originChanges); err != nil {
+			return err
+		}
+	}
+
 	if networkChangesPresent {
-		if err := applyNetworkChange(context.Background(), allowlistClient, vmName, docker.EffectiveAllowlist(cfg)); err != nil {
+		if err := applyNetworkChange(ctx, allowlistClient, vmName, cfg); err != nil {
 			return fmt.Errorf("apply network change: %w", err)
 		}
 	}
@@ -198,44 +197,159 @@ func ApplyLive(tr *tart.Tart, vmName string, changes []Change, cfg schema.Config
 	return nil
 }
 
+// guestInstallTimeout bounds the bundle pipe and the template
+// dispatcher; a var so a test can shorten it.
+var guestInstallTimeout = devmbundle.GuestInstallTimeout
+
+// pipeBundle pipes tar into vmName and runs its install.sh, killing the
+// tart exec at guestInstallTimeout or when ctx ends.
+func pipeBundle(ctx context.Context, tr *tart.Tart, vmName string, tar []byte) error {
+	pipeCtx, cancel := context.WithTimeout(ctx, guestInstallTimeout)
+	defer cancel()
+	r := tr.ExecStdin(pipeCtx, vmName,
+		bytes.NewReader(tar),
+		[]string{"bash", "-e", "-o", "pipefail", "-c", devmbundle.GuestInstallScript},
+	)
+	if r.Err != nil {
+		return fmt.Errorf("apply_live: pipe bundle: %w", r.Err)
+	}
+	if r.ExitCode != 0 {
+		// ExecStdin reports a killed exec as exit -1 with no reason, so
+		// the context says whether the deadline or the caller ended it.
+		if err := pipeCtx.Err(); err != nil {
+			return fmt.Errorf("apply_live: pipe bundle: %w", err)
+		}
+		return fmt.Errorf("apply_live: pipe bundle: exit %d (stderr: %s)", r.ExitCode, r.Stderr)
+	}
+	return nil
+}
+
+// runTemplateDispatcher runs the bundle's template installers in
+// vmName, killing the tart exec at guestInstallTimeout or when ctx ends.
+func runTemplateDispatcher(ctx context.Context, tr *tart.Tart, vmName string) error {
+	execCtx, cancel := context.WithTimeout(ctx, guestInstallTimeout)
+	defer cancel()
+	r := tr.ExecWithRetry(execCtx, vmName, []string{guestpath.Wrapper, "bash", guestpath.Dispatcher})
+	if r.Err != nil {
+		return fmt.Errorf("apply_live: install-templates: %w", r.Err)
+	}
+	if r.ExitCode != 0 {
+		if err := execCtx.Err(); err != nil {
+			return fmt.Errorf("apply_live: install-templates: %w", err)
+		}
+		return fmt.Errorf("apply_live: install-templates: exit %d (stderr: %s)", r.ExitCode, r.Stderr)
+	}
+	return nil
+}
+
 // AllowlistSetter is ApplyLive's daemon-authority seam for
-// KindNetworkAdd/KindNetworkRemove. Declared locally — mirroring GuestExec above —
-// because internal/reconcile can't import internal/serviceapi without
-// a cycle (serviceapi already imports reconcile for Change/ApplyLive).
-// Production implementer: serviceapi.inProcessAllowlistSetter, which calls
-// policyAuthority.Set + updateSnapshotAfterAllowlistSet directly (no HTTP).
+// KindNetworkAdd/KindNetworkRemove. Declared locally — mirroring RunScript above —
+// because internal/reconcile can't import internal/host without
+// a cycle (host already imports reconcile for Change/ApplyLive).
+// Production implementer: host.inProcessAllowlistSetter, which sets
+// the policy authority directly (no HTTP); the caller records the
+// change in the baseline.
 // Also a testing seam: tests substitute a fake to observe batched dispatch.
 type AllowlistSetter interface {
-	SetAllowlist(ctx context.Context, name string, allowlist []string) error
+	// SetAllowlist sets name's policy allowlist to the one cfg applies,
+	// derived where an iron-proxy spawn derives it.
+	SetAllowlist(ctx context.Context, name string, cfg schema.Config) error
+}
+
+// GuestRepos does to a repo checkout in the guest what a start does,
+// with start's code, which lives in internal/host; declared here
+// for the same reason as AllowlistSetter. Production implementer:
+// host.guestRepos.
+type GuestRepos interface {
+	// CheckOnceSynced waits for label's sync session to fill the guest
+	// from the Mac mirror at macMirror, then checks with the guest's
+	// git that the repo at guestPath is a healthy checkout. The Mac
+	// never reads a repo in a mirror the guest writes.
+	CheckOnceSynced(ctx context.Context, exec RunScript, projectID, label, guestPath, macMirror string) error
+	// SetOrigin sets origin of the repo at guestPath to url: for a repo
+	// added live, whose checkout already there (a kept Mac mirror, or
+	// one the guest kept) may carry an older URL, and for a re-approved
+	// git origin (KindOriginChange).
+	SetOrigin(ctx context.Context, exec RunScript, label, guestPath, url string) error
 }
 
 // applyNetworkChange batches every KindNetworkAdd/KindNetworkRemove
-// entry in one ApplyLive call into a single full-allowlist replacement.
+// entry in one ApplyLive call into a single full-allowlist replacement
+// from cfg.
 // The Set API takes the whole list atomically — incremental add/remove
 // isn't a thing at the PolicyAuthority layer.
-func applyNetworkChange(ctx context.Context, client AllowlistSetter, projectID string, allowlist []string) error {
-	return client.SetAllowlist(ctx, projectID, allowlist)
+func applyNetworkChange(ctx context.Context, client AllowlistSetter, projectID string, cfg schema.Config) error {
+	return client.SetAllowlist(ctx, projectID, cfg)
 }
 
-// GuestExec runs script inside the guest and returns its stdout,
-// stderr, exit code, and any transport error — the same shape as
-// serviceapi.GuestExec. reconcile can't import serviceapi (serviceapi
-// already imports reconcile for Change/ApplyLive, so the reverse import
-// would cycle), so applyMutagenSessionChange gets its own copy of this
-// seam; ApplyLive wires it from *tart.Tart the same way
-// serviceapi.tartGuestExec wires the real one from tart exec.
-type GuestExec func(script string) (stdout, stderr string, exitCode int, err error)
+// RunScript runs a script inside the guest; see syncguard.RunScript.
+type RunScript = syncguard.RunScript
 
-// guestHomeDir is the guest-side parent for every repo clone — mirrors
-// serviceapi.guestHomeDir; repo session paths are always
-// /home/devm/<label>, independent of the project.
-const guestHomeDir = "/home/devm"
+// PipesBundle reports whether ApplyLive rebuilds the bundle from cfg and
+// pipes it into the guest for changes: an env, path, commands, cron,
+// template, script or repo change, or bundle drift (KindBundleRefresh,
+// the daemon's own blobs). The guest then has cfg's devm.sh and
+// devm.me.sh (cfg.Files).
+func PipesBundle(changes []Change) bool {
+	for _, c := range changes {
+		if c.Bucket() != BucketLive {
+			continue
+		}
+		switch c.Kind {
+		case KindEnvAdd, KindEnvRemove, KindEnvChange, KindPathChange, KindCommandsChange,
+			KindCronAdd, KindCronRemove, KindCronChange, KindBundleRefresh,
+			KindTemplateChange, KindRepoChange,
+			KindScriptAdd, KindScriptRemove, KindScriptChange:
+			return true
+		}
+	}
+	return false
+}
+
+// tartScriptExec is the RunScript for a live repo or volume change: it
+// runs each script in vmName through guest with bash -e -o pipefail,
+// kills it at timeout or when ctx ends, and fails it with a
+// *tart.OutputLimitError past stdoutLimit bytes of stdout or
+// tart.ExecOutputLimit of stderr.
+func tartScriptExec(ctx context.Context, guest guestexec.GuestExec, vmName string, timeout time.Duration, stdoutLimit int64) RunScript {
+	return func(script string) (string, string, int, error) {
+		execCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		so, se := tart.NewLimitedBuffer("stdout", stdoutLimit), tart.NewLimitedBuffer("stderr", tart.ExecOutputLimit)
+		code, err := guest.Run(execCtx, vmName, guestexec.Command{
+			Argv:  []string{"bash", "-e", "-o", "pipefail"},
+			Stdin: strings.NewReader(script), Stdout: so, Stderr: se,
+		})
+		for _, b := range []*tart.LimitedBuffer{so, se} {
+			if over := b.Err(); over != nil {
+				return so.String(), se.String(), -1, over
+			}
+		}
+		return so.String(), se.String(), code, err
+	}
+}
+
+// GuestExecTimeout is the host's bound on each script a repo or volume
+// change runs in the guest, past which the tart exec is killed: the
+// guest is not trusted to return, and the project's lock is held while
+// the host waits. The longest such script is a clone through
+// iron-proxy; thirty minutes fits a clone of a very large repo.
+const GuestExecTimeout = 30 * time.Minute
+
+// GuestScriptOutputLimit bounds what the host keeps of a repo or volume
+// script's stdout, past which the script fails; its stderr is bounded
+// by tart.ExecOutputLimit. The
+// largest is the in-sync guard's listing of a guest directory, one
+// record per entry, ignored ones included (internal/syncguard); 256 MiB
+// is a couple of million entries, more than a large repo with its
+// installed dependencies.
+const GuestScriptOutputLimit = 256 << 20
 
 // mirrorDirFn is the test-injection seam for the Mac-side mirror
 // directory ensure step every session setup needs. Production mirrors
-// serviceapi.ensureMirrorDir's mkdir-mode-0700 semantics exactly;
+// host.ensureMirrorDir's mkdir-mode-0700 semantics exactly;
 // duplicated here (rather than imported) for the same import-cycle
-// reason as GuestExec above.
+// reason as RunScript above.
 var mirrorDirFn = defaultMirrorDir
 
 // resolveMirrorPath resolves label's current Mac mirror path through
@@ -261,34 +375,13 @@ func defaultMirrorDir(cfg identity.Config, projectID, label string) (path string
 }
 
 // mutagenSessionsDir is where per-project generated sync config yaml
-// files live — mirrors serviceapi.mutagenSessionsDir.
+// files live — mirrors host.mutagenSessionsDir.
 func mutagenSessionsDir(cfg identity.Config) string {
 	return filepath.Join(cfg.RuntimeDir(), "mutagen", "sessions")
 }
 
-// mutagenSessionName returns the mutagen sync session name for one
-// entity of projectID — mirrors serviceapi.SessionName. The two MUST
-// stay byte-for-byte identical: this is how apply-live finds a session
-// serviceapi.SetupVolumesPhase created at cold-start (and vice versa).
-func mutagenSessionName(projectID, label string) string {
-	return fmt.Sprintf("devm-%s-%s", projectID, label)
-}
-
-// guestSSHTarget returns the mutagen beta-endpoint host for projectID
-// — the ALIAS ("devm-<vmName>") from devm's managed ssh_config, not the
-// bare "<vmName>.<TLD>" hostname. mutagen shells out to system ssh
-// which resolves per-project HostKeyAlias / UserKnownHostsFile /
-// IdentityFile from the alias's Host block; passing the FQDN matches
-// no Host stanza, ssh falls back to default known_hosts, and mutagen
-// sync create fails with "Host key verification failed". Mirrors the
-// guestSSHTarget construction in serviceapi's /vm/volume-sync handler.
-func guestSSHTarget(cfg identity.Config, projectID string) string {
-	_ = cfg.TLD
-	return "devm-" + projectID
-}
-
 // guestGitCACertPath returns the guest-side CA bundle path git trusts
-// for a proxied clone — mirrors serviceapi.guestGitCACertPath.
+// for a proxied clone — mirrors host.guestGitCACertPath.
 // caenv.Vars is the single source of truth for this value; this just
 // indexes into it.
 func guestGitCACertPath() string {
@@ -300,22 +393,16 @@ func guestGitCACertPath() string {
 	return ""
 }
 
-// resolveRepoLabelForApply resolves one repos.<name> entry's mutagen
-// sync label for a live-apply change. Unlike
-// serviceapi.resolveRepoLabel, it never falls back to a Mac-cwd
-// basename: apply-live only ever touches secondary repos (the primary
-// repo is established at cold-start and never appears as a live
-// KindRepoChange add/remove), and schema validation requires an
-// explicit URL on every secondary — so the URL-derived name always
-// resolves.
-func resolveRepoLabelForApply(r schema.RepoConfig) string {
-	if r.Label != nil {
-		return *r.Label
+// secondaryRepoLabel is schema.RepoConfig.ResolveLabel for the repos a
+// live apply touches. Those are secondaries, which schema validation
+// requires to carry a URL, so no Mac cwd is needed; a repo with neither
+// a label nor a URL is the primary, which a live apply never changes,
+// and is refused rather than given a label derived from nothing.
+func secondaryRepoLabel(r schema.RepoConfig) (string, error) {
+	if r.Label == nil && r.URL == nil {
+		return "", errors.New("apply_live: repo has neither label nor url — the primary repo is not changed live")
 	}
-	if r.URL != nil {
-		return schema.BareCloneName(*r.URL)
-	}
-	return ""
+	return r.ResolveLabel(""), nil
 }
 
 // repoVolumeEnabled reports whether r's `volume:` flag is on, applying
@@ -323,6 +410,24 @@ func resolveRepoLabelForApply(r schema.RepoConfig) string {
 // uses for non-primary entries.
 func repoVolumeEnabled(r schema.RepoConfig) bool {
 	return r.Volume != nil && *r.Volume
+}
+
+// applyOriginChanges sets the origin of each changed url-less repo's
+// checkout in the guest to the newly approved origin. The checkout is
+// the one the baseline applied (c.RepoBefore), at its label under the
+// guest home; macCwd resolves the label of a repo with neither label
+// nor url, as BuildEntities does.
+func applyOriginChanges(ctx context.Context, exec RunScript, repos GuestRepos, macCwd string, changes []Change) error {
+	for _, c := range changes {
+		if c.RepoBefore == nil {
+			return fmt.Errorf("apply_live: origin change for repo %q: missing its entry", c.Key)
+		}
+		label := c.RepoBefore.ResolveLabel(macCwd)
+		if err := repos.SetOrigin(ctx, exec, label, filepath.Join(schema.GuestHomeDir, label), c.New); err != nil {
+			return fmt.Errorf("apply_live: origin change for repo %q: %w", c.Key, err)
+		}
+	}
+	return nil
 }
 
 // derefOrEmpty returns *s, or "" when s is nil.
@@ -333,158 +438,15 @@ func derefOrEmpty(s *string) string {
 	return *s
 }
 
-// ---------- in-sync guard (scan + compare) ----------
-//
-// Duplicates serviceapi's ScanMac/ScanGuest/GuardCheck fast-path
-// algorithm byte-for-byte (same guest scan script, same sha256-over-
-// sorted-top-100-paths hash) for the same import-cycle reason as
-// GuestExec above. Any change to the guard's shape needs to land in
-// both copies.
-
-const guardTopSampleLimit = 100
-
-type scanSide struct {
-	Count   int64
-	Size    int64
-	TopHash string
-}
-
-// scanMacSide walks rootPath and computes its scanSide. An empty or
-// missing directory returns the zero scanSide.
-func scanMacSide(rootPath string) (scanSide, error) {
-	var count, size int64
-	var relPaths []string
-
-	err := filepath.WalkDir(rootPath, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if path == rootPath {
-			return nil
-		}
-		rel, relErr := filepath.Rel(rootPath, path)
-		if relErr != nil {
-			return relErr
-		}
-		count++
-		relPaths = append(relPaths, rel)
-		if !d.IsDir() {
-			info, infoErr := d.Info()
-			if infoErr != nil {
-				return infoErr
-			}
-			size += info.Size()
-		}
-		return nil
-	})
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return scanSide{}, nil
-		}
-		return scanSide{}, fmt.Errorf("apply_live: scan mac %s: %w", rootPath, err)
-	}
-	if count == 0 {
-		return scanSide{}, nil
-	}
-
-	sort.Strings(relPaths)
-	top := relPaths
-	if len(top) > guardTopSampleLimit {
-		top = top[:guardTopSampleLimit]
-	}
-	return scanSide{Count: count, Size: size, TopHash: hashTopSample(top)}, nil
-}
-
-// hashTopSample sha256-hashes the newline-joined sample, matching the
-// guest script's `sort | head -100 | shasum -a 256` pipeline byte for
-// byte.
-func hashTopSample(sample []string) string {
-	if len(sample) == 0 {
-		return ""
-	}
-	h := sha256.New()
-	for _, p := range sample {
-		h.Write([]byte(p))
-		h.Write([]byte{'\n'})
-	}
-	return hex.EncodeToString(h.Sum(nil))
-}
-
-const guestScanScriptBody = `set -e
-cd "$1" 2>/dev/null || { echo count=0 size=0 hash=- top=-; exit 0; }
-count=$(find . -mindepth 1 | wc -l | tr -d ' ')
-size=$(du -sb . 2>/dev/null | awk '{print $1}')
-top=$(find . -mindepth 1 -printf '%P\n' 2>/dev/null | sort | head -100 | shasum -a 256 | awk '{print $1}')
-echo "count=$count size=$size hash=$top"
-`
-
-// scanGuestSide runs the fixed guest-side scan script against
-// guestPath via exec and parses its "count=N size=B hash=H" stdout.
-func scanGuestSide(exec GuestExec, guestPath string) (scanSide, error) {
-	script := fmt.Sprintf("set -- %s\n%s", shellSingleQuoted(guestPath), guestScanScriptBody)
-	stdout, stderr, exitCode, err := exec(script)
-	if err != nil {
-		return scanSide{}, fmt.Errorf("apply_live: scan guest %s: %w", guestPath, err)
-	}
-	if exitCode != 0 {
-		return scanSide{}, fmt.Errorf("apply_live: scan guest %s: exit %d: %s", guestPath, exitCode, strings.TrimSpace(stderr))
-	}
-	var side scanSide
-	for _, f := range strings.Fields(stdout) {
-		key, val, ok := strings.Cut(f, "=")
-		if !ok {
-			continue
-		}
-		switch key {
-		case "count":
-			n, perr := strconv.ParseInt(val, 10, 64)
-			if perr != nil {
-				return scanSide{}, fmt.Errorf("apply_live: parse count %q: %w", val, perr)
-			}
-			side.Count = n
-		case "size":
-			n, perr := strconv.ParseInt(val, 10, 64)
-			if perr != nil {
-				return scanSide{}, fmt.Errorf("apply_live: parse size %q: %w", val, perr)
-			}
-			side.Size = n
-		case "hash":
-			if val != "-" {
-				side.TopHash = val
-			}
-		}
-	}
-	return side, nil
-}
-
-// guardOK implements the in-sync guard's fast-path decision — mirrors
-// serviceapi.GuardCheck. An empty side never conflicts; two populated
-// sides pass only when Count, Size, and TopHash all agree.
-func guardOK(mac, guest scanSide) (ok bool, reason string) {
-	if mac.Count == 0 || guest.Count == 0 {
-		return true, ""
-	}
-	if mac.Count != guest.Count {
-		return false, fmt.Sprintf("mac and guest entry counts differ (mac=%d, guest=%d)", mac.Count, guest.Count)
-	}
-	if mac.Size != guest.Size {
-		return false, fmt.Sprintf("mac and guest total sizes differ (mac=%d bytes, guest=%d bytes)", mac.Size, guest.Size)
-	}
-	if mac.TopHash != guest.TopHash {
-		return false, fmt.Sprintf("mac and guest content shape differs (top-%d path hash mismatch)", guardTopSampleLimit)
-	}
-	return true, ""
-}
-
 // ---------- guest-side scripts ----------
 
 // ensureGuestDir guarantees guestPath exists and is owned by devm —
-// mirrors serviceapi.ensureGuestDirScript.
-func ensureGuestDir(exec GuestExec, guestPath string) error {
+// mirrors host.ensureGuestDirScript.
+func ensureGuestDir(exec RunScript, guestPath string) error {
 	script := fmt.Sprintf(
 		"sudo install -d -o devm -g devm %s\nsudo -u devm mkdir -p %s\n",
-		shellSingleQuoted(filepath.Dir(guestPath)),
-		shellSingleQuoted(guestPath),
+		shellquote.Quote(filepath.Dir(guestPath)),
+		shellquote.Quote(guestPath),
 	)
 	_, stderr, exitCode, err := exec(script)
 	if err != nil {
@@ -499,12 +461,12 @@ func ensureGuestDir(exec GuestExec, guestPath string) error {
 // moveGuestDir runs `sudo -u devm mv oldPath newPath` in the guest,
 // creating newPath's parent first (root, so the mv can land outside
 // devm's existing tree).
-func moveGuestDir(exec GuestExec, oldPath, newPath string) error {
+func moveGuestDir(exec RunScript, oldPath, newPath string) error {
 	script := fmt.Sprintf(
 		"sudo install -d -o devm -g devm %s\nsudo -u devm mv %s %s\n",
-		shellSingleQuoted(filepath.Dir(newPath)),
-		shellSingleQuoted(oldPath),
-		shellSingleQuoted(newPath),
+		shellquote.Quote(filepath.Dir(newPath)),
+		shellquote.Quote(oldPath),
+		shellquote.Quote(newPath),
 	)
 	_, stderr, exitCode, err := exec(script)
 	if err != nil {
@@ -518,15 +480,15 @@ func moveGuestDir(exec GuestExec, oldPath, newPath string) error {
 
 // tokenPlaceholderFor returns the __DEVM_SECRET_<name>__ placeholder
 // iron-proxy's secrets transform substitutes on the wire — mirrors
-// serviceapi.tokenPlaceholderFor.
+// host.tokenPlaceholderFor.
 func tokenPlaceholderFor(secretName string) string {
 	return "__DEVM_SECRET_" + secretName + "__"
 }
 
 // cloneRepoInGuest runs `git clone` inside the guest as the devm user.
-// Mirrors serviceapi.CloneRepoInGuest exactly — same shape, same
+// Mirrors host.CloneRepoInGuest exactly — same shape, same
 // constraints — but lives here because internal/reconcile can't import
-// internal/serviceapi without a cycle. Keep the two in lockstep.
+// internal/host without a cycle. Keep the two in lockstep.
 //
 // Guest egress is transparently routed through iron-proxy by softnet
 // (:80 → ft.HTTP, :443 → ft.HTTPS under PolicyForwarding) so git just
@@ -538,26 +500,23 @@ func tokenPlaceholderFor(secretName string) string {
 // When secretName is empty (public repo), the extraheader is omitted
 // entirely — sending a well-formed Basic auth header with a bogus
 // token makes hosts like github.com reject the clone even for public
-// reads. ironProxyURL is retained for API compatibility with the
-// SessionEntity plumbing but is not used on the guest side.
-func cloneRepoInGuest(exec GuestExec, url, secretName, guestTargetPath, ironProxyURL, guestCACertPath string) error {
-	_ = ironProxyURL
-
+// reads.
+func cloneRepoInGuest(exec RunScript, url, secretName, guestTargetPath, guestCACertPath string) error {
 	var configOpts string
 	if secretName != "" {
 		authRaw := "x-access-token:" + tokenPlaceholderFor(secretName)
 		authB64 := base64.StdEncoding.EncodeToString([]byte(authRaw))
 		extraHeader := "Authorization: Basic " + authB64
-		configOpts = "-c " + shellSingleQuoted("http.extraheader="+extraHeader) + " "
+		configOpts = "-c " + shellquote.Quote("http.extraheader="+extraHeader) + " "
 	}
-	script := fmt.Sprintf(`sudo -u devm bash -c %s`, shellSingleQuoted(fmt.Sprintf(`set -e
+	script := fmt.Sprintf(`sudo -u devm bash -c %s`, shellquote.Quote(fmt.Sprintf(`set -e
 export GIT_SSL_CAINFO=%s
 git clone --quiet %s%s %s
 `,
 		guestCACertPath,
 		configOpts,
-		shellSingleQuoted(url),
-		shellSingleQuoted(guestTargetPath),
+		shellquote.Quote(url),
+		shellquote.Quote(guestTargetPath),
 	)))
 
 	stdout, stderr, exitCode, err := exec(script)
@@ -577,12 +536,11 @@ git clone --quiet %s%s %s
 type repoCloneSpec struct {
 	URL             string
 	Secret          string
-	IronProxyURL    string
 	GuestCACertPath string
 }
 
 // sessionSpec is one mirrored path getting its own mutagen sync
-// session — the apply-live analogue of serviceapi.SessionEntity.
+// session — the apply-live analogue of host.SessionEntity.
 type sessionSpec struct {
 	Label     string
 	GuestPath string
@@ -590,39 +548,55 @@ type sessionSpec struct {
 	Repo      *repoCloneSpec
 }
 
-// findExactSession returns the session named exactly name, or nil if
-// none exists. cli.SyncList filters by prefix internally, so this
-// re-filters for an exact match (a label like "foo" would otherwise
-// spuriously prefix-match a session named "foo-bar").
-func findExactSession(cli *mutagen.CLI, name string) (*mutagen.SyncSession, error) {
-	sessions, err := cli.SyncList(name)
+// retireUnlabeledSession ends label's session
+// (mutagen.CLI.RetireUnlabeled) if an earlier devm made it, without
+// labels: a session with label's session name that syncs with
+// projectID's guest and carries no project label; configured says
+// whether label's content stays synced after this change
+// (mutagen.CLI.RetireUnlabeled). The next start
+// retires the project's other unlabeled sessions; a live change retires
+// only the one it is about to replace or end, so the rest keep syncing.
+// A session that cannot be resumed or flushed is left in place
+// (*mutagen.UnlabeledSessionError).
+func retireUnlabeledSession(ctx context.Context, cli *mutagen.CLI, projectID, label string, configured bool) error {
+	all, err := cli.SyncList(ctx, "")
 	if err != nil {
-		return nil, err
+		return fmt.Errorf("list sessions for %s: %w", label, err)
 	}
-	for i := range sessions {
-		if sessions[i].Name == name {
-			return &sessions[i], nil
+	name := mutagen.SessionName(projectID, label)
+	for _, s := range mutagen.UnlabeledSessions(all, projectID) {
+		if s.Name != name {
+			continue
+		}
+		daemonlog.Infof(ctx, "mutagen setup %s: session %s (%s) carries no labels: ending it (configured=%v), to create it again with labels", projectID, s.Name, s.ID, configured)
+		if err := cli.RetireUnlabeled(ctx, s, configured); err != nil {
+			return err
 		}
 	}
-	return nil, nil
+	return nil
 }
 
-// terminateSessionIfExists flushes and terminates the session named
-// devm-<projectID>-<label>, if one exists. A no-op when no such
-// session exists (e.g. removing a repo that was never volume:true).
-func terminateSessionIfExists(cli *mutagen.CLI, projectID, label string) error {
-	name := mutagenSessionName(projectID, label)
-	existing, err := findExactSession(cli, name)
+// terminateSessionIfExists flushes and terminates projectID's session
+// for label, if one exists, labelled or made by an earlier devm without
+// labels. configured is false when the change drops label's content
+// from the sync (a removal), true when it syncs it again elsewhere (a
+// new ignore list, path or label). A no-op when no such session exists
+// (e.g. removing a repo that was never volume:true).
+func terminateSessionIfExists(ctx context.Context, cli *mutagen.CLI, projectID, label string, configured bool) error {
+	if err := retireUnlabeledSession(ctx, cli, projectID, label, configured); err != nil {
+		return err
+	}
+	existing, err := cli.FindSession(ctx, projectID, label)
 	if err != nil {
 		return fmt.Errorf("list sessions for %s: %w", label, err)
 	}
 	if existing == nil {
 		return nil
 	}
-	if err := cli.SyncFlush(existing.ID); err != nil {
+	if err := cli.Flush(ctx, *existing); err != nil {
 		return fmt.Errorf("flush session %s: %w", label, err)
 	}
-	if err := cli.SyncTerminate(existing.ID); err != nil {
+	if err := cli.SyncTerminate(ctx, existing.ID); err != nil {
 		return fmt.Errorf("terminate session %s: %w", label, err)
 	}
 	return nil
@@ -657,54 +631,59 @@ func removeMirrorIfEmpty(cfg identity.Config, projectID, label string) error {
 }
 
 // cloneOneRepoIfEmpty is apply_live's analogue of
-// serviceapi.cloneOneRepoIfEmpty — same shape, same rules: a repo
-// entity is git-cloned iff both the Mac mirror and the guest side are
-// currently empty. A pure volume (spec.Repo == nil) is a no-op. Called
-// after setupSingleSession for every entity under the live-reconcile
-// path.
-func cloneOneRepoIfEmpty(exec GuestExec, cfg identity.Config, projectID string, spec sessionSpec) error {
+// host.cloneOneRepoIfEmpty: a repo entity is git-cloned iff both
+// the Mac mirror and the guest side are currently empty. A repo that
+// came from the mirror is checked in the guest once synced
+// (GuestRepos.CheckOnceSynced). It reports whether either side already
+// held a checkout, which is then kept. A pure volume (spec.Repo == nil)
+// is a no-op. Called after setupSingleSession for every entity under
+// the live-reconcile path.
+func cloneOneRepoIfEmpty(ctx context.Context, exec RunScript, repos GuestRepos, cfg identity.Config, projectID string, spec sessionSpec) (present bool, err error) {
 	if spec.Repo == nil {
-		return nil
+		return false, nil
 	}
 	macMirror, _, err := mirrorDirFn(cfg, projectID, spec.Label)
 	if err != nil {
-		return fmt.Errorf("mutagen setup %s: ensure mac mirror: %w", spec.Label, err)
+		return false, fmt.Errorf("mutagen setup %s: ensure mac mirror: %w", spec.Label, err)
 	}
-	macSide, err := scanMacSide(macMirror)
+	macEmpty, err := syncguard.MacEmpty(macMirror)
 	if err != nil {
-		return fmt.Errorf("mutagen setup %s: %w", spec.Label, err)
+		return false, fmt.Errorf("mutagen setup %s: %w", spec.Label, err)
 	}
-	guestSide, err := scanGuestSide(exec, spec.GuestPath)
+	guestEmpty, err := syncguard.GuestEmpty(exec, spec.GuestPath)
 	if err != nil {
-		return fmt.Errorf("mutagen setup %s: %w", spec.Label, err)
+		return false, fmt.Errorf("mutagen setup %s: %w", spec.Label, err)
 	}
-	if macSide.Count > 0 || guestSide.Count > 0 {
-		return nil
+	if !macEmpty {
+		return true, repos.CheckOnceSynced(ctx, exec, projectID, spec.Label, spec.GuestPath, macMirror)
 	}
-	return cloneRepoInGuest(exec, spec.Repo.URL, spec.Repo.Secret, spec.GuestPath, spec.Repo.IronProxyURL, spec.Repo.GuestCACertPath)
+	if !guestEmpty {
+		return true, nil
+	}
+	return false, cloneRepoInGuest(exec, spec.Repo.URL, spec.Repo.Secret, spec.GuestPath, spec.Repo.GuestCACertPath)
 }
 
-// verifyGitHEAD is apply_live's analogue of serviceapi.verifyGitHEAD —
-// same shape, same rules. Runs `git -C <path> rev-parse --verify HEAD`;
-// returns a non-nil error whose text carries git's stderr on any failure.
-func verifyGitHEAD(macMirrorPath string) error {
-	cmd := exec.Command("git", "-C", macMirrorPath, "rev-parse", "--verify", "HEAD")
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("%s", strings.TrimSpace(stderr.String()))
+// setUpSession sets up spec's session and, for a repo, clones into it
+// when both sides are empty. A repo here is one the baseline already
+// applied, so a checkout already there keeps its origin.
+func setUpSession(ctx context.Context, exec RunScript, repos GuestRepos, cli *mutagen.CLI, cfg identity.Config, projectID string, spec sessionSpec) error {
+	if err := setupSingleSession(ctx, exec, cli, cfg, projectID, spec); err != nil {
+		return err
 	}
-	return nil
+	_, err := cloneOneRepoIfEmpty(ctx, exec, repos, cfg, projectID, spec)
+	return err
 }
 
 // setupSingleSession brings spec's mutagen sync session up to date —
-// the apply-live analogue of serviceapi.SetupVolumesPhase for exactly
-// one entity: ensures both sides' mirror dirs exist, verifies the
-// in-sync guard before touching an existing target, then creates a
-// fresh session or resumes a paused one. Clone-if-empty for a repo
-// entity is handled separately by cloneOneRepoIfEmpty, called by every
-// caller right after this returns nil.
-func setupSingleSession(exec GuestExec, cli *mutagen.CLI, cfg identity.Config, projectID string, spec sessionSpec) error {
+// the apply-live analogue of host.SetupVolumesPhase for exactly
+// one entity: ensures both sides' mirror dirs exist, retires the
+// entity's session if an earlier devm made it without labels
+// (retireUnlabeledSession), then resumes the session if it exists and
+// is paused, or else runs the in-sync guard and creates a fresh
+// session. Clone-if-empty for a repo entity is handled separately by
+// cloneOneRepoIfEmpty, called by every caller right after this returns
+// nil.
+func setupSingleSession(ctx context.Context, exec RunScript, cli *mutagen.CLI, cfg identity.Config, projectID string, spec sessionSpec) error {
 	macMirror, _, err := mirrorDirFn(cfg, projectID, spec.Label)
 	if err != nil {
 		return fmt.Errorf("mutagen setup %s: ensure mac mirror: %w", spec.Label, err)
@@ -714,59 +693,43 @@ func setupSingleSession(exec GuestExec, cli *mutagen.CLI, cfg identity.Config, p
 		return fmt.Errorf("mutagen setup %s: %w", spec.Label, err)
 	}
 
-	macSide, err := scanMacSide(macMirror)
-	if err != nil {
+	if err := retireUnlabeledSession(ctx, cli, projectID, spec.Label, true); err != nil {
 		return fmt.Errorf("mutagen setup %s: %w", spec.Label, err)
 	}
-	guestSide, err := scanGuestSide(exec, spec.GuestPath)
-	if err != nil {
-		return fmt.Errorf("mutagen setup %s: %w", spec.Label, err)
-	}
-
-	if ok, reason := guardOK(macSide, guestSide); !ok {
-		daemonlog.Errorf("mutagen: guard rejected %s: %s", spec.Label, reason)
-		return fmt.Errorf("in-sync guard failed for %s: %s", spec.Label, reason)
-	}
-
-	// Integrity gate: a repo entity's persistent Mac mirror must be
-	// a healthy git checkout before mutagen ever touches it — a
-	// corrupt mirror (truncated .git, missing HEAD object) passed
-	// to sync-create would propagate straight into the guest.
-	if spec.Repo != nil && macSide.Count > 0 {
-		if err := verifyGitHEAD(macMirror); err != nil {
-			daemonlog.Errorf("mutagen: integrity check failed for %s: %v", spec.Label, err)
-			return fmt.Errorf(
-				"repo %s: mac mirror at %s failed integrity check "+
-					"(git rev-parse --verify HEAD: %s) — the persistent checkout "+
-					"appears corrupt; inspect the directory or `devm volume rm %s` "+
-					"to force a fresh clone on next `devm start`",
-				spec.Label, macMirror, err, spec.Label,
-			)
-		}
-	}
-
-	name := mutagenSessionName(projectID, spec.Label)
-	existing, err := findExactSession(cli, name)
+	existing, err := cli.FindSession(ctx, projectID, spec.Label)
 	if err != nil {
 		return fmt.Errorf("mutagen setup %s: list sessions: %w", spec.Label, err)
 	}
 	if existing != nil {
-		if existing.Status == "paused" {
-			if err := cli.SyncResume(existing.ID); err != nil {
+		if existing.Paused {
+			if err := cli.SyncResume(ctx, existing.ID); err != nil {
 				return fmt.Errorf("mutagen setup %s: resume session: %w", spec.Label, err)
 			}
 		}
 		return nil
 	}
 
+	// No session exists, so nothing writes the mirror while the guard
+	// reads it.
 	sessionCfg := mutagen.ComposeConfig(spec.Ignore)
+	guard, err := syncguard.Check(macMirror, spec.GuestPath, sessionCfg.Ignores, exec)
+	if err != nil {
+		return fmt.Errorf("mutagen setup %s: %w", spec.Label, err)
+	}
+	daemonlog.Infof(ctx, "mutagen: guard %s: mac=%d guest=%d hashed=%d conflicts=%d",
+		spec.Label, guard.MacEntries, guard.GuestEntries, guard.Hashed, len(guard.Conflicts))
+	if !guard.OK() {
+		daemonlog.Errorf(ctx, "mutagen: guard rejected %s: %s", spec.Label, guard.Reason())
+		return fmt.Errorf("in-sync guard failed for %s: %s", spec.Label, guard.Reason())
+	}
+
 	configPath := mutagen.ConfigFilePath(mutagenSessionsDir(cfg), projectID, spec.Label)
 	if err := mutagen.WriteConfigFile(configPath, sessionCfg); err != nil {
 		return fmt.Errorf("mutagen setup %s: write session config: %w", spec.Label, err)
 	}
 
-	beta := "devm@" + guestSSHTarget(cfg, projectID) + ":" + spec.GuestPath
-	if _, err := cli.SyncCreate(name, macMirror, beta, configPath, nil); err != nil {
+	beta := "devm@" + guesthost.For(projectID) + ":" + spec.GuestPath
+	if _, err := cli.SyncCreate(ctx, projectID, spec.Label, macMirror, beta, configPath, nil); err != nil {
 		return fmt.Errorf("mutagen setup %s: create session: %w", spec.Label, err)
 	}
 	return nil
@@ -776,33 +739,32 @@ func setupSingleSession(exec GuestExec, cli *mutagen.CLI, cfg identity.Config, p
 // any) and re-creates it with a freshly composed ignore list — used
 // by both the volume and repo Field="ignore"/"Ignore" mutation
 // branches. repo is nil for a volume.
-func recreateSessionWithIgnore(exec GuestExec, cli *mutagen.CLI, cfg identity.Config, projectID, label, guestPath string, ignore []string, repo *repoCloneSpec) error {
-	if err := terminateSessionIfExists(cli, projectID, label); err != nil {
+func recreateSessionWithIgnore(ctx context.Context, exec RunScript, repos GuestRepos, cli *mutagen.CLI, cfg identity.Config, projectID, label, guestPath string, ignore []string, repo *repoCloneSpec) error {
+	if err := terminateSessionIfExists(ctx, cli, projectID, label, true); err != nil {
 		return err
 	}
 	spec := sessionSpec{
 		Label: label, GuestPath: guestPath, Ignore: ignore, Repo: repo,
 	}
-	if err := setupSingleSession(exec, cli, cfg, projectID, spec); err != nil {
-		return err
-	}
-	return cloneOneRepoIfEmpty(exec, cfg, projectID, spec)
+	return setUpSession(ctx, exec, repos, cli, cfg, projectID, spec)
 }
 
-// ensureRepoClonedInGuest is the Volume:false repo flow: no mirror, no
-// mutagen session — just guarantee the guest has a clone.
-func ensureRepoClonedInGuest(exec GuestExec, repo schema.RepoConfig, guestPath, ironProxyURL, guestCACertPath string) error {
+// ensureRepoClonedInGuest is the flow for a Volume:false repo added
+// live: no mirror, no mutagen session — just guarantee the guest has a
+// clone. A checkout the guest already has gets its origin set, as on a
+// start for a repo not in the baseline.
+func ensureRepoClonedInGuest(ctx context.Context, exec RunScript, repos GuestRepos, repo schema.RepoConfig, label, guestPath, guestCACertPath string) error {
 	if err := ensureGuestDir(exec, guestPath); err != nil {
 		return fmt.Errorf("cold-start clone %s: %w", guestPath, err)
 	}
-	guestSide, err := scanGuestSide(exec, guestPath)
+	guestEmpty, err := syncguard.GuestEmpty(exec, guestPath)
 	if err != nil {
 		return fmt.Errorf("cold-start clone %s: %w", guestPath, err)
 	}
-	if guestSide.Count != 0 {
-		return nil
+	if !guestEmpty {
+		return repos.SetOrigin(ctx, exec, label, guestPath, derefOrEmpty(repo.URL))
 	}
-	if err := cloneRepoInGuest(exec, derefOrEmpty(repo.URL), repo.Secret, guestPath, ironProxyURL, guestCACertPath); err != nil {
+	if err := cloneRepoInGuest(exec, derefOrEmpty(repo.URL), repo.Secret, guestPath, guestCACertPath); err != nil {
 		return fmt.Errorf("cold-start clone %s: %w", guestPath, err)
 	}
 	return nil
@@ -810,7 +772,7 @@ func ensureRepoClonedInGuest(exec GuestExec, repo schema.RepoConfig, guestPath, 
 
 // ---------- volume change dispatch ----------
 
-func applyVolumeChange(exec GuestExec, cli *mutagen.CLI, cfg identity.Config, projectID string, change Change) error {
+func applyVolumeChange(ctx context.Context, exec RunScript, repos GuestRepos, cli *mutagen.CLI, cfg identity.Config, projectID string, change Change) error {
 	switch change.Op {
 	case OpAdd:
 		vol, ok := change.NewValue.(schema.Volume)
@@ -820,10 +782,7 @@ func applyVolumeChange(exec GuestExec, cli *mutagen.CLI, cfg identity.Config, pr
 		spec := sessionSpec{
 			Label: vol.ResolveLabel(), GuestPath: vol.Path, Ignore: vol.Ignore,
 		}
-		if err := setupSingleSession(exec, cli, cfg, projectID, spec); err != nil {
-			return err
-		}
-		return cloneOneRepoIfEmpty(exec, cfg, projectID, spec)
+		return setUpSession(ctx, exec, repos, cli, cfg, projectID, spec)
 
 	case OpRemove:
 		vol, ok := change.OldValue.(schema.Volume)
@@ -831,7 +790,7 @@ func applyVolumeChange(exec GuestExec, cli *mutagen.CLI, cfg identity.Config, pr
 			return fmt.Errorf("apply_live: volume remove %q: missing old value", change.Key)
 		}
 		label := vol.ResolveLabel()
-		if err := terminateSessionIfExists(cli, projectID, label); err != nil {
+		if err := terminateSessionIfExists(ctx, cli, projectID, label, false); err != nil {
 			return err
 		}
 		return removeMirrorIfEmpty(cfg, projectID, label)
@@ -843,12 +802,12 @@ func applyVolumeChange(exec GuestExec, cli *mutagen.CLI, cfg identity.Config, pr
 		}
 		switch change.Field {
 		case "path":
-			return moveVolumeGuestPath(exec, cli, cfg, projectID, *before, *after)
+			return moveVolumeGuestPath(ctx, exec, repos, cli, cfg, projectID, *before, *after)
 		case "label":
-			return renameVolumeLabel(exec, cli, cfg, projectID, *before, *after)
+			return renameVolumeLabel(ctx, exec, repos, cli, cfg, projectID, *before, *after)
 		case "ignore":
 			label := (*after).ResolveLabel()
-			return recreateSessionWithIgnore(exec, cli, cfg, projectID, label, after.Path, after.Ignore, nil)
+			return recreateSessionWithIgnore(ctx, exec, repos, cli, cfg, projectID, label, after.Path, after.Ignore, nil)
 		}
 	}
 	return nil
@@ -858,9 +817,9 @@ func applyVolumeChange(exec GuestExec, cli *mutagen.CLI, cfg identity.Config, pr
 // mv the guest dir to its new location, then re-run the setup flow at
 // the (usually unchanged) resolved label. The Mac mirror dir is keyed
 // by label, not path, so it never needs to move here.
-func moveVolumeGuestPath(exec GuestExec, cli *mutagen.CLI, cfg identity.Config, projectID string, before, after schema.Volume) error {
+func moveVolumeGuestPath(ctx context.Context, exec RunScript, repos GuestRepos, cli *mutagen.CLI, cfg identity.Config, projectID string, before, after schema.Volume) error {
 	oldLabel := before.ResolveLabel()
-	if err := terminateSessionIfExists(cli, projectID, oldLabel); err != nil {
+	if err := terminateSessionIfExists(ctx, cli, projectID, oldLabel, true); err != nil {
 		return err
 	}
 	if err := moveGuestDir(exec, before.Path, after.Path); err != nil {
@@ -870,23 +829,20 @@ func moveVolumeGuestPath(exec GuestExec, cli *mutagen.CLI, cfg identity.Config, 
 	spec := sessionSpec{
 		Label: newLabel, GuestPath: after.Path, Ignore: after.Ignore,
 	}
-	if err := setupSingleSession(exec, cli, cfg, projectID, spec); err != nil {
-		return err
-	}
-	return cloneOneRepoIfEmpty(exec, cfg, projectID, spec)
+	return setUpSession(ctx, exec, repos, cli, cfg, projectID, spec)
 }
 
 // renameVolumeLabel handles Field="label": terminate the old session,
 // mv the Mac mirror dir to the new label's slot (the guest dir is
 // untouched — a volume's guest Path is independent of its label), then
 // re-run the setup flow at the new label.
-func renameVolumeLabel(exec GuestExec, cli *mutagen.CLI, cfg identity.Config, projectID string, before, after schema.Volume) error {
+func renameVolumeLabel(ctx context.Context, exec RunScript, repos GuestRepos, cli *mutagen.CLI, cfg identity.Config, projectID string, before, after schema.Volume) error {
 	oldLabel := before.ResolveLabel()
 	newLabel := after.ResolveLabel()
 	if oldLabel == newLabel {
 		return nil
 	}
-	if err := terminateSessionIfExists(cli, projectID, oldLabel); err != nil {
+	if err := terminateSessionIfExists(ctx, cli, projectID, oldLabel, true); err != nil {
 		return err
 	}
 	oldMirror, err := resolveMirrorPath(cfg, projectID, oldLabel)
@@ -900,37 +856,43 @@ func renameVolumeLabel(exec GuestExec, cli *mutagen.CLI, cfg identity.Config, pr
 	spec := sessionSpec{
 		Label: newLabel, GuestPath: after.Path, Ignore: after.Ignore,
 	}
-	if err := setupSingleSession(exec, cli, cfg, projectID, spec); err != nil {
-		return err
-	}
-	return cloneOneRepoIfEmpty(exec, cfg, projectID, spec)
+	return setUpSession(ctx, exec, repos, cli, cfg, projectID, spec)
 }
 
 // ---------- repo change dispatch ----------
 
-func applyRepoChange(exec GuestExec, cli *mutagen.CLI, cfg identity.Config, projectID, ironProxyURL, guestCACertPath string, change Change) error {
+func applyRepoChange(ctx context.Context, exec RunScript, cli *mutagen.CLI, cfg identity.Config, projectID, guestCACertPath string, repos GuestRepos, change Change) error {
 	switch change.Op {
 	case OpAdd:
 		repo, ok := change.NewValue.(schema.RepoConfig)
 		if !ok {
 			return fmt.Errorf("apply_live: repo add %q: missing new value", change.Key)
 		}
-		label := resolveRepoLabelForApply(repo)
-		guestPath := filepath.Join(guestHomeDir, label)
+		label, err := secondaryRepoLabel(repo)
+		if err != nil {
+			return err
+		}
+		guestPath := filepath.Join(schema.GuestHomeDir, label)
 		if !repoVolumeEnabled(repo) {
-			return ensureRepoClonedInGuest(exec, repo, guestPath, ironProxyURL, guestCACertPath)
+			return ensureRepoClonedInGuest(ctx, exec, repos, repo, label, guestPath, guestCACertPath)
 		}
 		spec := sessionSpec{
 			Label: label, GuestPath: guestPath, Ignore: repo.Ignore,
 			Repo: &repoCloneSpec{
 				URL: derefOrEmpty(repo.URL), Secret: repo.Secret,
-				IronProxyURL: ironProxyURL, GuestCACertPath: guestCACertPath,
+				GuestCACertPath: guestCACertPath,
 			},
 		}
-		if err := setupSingleSession(exec, cli, cfg, projectID, spec); err != nil {
+		if err := setupSingleSession(ctx, exec, cli, cfg, projectID, spec); err != nil {
 			return err
 		}
-		return cloneOneRepoIfEmpty(exec, cfg, projectID, spec)
+		present, err := cloneOneRepoIfEmpty(ctx, exec, repos, cfg, projectID, spec)
+		if err != nil || !present {
+			return err
+		}
+		// The repo is not in the baseline, so a checkout already there
+		// (its kept Mac mirror, or the guest's) may carry an older URL.
+		return repos.SetOrigin(ctx, exec, label, guestPath, spec.Repo.URL)
 
 	case OpRemove:
 		repo, ok := change.OldValue.(schema.RepoConfig)
@@ -940,8 +902,11 @@ func applyRepoChange(exec GuestExec, cli *mutagen.CLI, cfg identity.Config, proj
 		if !repoVolumeEnabled(repo) {
 			return nil
 		}
-		label := resolveRepoLabelForApply(repo)
-		if err := terminateSessionIfExists(cli, projectID, label); err != nil {
+		label, err := secondaryRepoLabel(repo)
+		if err != nil {
+			return err
+		}
+		if err := terminateSessionIfExists(ctx, cli, projectID, label, false); err != nil {
 			return err
 		}
 		return removeMirrorIfEmpty(cfg, projectID, label)
@@ -953,18 +918,21 @@ func applyRepoChange(exec GuestExec, cli *mutagen.CLI, cfg identity.Config, proj
 		}
 		switch change.Field {
 		case "Label":
-			return renameRepoLabel(exec, cli, cfg, projectID, ironProxyURL, guestCACertPath, *before, *after)
+			return renameRepoLabel(ctx, exec, repos, cli, cfg, projectID, guestCACertPath, *before, *after)
 		case "Volume":
-			return toggleRepoVolume(exec, cli, cfg, projectID, ironProxyURL, guestCACertPath, *before, *after)
+			return toggleRepoVolume(ctx, exec, repos, cli, cfg, projectID, guestCACertPath, *before, *after)
 		case "Ignore":
 			if !repoVolumeEnabled(*after) {
 				return nil
 			}
-			label := resolveRepoLabelForApply(*after)
-			return recreateSessionWithIgnore(exec, cli, cfg, projectID, label, filepath.Join(guestHomeDir, label), after.Ignore,
+			label, err := secondaryRepoLabel(*after)
+			if err != nil {
+				return err
+			}
+			return recreateSessionWithIgnore(ctx, exec, repos, cli, cfg, projectID, label, filepath.Join(schema.GuestHomeDir, label), after.Ignore,
 				&repoCloneSpec{
 					URL: derefOrEmpty(after.URL), Secret: after.Secret,
-					IronProxyURL: ironProxyURL, GuestCACertPath: guestCACertPath,
+					GuestCACertPath: guestCACertPath,
 				})
 		case "Primary":
 			// Primary election is a validation-time concern (schema
@@ -980,22 +948,28 @@ func applyRepoChange(exec GuestExec, cli *mutagen.CLI, cfg identity.Config, proj
 // volume:true), mv the guest clone dir (a repo's guest path IS
 // label-derived, unlike a volume's), mv the Mac mirror dir if one
 // exists, then re-run the setup flow at the new label.
-func renameRepoLabel(exec GuestExec, cli *mutagen.CLI, cfg identity.Config, projectID, ironProxyURL, guestCACertPath string, before, after schema.RepoConfig) error {
-	oldLabel := resolveRepoLabelForApply(before)
-	newLabel := resolveRepoLabelForApply(after)
+func renameRepoLabel(ctx context.Context, exec RunScript, repos GuestRepos, cli *mutagen.CLI, cfg identity.Config, projectID, guestCACertPath string, before, after schema.RepoConfig) error {
+	oldLabel, err := secondaryRepoLabel(before)
+	if err != nil {
+		return err
+	}
+	newLabel, err := secondaryRepoLabel(after)
+	if err != nil {
+		return err
+	}
 	if oldLabel == newLabel {
 		return nil
 	}
 
 	volumeAfter := repoVolumeEnabled(after)
 	if repoVolumeEnabled(before) {
-		if err := terminateSessionIfExists(cli, projectID, oldLabel); err != nil {
+		if err := terminateSessionIfExists(ctx, cli, projectID, oldLabel, true); err != nil {
 			return err
 		}
 	}
 
-	oldGuestPath := filepath.Join(guestHomeDir, oldLabel)
-	newGuestPath := filepath.Join(guestHomeDir, newLabel)
+	oldGuestPath := filepath.Join(schema.GuestHomeDir, oldLabel)
+	newGuestPath := filepath.Join(schema.GuestHomeDir, newLabel)
 	if err := moveGuestDir(exec, oldGuestPath, newGuestPath); err != nil {
 		return fmt.Errorf("apply_live: repo label rename %q -> %q: %w", oldLabel, newLabel, err)
 	}
@@ -1017,13 +991,10 @@ func renameRepoLabel(exec GuestExec, cli *mutagen.CLI, cfg identity.Config, proj
 		Label: newLabel, GuestPath: newGuestPath, Ignore: after.Ignore,
 		Repo: &repoCloneSpec{
 			URL: derefOrEmpty(after.URL), Secret: after.Secret,
-			IronProxyURL: ironProxyURL, GuestCACertPath: guestCACertPath,
+			GuestCACertPath: guestCACertPath,
 		},
 	}
-	if err := setupSingleSession(exec, cli, cfg, projectID, spec); err != nil {
-		return err
-	}
-	return cloneOneRepoIfEmpty(exec, cfg, projectID, spec)
+	return setUpSession(ctx, exec, repos, cli, cfg, projectID, spec)
 }
 
 // toggleRepoVolume handles Field="Volume": true->false tears the
@@ -1031,16 +1002,19 @@ func renameRepoLabel(exec GuestExec, cli *mutagen.CLI, cfg identity.Config, proj
 // untouched — it keeps working as a plain, unmirrored checkout);
 // false->true runs the same setup flow as a repo OpAdd, against the
 // repo's already-existing guest clone.
-func toggleRepoVolume(exec GuestExec, cli *mutagen.CLI, cfg identity.Config, projectID, ironProxyURL, guestCACertPath string, before, after schema.RepoConfig) error {
+func toggleRepoVolume(ctx context.Context, exec RunScript, repos GuestRepos, cli *mutagen.CLI, cfg identity.Config, projectID, guestCACertPath string, before, after schema.RepoConfig) error {
 	wasOn := repoVolumeEnabled(before)
 	isOn := repoVolumeEnabled(after)
 	if wasOn == isOn {
 		return nil
 	}
-	label := resolveRepoLabelForApply(after)
+	label, err := secondaryRepoLabel(after)
+	if err != nil {
+		return err
+	}
 
 	if wasOn && !isOn {
-		if err := terminateSessionIfExists(cli, projectID, label); err != nil {
+		if err := terminateSessionIfExists(ctx, cli, projectID, label, false); err != nil {
 			return err
 		}
 		mirror, err := resolveMirrorPath(cfg, projectID, label)
@@ -1053,43 +1027,31 @@ func toggleRepoVolume(exec GuestExec, cli *mutagen.CLI, cfg identity.Config, pro
 		return nil
 	}
 
-	guestPath := filepath.Join(guestHomeDir, label)
+	guestPath := filepath.Join(schema.GuestHomeDir, label)
 	spec := sessionSpec{
 		Label: label, GuestPath: guestPath, Ignore: after.Ignore,
 		Repo: &repoCloneSpec{
 			URL: derefOrEmpty(after.URL), Secret: after.Secret,
-			IronProxyURL: ironProxyURL, GuestCACertPath: guestCACertPath,
+			GuestCACertPath: guestCACertPath,
 		},
 	}
-	if err := setupSingleSession(exec, cli, cfg, projectID, spec); err != nil {
-		return err
-	}
-	return cloneOneRepoIfEmpty(exec, cfg, projectID, spec)
+	return setUpSession(ctx, exec, repos, cli, cfg, projectID, spec)
 }
 
 // applyMutagenSessionChange dispatches one BucketLive
 // KindRepoChange/KindVolumeChange onto the mutagen session lifecycle:
 // setting up, tearing down, or recreating exactly the one session (or,
 // for a Volume:false repo, the plain guest clone) the change affects.
-// ironProxyURL is the project's current iron-proxy CONNECT URL, needed
-// only when the change implies a cold-start clone (repo add, or a repo
-// volume:false->true toggle); pass "" when neither applies.
-func applyMutagenSessionChange(ctx context.Context, exec GuestExec, cli *mutagen.CLI, cfg identity.Config, projectID string, ironProxyURL string, change Change) error {
-	_ = ctx // reserved for future guest-transport cancellation, unused today
+// repos checks a repo that came from a Mac mirror, and sets the origin of a
+// checkout already there for a repo added live.
+func applyMutagenSessionChange(ctx context.Context, exec RunScript, cli *mutagen.CLI, cfg identity.Config, projectID string, repos GuestRepos, change Change) error {
 	guestCACertPath := guestGitCACertPath()
 
 	switch change.Kind {
 	case KindVolumeChange:
-		return applyVolumeChange(exec, cli, cfg, projectID, change)
+		return applyVolumeChange(ctx, exec, repos, cli, cfg, projectID, change)
 	case KindRepoChange:
-		return applyRepoChange(exec, cli, cfg, projectID, ironProxyURL, guestCACertPath, change)
+		return applyRepoChange(ctx, exec, cli, cfg, projectID, guestCACertPath, repos, change)
 	}
 	return nil
-}
-
-// shellSingleQuoted wraps s in single quotes for use as a bash
-// literal, so a path or URL containing spaces or shell metacharacters
-// can't break out of a generated script.
-func shellSingleQuoted(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

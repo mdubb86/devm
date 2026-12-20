@@ -7,7 +7,7 @@
 #
 # The e2e suite is NOT run as a release guard — it needs sudo/Touch ID
 # (installs the LaunchDaemon) and can't run under a scripted shell.
-# Run `just e2e-devm` manually before tagging.
+# Run `just e2e` manually before tagging.
 
 set -euo pipefail
 
@@ -109,6 +109,10 @@ fi
 PUBLISH="$(git rev-parse --show-toplevel)/scripts/publish.sh"
 log "verifying publish target"
 "$PUBLISH" preflight
+# The projection and release notes publish would refuse (private text in
+# a shipped file or a commit subject) fail here, before the tag exists.
+log "checking what would be published"
+"$PUBLISH" check HEAD
 
 # ---- confirmation ----
 if [ "${NONINTERACTIVE:-}" != "1" ]; then

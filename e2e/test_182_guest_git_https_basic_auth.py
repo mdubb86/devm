@@ -43,8 +43,11 @@ as designed.
 from __future__ import annotations
 import json
 import subprocess
+from datetime import datetime, timezone
 
 import pytest
+
+from helpers.daemon_log import proxy_records
 
 pytestmark = [
     pytest.mark.devm,
@@ -53,7 +56,7 @@ pytestmark = [
         "hydration now runs unconditionally, so a private-repo `secret:` binding "
         "with a stub credential fails the cold-start clone before the guest-lazy "
         "retry path can be exercised. Substitution coverage lives in "
-        "test_iron_contract_08 (algorithm) + "
+        "test_iron_contract_04 (algorithm) + "
         "test_private_repo_cold_clone_substitutes_secret (hydration trigger). "
         "See docs/superpowers/TODO.md."
     ),
@@ -62,9 +65,10 @@ pytestmark = [
 
 @pytest.mark.timeout(300)
 def test_guest_git_https_basic_auth_substitution(devm, workspace):
+    t0 = datetime.now(timezone.utc)
     # devm.yaml with a repo: block. `network.allow` is belt-and-suspenders
     # for github.com — repo hosts are auto-added to the effective
-    # allowlist (serviceapi.RepoHosts) — but load-bearing for the Debian
+    # allowlist (host.RepoHosts) — but load-bearing for the Debian
     # mirrors, which the base guest image needs to apt-install `git`
     # (not present by default; see test_76_packages_apt_install.py for
     # the same `packages:` + mirror-allowlist pattern).
@@ -87,123 +91,112 @@ def test_guest_git_https_basic_auth_substitution(devm, workspace):
     )
 
 
-    try:
-        # Cold-start: boots the guest and runs hydration through iron-proxy,
-        # then provisioning writes .git-credentials / .gitconfig per
-        # internal/render/gitcredentials.go.
-        r = subprocess.run(
-            [devm.path, "start"],
-            cwd=str(workspace.path),
-            capture_output=True,
-            timeout=180,
-        )
-        assert r.returncode == 0, f"devm start failed:\n{r.stderr.decode()}"
+    # Cold-start: boots the guest and runs hydration through iron-proxy,
+    # then provisioning writes .git-credentials / .gitconfig per
+    # internal/render/gitcredentials.go.
+    devm.approve()
+    r = subprocess.run(
+        [devm.path, "start"],
+        cwd=str(workspace.path),
+        capture_output=True,
+        timeout=180,
+    )
+    assert r.returncode == 0, f"devm start failed:\n{r.stderr.decode()}"
 
-        # Verify guest-side file layout matches the design BEFORE running
-        # any git operation against it. credential.helper=store erases a
-        # credential line on a rejected auth (git calls the helper's
-        # "erase" action on 401) — the ls-remote below intentionally
-        # drives that rejection, so checking file content afterward would
-        # be checking a file git has already scrubbed. Confirmed
-        # empirically: .git-credentials is 0 bytes post-ls-remote.
-        creds = subprocess.run(
-            [devm.path, "exec", "--", "cat", "/home/devm/.git-credentials"],
-            cwd=str(workspace.path), capture_output=True, timeout=30,
-        ).stdout.decode()
-        assert (
-            "https://x-access-token:__DEVM_SECRET_gh_stub__@github.com/octocat/devm-e2e-no-such-repo.git"
-            in creds
-        ), f"guest .git-credentials missing the expected line; got:\n{creds}"
+    # Verify guest-side file layout matches the design BEFORE running
+    # any git operation against it. credential.helper=store erases a
+    # credential line on a rejected auth (git calls the helper's
+    # "erase" action on 401) — the ls-remote below intentionally
+    # drives that rejection, so checking file content afterward would
+    # be checking a file git has already scrubbed. Confirmed
+    # empirically: .git-credentials is 0 bytes post-ls-remote.
+    creds = subprocess.run(
+        [devm.path, "exec", "--", "cat", "/home/devm/.git-credentials"],
+        cwd=str(workspace.path), capture_output=True, timeout=30,
+    ).stdout.decode()
+    assert (
+        "https://x-access-token:__DEVM_SECRET_gh_stub__@github.com/octocat/devm-e2e-no-such-repo.git"
+        in creds
+    ), f"guest .git-credentials missing the expected line; got:\n{creds}"
 
-        gitcfg = subprocess.run(
-            [devm.path, "exec", "--", "cat", "/home/devm/.gitconfig"],
-            cwd=str(workspace.path), capture_output=True, timeout=30,
-        ).stdout.decode()
-        assert "helper = store" in gitcfg
-        assert "useHttpPath = true" in gitcfg
+    gitcfg = subprocess.run(
+        [devm.path, "exec", "--", "cat", "/home/devm/.gitconfig"],
+        cwd=str(workspace.path), capture_output=True, timeout=30,
+    ).stdout.decode()
+    assert "helper = store" in gitcfg
+    assert "useHttpPath = true" in gitcfg
 
-        # Mode + owner assertions on the two files — atomic install(1) is a
-        # design invariant.
-        stat_creds = subprocess.run(
-            [devm.path, "exec", "--", "stat", "-c", "%a %U %G", "/home/devm/.git-credentials"],
-            cwd=str(workspace.path), capture_output=True, timeout=30,
-        ).stdout.decode().strip()
-        assert stat_creds == "600 devm devm", (
-            f".git-credentials mode/owner wrong: got {stat_creds!r}, want '600 devm devm'"
-        )
+    # Mode + owner assertions on the two files — atomic install(1) is a
+    # design invariant.
+    stat_creds = subprocess.run(
+        [devm.path, "exec", "--", "stat", "-c", "%a %U %G", "/home/devm/.git-credentials"],
+        cwd=str(workspace.path), capture_output=True, timeout=30,
+    ).stdout.decode().strip()
+    assert stat_creds == "600 devm devm", (
+        f".git-credentials mode/owner wrong: got {stat_creds!r}, want '600 devm devm'"
+    )
 
-        stat_cfg = subprocess.run(
-            [devm.path, "exec", "--", "stat", "-c", "%a %U %G", "/home/devm/.gitconfig"],
-            cwd=str(workspace.path), capture_output=True, timeout=30,
-        ).stdout.decode().strip()
-        assert stat_cfg == "644 devm devm", (
-            f".gitconfig mode/owner wrong: got {stat_cfg!r}, want '644 devm devm'"
-        )
+    stat_cfg = subprocess.run(
+        [devm.path, "exec", "--", "stat", "-c", "%a %U %G", "/home/devm/.gitconfig"],
+        cwd=str(workspace.path), capture_output=True, timeout=30,
+    ).stdout.decode().strip()
+    assert stat_cfg == "644 devm devm", (
+        f".gitconfig mode/owner wrong: got {stat_cfg!r}, want '644 devm devm'"
+    )
 
-        # Guest-side git operation: git ls-remote against the same
-        # (nonexistent) repo, relying on the provisioned credential
-        # helper — no user-side setup inside the guest.
-        #
-        # Return code is deliberately NOT asserted here. GitHub 401s the
-        # anonymous first attempt, git's credential helper retries with
-        # the stub secret's placeholder-substituted value as Basic auth,
-        # and GitHub 401s again since it isn't a real credential (and,
-        # for a truly private repo the token doesn't unlock, git would
-        # exit non-zero here regardless — that's correct behavior, not a
-        # devm bug). That final failure is expected and orthogonal to
-        # what this test pins: that the guest-originated retry reaches
-        # iron-proxy and iron-proxy's Basic-aware secret substitution
-        # fires on it (checked below via the audit log). A real PAT
-        # unlocking a real repo would get 200 here; the stub proves the
-        # plumbing, not the credential's validity.
-        result = subprocess.run(
-            [devm.path, "exec", "--",
-             "git", "ls-remote", "https://github.com/octocat/devm-e2e-no-such-repo.git"],
-            cwd=str(workspace.path),
-            capture_output=True,
-            timeout=60,
-        )
+    # Guest-side git operation: git ls-remote against the same
+    # (nonexistent) repo, relying on the provisioned credential
+    # helper — no user-side setup inside the guest.
+    #
+    # Return code is deliberately NOT asserted here. GitHub 401s the
+    # anonymous first attempt, git's credential helper retries with
+    # the stub secret's placeholder-substituted value as Basic auth,
+    # and GitHub 401s again since it isn't a real credential (and,
+    # for a truly private repo the token doesn't unlock, git would
+    # exit non-zero here regardless — that's correct behavior, not a
+    # devm bug). That final failure is expected and orthogonal to
+    # what this test pins: that the guest-originated retry reaches
+    # iron-proxy and iron-proxy's Basic-aware secret substitution
+    # fires on it (checked below via the audit log). A real PAT
+    # unlocking a real repo would get 200 here; the stub proves the
+    # plumbing, not the credential's validity.
+    result = subprocess.run(
+        [devm.path, "exec", "--",
+         "git", "ls-remote", "https://github.com/octocat/devm-e2e-no-such-repo.git"],
+        cwd=str(workspace.path),
+        capture_output=True,
+        timeout=60,
+    )
 
-        # Iron-proxy audit log records every request through it. Find the
-        # entry for the git ls-remote hit and assert the Basic-aware
-        # substitution ran on the Authorization header.
-        proxy_log_lines = workspace.read_proxy_log()
-        substitution_annotations = []
-        for line in proxy_log_lines:
-            try:
-                entry = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            audit = entry.get("audit") or {}
-            if audit.get("host") != "github.com":
-                continue
-            for tf in entry.get("request_transforms", []):
-                if tf.get("name") == "secrets":
-                    annotations = tf.get("annotations") or {}
-                    for swap in annotations.get("swapped", []):
-                        substitution_annotations.append(swap)
-        assert substitution_annotations, (
-            "iron-proxy audit log has no swapped-secret annotation for a "
-            "github.com request — guest git did NOT route through iron-proxy's "
-            "Basic-aware substitution path. Log tail:\n"
-            + "".join(proxy_log_lines[-20:])
-        )
-        # At least one annotation must name our stub secret and locate it
-        # in the Authorization header.
-        match = next(
-            (s for s in substitution_annotations
-             if s.get("secret") == "DEVM_SECRET_GH_STUB"
-             and "header:Authorization" in s.get("locations", [])),
-            None,
-        )
-        assert match is not None, (
-            f"no swapped annotation for DEVM_SECRET_GH_STUB in header:Authorization; "
-            f"got: {substitution_annotations!r}"
-        )
-    finally:
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path),
-            capture_output=True,
-            timeout=60,
-        )
+    # Iron-proxy audit log records every request through it. Find the
+    # entry for the git ls-remote hit and assert the Basic-aware
+    # substitution ran on the Authorization header.
+    proxy_entries = proxy_records(devm.path, workspace.vm_name, t0)
+    substitution_annotations = []
+    for entry in proxy_entries:
+        audit = entry.get("audit") or {}
+        if audit.get("host") != "github.com":
+            continue
+        for tf in entry.get("request_transforms", []):
+            if tf.get("name") == "secrets":
+                annotations = tf.get("annotations") or {}
+                for swap in annotations.get("swapped", []):
+                    substitution_annotations.append(swap)
+    assert substitution_annotations, (
+        "iron-proxy audit log has no swapped-secret annotation for a "
+        "github.com request — guest git did NOT route through iron-proxy's "
+        "Basic-aware substitution path. Log tail:\n"
+        + "\n".join(json.dumps(e) for e in proxy_entries[-20:])
+    )
+    # At least one annotation must name our stub secret and locate it
+    # in the Authorization header.
+    match = next(
+        (s for s in substitution_annotations
+         if s.get("secret") == "DEVM_SECRET_GH_STUB"
+         and "header:Authorization" in s.get("locations", [])),
+        None,
+    )
+    assert match is not None, (
+        f"no swapped annotation for DEVM_SECRET_GH_STUB in header:Authorization; "
+        f"got: {substitution_annotations!r}"
+    )

@@ -60,6 +60,7 @@ def test_systemd_service_active_and_reachable(workspace, devm, sandbox_name):
     # Cold-start: provisions the VM, renders the service unit, enables
     # and starts it. The provisioner's health poll (10 s budget) confirms
     # active state before returning.
+    devm.approve()
     proc = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path),

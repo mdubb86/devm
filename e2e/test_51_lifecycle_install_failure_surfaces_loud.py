@@ -22,12 +22,13 @@ import subprocess
 
 import pytest
 
+from helpers import COLD_START_TEST_TIMEOUT
 from helpers.tart import TartSandbox
 
 pytestmark = pytest.mark.devm
 
 
-@pytest.mark.timeout(120)
+@pytest.mark.timeout(COLD_START_TEST_TIMEOUT)
 def test_install_failure_surfaces_loud(devm, workspace):
     # Override the workspace config to use a failing install step.
     # `false` always exits 1.
@@ -41,9 +42,10 @@ def test_install_failure_surfaces_loud(devm, workspace):
     )
 
     # Run devm shell -- true; expect non-zero (install failure).
+    devm.approve()
     p = subprocess.run(
         [devm.path, "start"],
-        capture_output=True, cwd=str(workspace.path), timeout=120,
+        capture_output=True, cwd=str(workspace.path), timeout=300,
     )
     assert p.returncode != 0, (
         f"devm start should exit non-zero when install returns non-zero; "

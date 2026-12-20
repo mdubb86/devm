@@ -37,9 +37,10 @@ isolation cannot do. Do not consolidate this test into test_zz.
 from __future__ import annotations
 
 import subprocess
-import time
 
 import pytest
+
+from helpers import wait
 
 pytestmark = pytest.mark.devm
 
@@ -70,7 +71,7 @@ def _iron_proxy_pid_for(project_id: str) -> int | None:
 
 @pytest.mark.timeout(900)
 @pytest.mark.slow
-def test_iron_proxy_survives_devm_install(devm, workspace, sandbox_name, devm_installed):
+def test_iron_proxy_survives_devm_install(devm, workspace, sandbox_name):
     workspace.write_devmyaml(
         no_repo=True,
         services={"sleep": {"exec": ["/bin/sleep", "infinity"], "restart": "always"}},
@@ -84,59 +85,55 @@ def test_iron_proxy_survives_devm_install(devm, workspace, sandbox_name, devm_in
         "}\n"
     )
 
-    try:
-        # 1. Cold-start.
-        r = subprocess.run(
-            [devm.path, "start"],
-            cwd=str(workspace.path), capture_output=True, timeout=300,
-        )
-        assert r.returncode == 0, f"cold-start failed:\n{r.stderr.decode()}"
+    # 1. Cold-start.
+    devm.approve()
+    r = subprocess.run(
+        [devm.path, "start"],
+        cwd=str(workspace.path), capture_output=True, timeout=300,
+    )
+    assert r.returncode == 0, f"cold-start failed:\n{r.stderr.decode()}"
 
-        # 2. Capture iron-proxy PID.
-        pid_before = _iron_proxy_pid_for(workspace.slug)
-        assert pid_before is not None, (
-            f"iron-proxy should be running for {workspace.slug!r} after cold-start"
-        )
+    # 2. Capture iron-proxy PID.
+    pid_before = _iron_proxy_pid_for(workspace.slug)
+    assert pid_before is not None, (
+        f"iron-proxy should be running for {workspace.slug!r} after cold-start"
+    )
 
-        # 3. `devm install` — the actual upgrade path. Same command
-        # `devm upgrade` runs. Timeout matches test_zz_install_uninstall_lifecycle.
-        r = subprocess.run(
-            [devm.path, "install"],
-            capture_output=True, timeout=780, check=False,
-        )
-        assert r.returncode == 0, (
-            f"devm install failed:\n"
-            f"stdout={r.stdout.decode()!r}\n"
-            f"stderr={r.stderr.decode()!r}"
-        )
+    # 3. `devm install` — the actual upgrade path. Same command
+    # `devm upgrade` runs. Timeout matches test_zz_install_uninstall_lifecycle.
+    r = subprocess.run(
+        [devm.path, "install"],
+        capture_output=True, timeout=780, check=False,
+    )
+    assert r.returncode == 0, (
+        f"devm install failed:\n"
+        f"stdout={r.stdout.decode()!r}\n"
+        f"stderr={r.stderr.decode()!r}"
+    )
 
-        # 4. Settle window — matches test_44's 2s (daemon needs to run
-        # DiscoverIronProxies + Adopt).
-        time.sleep(2)
+    # 4. Wait for the new daemon to adopt the running project
+    # (DiscoverIronProxies + Adopt).
+    wait.wait_until(devm.project_adopted,
+                    "the reinstalled daemon to adopt the running project", timeout=60)
 
-        # 5. Iron-proxy PID must be unchanged. If it isn't, setsid failed
-        # to protect iron-proxy across the install cycle — that's the
-        # buzztrack Bug B.
-        pid_after = _iron_proxy_pid_for(workspace.slug)
-        # Split the assertion so a CI failure points at the right diagnosis.
-        if pid_after is None:
-            raise AssertionError(
-                f"iron-proxy is GONE after `devm install`: pid_before={pid_before}, "
-                f"pid_after=None. Setsid didn't protect iron-proxy across the install "
-                f"cycle — investigate what signal reached iron-proxy despite the setsid "
-                f"shim (bootout kill semantics, cascade-kill on the daemon's session)."
-            )
-        if pid_after != pid_before:
-            raise AssertionError(
-                f"iron-proxy RESPAWNED across `devm install`: pid_before={pid_before}, "
-                f"pid_after={pid_after}. Original process died (setsid protection issue) "
-                f"AND a new one was spawned — either pexec backoff auto-restarted it, or "
-                f"reconcile fired apply-iron-proxy during install. Adoption to preserve "
-                f"the original PID clearly failed. Investigate DiscoverIronProxies + "
-                f"AdoptIronProxies for why the surviving process wasn't picked up."
-            )
-    finally:
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
+    # 5. Iron-proxy PID must be unchanged. If it isn't, setsid failed
+    # to protect iron-proxy across the install cycle — that's the
+    # buzztrack Bug B.
+    pid_after = _iron_proxy_pid_for(workspace.slug)
+    # Split the assertion so a CI failure points at the right diagnosis.
+    if pid_after is None:
+        raise AssertionError(
+            f"iron-proxy is GONE after `devm install`: pid_before={pid_before}, "
+            f"pid_after=None. Setsid didn't protect iron-proxy across the install "
+            f"cycle — investigate what signal reached iron-proxy despite the setsid "
+            f"shim (bootout kill semantics, cascade-kill on the daemon's session)."
+        )
+    if pid_after != pid_before:
+        raise AssertionError(
+            f"iron-proxy RESPAWNED across `devm install`: pid_before={pid_before}, "
+            f"pid_after={pid_after}. Original process died (setsid protection issue) "
+            f"AND a new one was spawned — either the supervisor's restart ran it again, or "
+            f"reconcile fired apply-iron-proxy during install. Adoption to preserve "
+            f"the original PID clearly failed. Investigate DiscoverIronProxies + "
+            f"AdoptIronProxies for why the surviving process wasn't picked up."
         )

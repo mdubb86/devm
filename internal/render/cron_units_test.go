@@ -8,7 +8,7 @@ import (
 )
 
 func TestRenderCronJob_Service(t *testing.T) {
-	svc, _, _, err := RenderCronJob("sync-gdevm-docs", "0 * * * *", nil, nil)
+	svc, _, _, err := RenderCronJob("sync-devm-docs", "0 * * * *", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -21,7 +21,7 @@ func TestRenderCronJob_Service(t *testing.T) {
 		"User=devm",
 		"EnvironmentFile=-/etc/environment",
 		"After=devm-ready.target",
-		"ExecStart=/opt/devm/cron-wrappers/sync-gdevm-docs.sh",
+		"ExecStart=/opt/devm/cron-wrappers/sync-devm-docs.sh",
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("service missing %q:\n%s", want, s)
@@ -45,7 +45,7 @@ func TestRenderCronJob_ServiceRequiresReadyTarget(t *testing.T) {
 }
 
 func TestRenderCronJob_Timer(t *testing.T) {
-	_, timer, _, err := RenderCronJob("sync-gdevm-docs", "0 * * * *", nil, nil)
+	_, timer, _, err := RenderCronJob("sync-devm-docs", "0 * * * *", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +54,7 @@ func TestRenderCronJob_Timer(t *testing.T) {
 		"[Timer]",
 		"OnCalendar=*-*-* *:00:00",
 		"Persistent=false",
-		"Unit=devm-cron-sync-gdevm-docs.service",
+		"Unit=devm-cron-sync-devm-docs.service",
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("timer missing %q:\n%s", want, s)
@@ -94,24 +94,24 @@ func TestRenderCronJob_BadWrapper(t *testing.T) {
 }
 
 func TestCronNames(t *testing.T) {
-	const fn = "sync-gdevm-docs"
-	if got := CronServiceUnit(fn); got != "devm-cron-sync-gdevm-docs.service" {
+	const fn = "sync-devm-docs"
+	if got := CronServiceUnit(fn); got != "devm-cron-sync-devm-docs.service" {
 		t.Errorf("service unit = %q", got)
 	}
-	if got := CronTimerUnit(fn); got != "devm-cron-sync-gdevm-docs.timer" {
+	if got := CronTimerUnit(fn); got != "devm-cron-sync-devm-docs.timer" {
 		t.Errorf("timer unit = %q", got)
 	}
-	if got := CronWrapperPath(fn); got != "/opt/devm/cron-wrappers/sync-gdevm-docs.sh" {
+	if got := CronWrapperPath(fn); got != "/opt/devm/cron-wrappers/sync-devm-docs.sh" {
 		t.Errorf("wrapper path = %q", got)
 	}
 }
 
 func TestRenderCronJob_BadSpec(t *testing.T) {
-	_, _, _, err := RenderCronJob("sync-gdevm-docs", "@hourly", nil, nil)
+	_, _, _, err := RenderCronJob("sync-devm-docs", "@hourly", nil, nil)
 	if err == nil {
 		t.Fatal("expected error")
 	}
-	if !strings.Contains(err.Error(), "sync-gdevm-docs") {
+	if !strings.Contains(err.Error(), "sync-devm-docs") {
 		t.Errorf("error should name the function: %v", err)
 	}
 }

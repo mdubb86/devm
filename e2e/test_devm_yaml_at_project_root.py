@@ -16,6 +16,7 @@ pytestmark = pytest.mark.devm
 def test_devm_yaml_stays_at_workspace_root(workspace, devm):
     workspace.write_devmyaml()
 
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=180,

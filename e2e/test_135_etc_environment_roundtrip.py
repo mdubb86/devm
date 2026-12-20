@@ -115,66 +115,61 @@ def test_etc_environment_roundtrip(devm, workspace, sandbox_name):
         "}\n"
     )
 
-    try:
-        # Cold-start via `devm shell -- true`. Same pattern as test_133.
-        # Timeout large because first-time base-image pull can be slow.
-        r = subprocess.run(
-            [devm.path, "start"],
-            cwd=str(workspace.path), capture_output=True, timeout=300,
-        )
-        assert r.returncode == 0, f"cold-start failed:\n{r.stderr.decode()}"
+    # Cold-start via `devm shell -- true`. Same pattern as test_133.
+    # Timeout large because first-time base-image pull can be slow.
+    devm.approve()
+    r = subprocess.run(
+        [devm.path, "start"],
+        cwd=str(workspace.path), capture_output=True, timeout=300,
+    )
+    assert r.returncode == 0, f"cold-start failed:\n{r.stderr.decode()}"
 
-        # Run the probe in one ssh session. Non-login non-interactive
-        # bash, so /etc/profile isn't auto-sourced — the pam path
-        # depends solely on pam_env's env delivery, not on bash re-
-        # sourcing /etc/environment behind our back.
-        r = subprocess.run(
-            [devm.path, "shell", "--", "bash", "-c", PROBE_SCRIPT],
-            cwd=str(workspace.path), capture_output=True, timeout=120,
-        )
-        assert r.returncode == 0, (
-            f"probe failed (rc={r.returncode}):\n"
-            f"stdout: {r.stdout.decode()!r}\n"
-            f"stderr: {r.stderr.decode()!r}"
-        )
+    # Run the probe in one ssh session. Non-login non-interactive
+    # bash, so /etc/profile isn't auto-sourced — the pam path
+    # depends solely on pam_env's env delivery, not on bash re-
+    # sourcing /etc/environment behind our back.
+    r = subprocess.run(
+        [devm.path, "shell", "--", "bash", "-c", PROBE_SCRIPT],
+        cwd=str(workspace.path), capture_output=True, timeout=120,
+    )
+    assert r.returncode == 0, (
+        f"probe failed (rc={r.returncode}):\n"
+        f"stdout: {r.stdout.decode()!r}\n"
+        f"stderr: {r.stderr.decode()!r}"
+    )
 
-        pam_vals: dict[str, str] = {}
-        shell_vals: dict[str, str] = {}
-        for line in r.stdout.decode().splitlines():
-            if not line.startswith("K_RESULT "):
-                continue
-            # split(" ") preserves empty base64 fields (bare_empty case);
-            # default str.split() would collapse them and drop the line.
-            fields = line.split(" ")
-            if len(fields) != 4:
-                continue
-            _, key, pb64, sb64 = fields
-            pam_vals[key] = base64.b64decode(pb64).decode()
-            shell_vals[key] = base64.b64decode(sb64).decode()
+    pam_vals: dict[str, str] = {}
+    shell_vals: dict[str, str] = {}
+    for line in r.stdout.decode().splitlines():
+        if not line.startswith("K_RESULT "):
+            continue
+        # split(" ") preserves empty base64 fields (bare_empty case);
+        # default str.split() would collapse them and drop the line.
+        fields = line.split(" ")
+        if len(fields) != 4:
+            continue
+        _, key, pb64, sb64 = fields
+        pam_vals[key] = base64.b64decode(pb64).decode()
+        shell_vals[key] = base64.b64decode(sb64).decode()
 
-        missing = [
-            f"K_{name}" for name, _, _ in ACCEPT_CASES
-            if f"K_{name}" not in pam_vals
-        ]
-        assert not missing, (
-            f"probe emitted no result for: {missing}. Full probe stdout:\n"
-            f"{r.stdout.decode()}"
-        )
+    missing = [
+        f"K_{name}" for name, _, _ in ACCEPT_CASES
+        if f"K_{name}" not in pam_vals
+    ]
+    assert not missing, (
+        f"probe emitted no result for: {missing}. Full probe stdout:\n"
+        f"{r.stdout.decode()}"
+    )
 
-        mismatches: list[str] = []
-        for name, _, expected in ACCEPT_CASES:
-            key = f"K_{name}"
-            if pam_vals[key] != expected:
-                mismatches.append(
-                    f"{key} pam: got {pam_vals[key]!r}, want {expected!r}"
-                )
-            if shell_vals[key] != expected:
-                mismatches.append(
-                    f"{key} shell: got {shell_vals[key]!r}, want {expected!r}"
-                )
-        assert not mismatches, "\n".join(mismatches)
-    finally:
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
+    mismatches: list[str] = []
+    for name, _, expected in ACCEPT_CASES:
+        key = f"K_{name}"
+        if pam_vals[key] != expected:
+            mismatches.append(
+                f"{key} pam: got {pam_vals[key]!r}, want {expected!r}"
+            )
+        if shell_vals[key] != expected:
+            mismatches.append(
+                f"{key} shell: got {shell_vals[key]!r}, want {expected!r}"
+            )
+    assert not mismatches, "\n".join(mismatches)

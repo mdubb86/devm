@@ -92,6 +92,7 @@ def test_cron_function_fires_applies_live_and_starts_after_enforcement(
 
     sandbox = TartSandbox(name=sandbox_name)
 
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=600,

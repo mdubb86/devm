@@ -70,14 +70,6 @@ def test_gh_recipe(devm, workspace, sandbox_name):
         workspace.devm_yaml_path.write_text(textwrap.dedent(f"""\
             project:
               name: {workspace.vm_name}
-            packages:
-              - wget
-            install:
-              - "sudo mkdir -p -m 755 /etc/apt/keyrings"
-              - "wget -qO- https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null"
-              - "sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg"
-              - "echo 'deb [arch=arm64 signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main' | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null"
-              - "sudo apt-get update && sudo apt-get install -y gh"
             env:
               GH_TOKEN: !secret {secret_name}
             network:
@@ -90,9 +82,21 @@ def test_gh_recipe(devm, workspace, sandbox_name):
                 secrets:
                 - {secret_name}
         """))
+        # The recipe's devm.sh install(), verbatim.
+        workspace.write_devm_sh(textwrap.dedent("""\
+            install() {
+              sudo mkdir -p -m 755 /etc/apt/keyrings
+              curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null
+              sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
+              echo 'deb [arch=arm64 signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main' | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
+              sudo apt-get update -o Dir::Etc::sourcelist=sources.list.d/github-cli.list -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0
+              sudo apt-get install -y gh
+            }
+        """))
 
-        # Cold-start. Budget covers apt update + wget keyring + gh install
+        # Cold-start. Budget covers apt update + keyring fetch + gh install
         # (which pulls ~10MB of deb) with headroom.
+        devm.approve()
         r = subprocess.run(
             [devm.path, "start"],
             cwd=str(workspace.path), capture_output=True, timeout=480,
@@ -170,9 +174,4 @@ def test_gh_recipe(devm, workspace, sandbox_name):
         )
 
     finally:
-        # Best-effort keychain cleanup. If this fails (secret already gone,
-        # keychain locked, etc.) we don't want to mask the real failure.
-        subprocess.run(
-            [devm.path, "secret", "delete", secret_name],
-            cwd=str(workspace.path), capture_output=True, timeout=15,
-        )
+        devm.secret_delete(secret_name)

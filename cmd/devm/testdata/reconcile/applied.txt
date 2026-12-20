@@ -1,0 +1,5 @@
+Applied 2 live change(s):
+  + port 8080 (web)
+  + template: web → /etc/x.conf
+Services that read a changed template may need a restart to pick it up.
+

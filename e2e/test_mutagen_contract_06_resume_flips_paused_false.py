@@ -1,6 +1,6 @@
 """Pin: `mutagen sync resume` flips `.paused` back to false.
 
-devm's SetupPhase resume branch, once corrected to key off `.paused`,
+devm's SetupVolumesPhase resume branch keys off `.paused`, so it
 must see this flip on the next `sync list` — otherwise resume looks
 like a no-op and the session sits in the paused state until a manual
 intervention.
@@ -44,7 +44,7 @@ def test_resume_flips_paused_false():
             assert row["paused"] is False, (
                 f"expected `paused=false` after sync resume; got "
                 f"{row['paused']!r}. If resume ever stops flipping this "
-                f"bit, devm's SetupPhase will keep re-resuming a session "
+                f"bit, devm's SetupVolumesPhase will keep re-resuming a session "
                 f"that stays paused."
             )
     finally:

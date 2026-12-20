@@ -44,6 +44,11 @@
     <span class="inline-flex items-center gap-2">
       <span class="w-2 h-2 rounded-full {vmDot()}"></span>
       {vmLabel()}
+      {#if project.last_start?.state === 'running'}
+        <span class="rounded bg-blue-100 px-1.5 text-xs text-blue-800" title={project.last_start.stage}>starting</span>
+      {:else if project.last_start?.state === 'failed'}
+        <span class="rounded bg-red-100 px-1.5 text-xs text-red-800" title={project.last_start.error}>start failed</span>
+      {/if}
     </span>
   </td>
   <td class="py-2 pr-4 text-sm text-gray-600">{shortenPath(project.mac_cwd)}</td>

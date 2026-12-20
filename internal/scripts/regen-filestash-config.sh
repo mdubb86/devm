@@ -61,7 +61,7 @@ import urllib.request
 
 HOST = "https://" + os.environ["PY_FS_HOST"]
 PWD = "devm"  # must match the bcrypt plaintext we bake into auth.admin
-ctx = ssl.create_default_context()  # devm's local CA is in the trust store
+ctx = ssl.create_default_context()  # the guest trust store holds devm's guest CA
 
 
 def _parse_set_cookie(header):

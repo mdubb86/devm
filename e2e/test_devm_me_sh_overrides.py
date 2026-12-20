@@ -28,23 +28,18 @@ def test_devm_me_sh_override_wins_last_source(workspace, devm):
         "  echo v2 > /home/devm/mark\n"
         "}\n"
     )
-    try:
-        cold = subprocess.run(
-            [devm.path, "start"],
-            cwd=str(workspace.path), capture_output=True, timeout=240,
-        )
-        assert cold.returncode == 0, f"start failed: {cold.stderr.decode()!r}"
+    devm.approve()
+    cold = subprocess.run(
+        [devm.path, "start"],
+        cwd=str(workspace.path), capture_output=True, timeout=240,
+    )
+    assert cold.returncode == 0, f"start failed: {cold.stderr.decode()!r}"
 
-        got = subprocess.run(
-            [devm.path, "exec", "cat", "/home/devm/mark"],
-            cwd=str(workspace.path), capture_output=True, timeout=30,
-        )
-        assert got.returncode == 0, got.stderr.decode()
-        assert "v2" in got.stdout.decode(), (
-            f"expected devm.me.sh's install() to win, got: {got.stdout.decode()!r}"
-        )
-    finally:
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
+    got = subprocess.run(
+        [devm.path, "exec", "cat", "/home/devm/mark"],
+        cwd=str(workspace.path), capture_output=True, timeout=30,
+    )
+    assert got.returncode == 0, got.stderr.decode()
+    assert "v2" in got.stdout.decode(), (
+        f"expected devm.me.sh's install() to win, got: {got.stdout.decode()!r}"
+    )

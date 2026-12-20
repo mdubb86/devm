@@ -44,6 +44,7 @@ def test_denials_tracked_per_project(workspace, devm):
         "}\n"
     )
 
+    devm.approve()
     start = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path),

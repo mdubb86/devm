@@ -9,6 +9,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mdubb86/devm/internal/wire"
 )
 
 func TestNewTimestamp_FormatIsUTCNoColon(t *testing.T) {
@@ -30,11 +32,11 @@ func TestWriteReadMeta_RoundTrip(t *testing.T) {
 		TS:          "2026-03-01T1200-05",
 		HookName:    "snapshot.pg-data",
 		ArchiveName: "pg-data",
-		Source:      SourceCLI,
+		Source:      wire.SnapshotSourceCLI,
 		ExitCode:    0,
 		DurationMs:  1234,
 		SizeBytes:   42,
-		Status:      StatusOk,
+		Status:      wire.SnapshotStatusOk,
 	}
 	require.NoError(t, WriteMeta(dir, m.TS, m))
 
@@ -45,7 +47,7 @@ func TestWriteReadMeta_RoundTrip(t *testing.T) {
 
 func TestWriteMeta_IndentedForHumans(t *testing.T) {
 	dir := t.TempDir()
-	require.NoError(t, WriteMeta(dir, "2026-01-01T0000-00", Meta{TS: "2026-01-01T0000-00", Source: SourceCron}))
+	require.NoError(t, WriteMeta(dir, "2026-01-01T0000-00", Meta{TS: "2026-01-01T0000-00", Source: wire.SnapshotSourceCron}))
 	b, err := os.ReadFile(filepath.Join(dir, "2026-01-01T0000-00.meta.json"))
 	require.NoError(t, err)
 	// json.MarshalIndent uses "  " and newlines; check for one.
@@ -56,8 +58,8 @@ func TestReadMeta_MissingSidecarReturnsUnknownSource(t *testing.T) {
 	dir := t.TempDir()
 	m, err := ReadMeta(dir, "2026-03-01T1200-05")
 	require.NoError(t, err)
-	assert.Equal(t, SourceUnknown, m.Source)
-	assert.Equal(t, Meta{Source: SourceUnknown}, m)
+	assert.Equal(t, wire.SnapshotSourceUnknown, m.Source)
+	assert.Equal(t, Meta{Source: wire.SnapshotSourceUnknown}, m)
 }
 
 func TestReadMeta_EmptyModeTreatedAsStream(t *testing.T) {
@@ -66,40 +68,40 @@ func TestReadMeta_EmptyModeTreatedAsStream(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "2026-11-17T1200-00.meta.json"), []byte(legacy), 0644))
 	m, err := ReadMeta(dir, "2026-11-17T1200-00")
 	require.NoError(t, err)
-	assert.Equal(t, ModeStream, m.EffectiveMode())
+	assert.Equal(t, wire.SnapshotModeStream, m.EffectiveMode())
 	assert.Empty(t, m.CapturedPath)
-	assert.Equal(t, StatusOk, m.Status) // zero value normalized to Ok at read
+	assert.Equal(t, wire.SnapshotStatusOk, m.Status) // zero value normalized to Ok at read
 }
 
 func TestWriteReadMeta_PathModeRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	in := Meta{
 		TS: "2026-11-17T1300-00", HookName: "pre_backup_claude", ArchiveName: "claude",
-		Source: SourceCLI, ExitCode: 0, DurationMs: 500, SizeBytes: 123,
-		Mode: ModePath, CapturedPath: "/home/devm/.claude", Status: StatusOk,
+		Source: wire.SnapshotSourceCLI, ExitCode: 0, DurationMs: 500, SizeBytes: 123,
+		Mode: wire.SnapshotModePath, CapturedPath: "/home/devm/.claude", Status: wire.SnapshotStatusOk,
 	}
 	require.NoError(t, WriteMeta(dir, in.TS, in))
 	out, err := ReadMeta(dir, in.TS)
 	require.NoError(t, err)
-	assert.Equal(t, ModePath, out.Mode)
+	assert.Equal(t, wire.SnapshotModePath, out.Mode)
 	assert.Equal(t, "/home/devm/.claude", out.CapturedPath)
-	assert.Equal(t, StatusOk, out.Status)
+	assert.Equal(t, wire.SnapshotStatusOk, out.Status)
 }
 
 func TestWriteReadMeta_PostFailedRoundTrips(t *testing.T) {
 	dir := t.TempDir()
-	in := Meta{TS: "2026-11-17T1400-00", Mode: ModePath, Status: StatusPostFailed, ArchiveName: "x"}
+	in := Meta{TS: "2026-11-17T1400-00", Mode: wire.SnapshotModePath, Status: wire.SnapshotStatusPostFailed, ArchiveName: "x"}
 	require.NoError(t, WriteMeta(dir, in.TS, in))
 	out, _ := ReadMeta(dir, in.TS)
-	assert.Equal(t, StatusPostFailed, out.Status)
+	assert.Equal(t, wire.SnapshotStatusPostFailed, out.Status)
 }
 
 func TestWriteReadMeta_IsDirRoundTrips(t *testing.T) {
 	dir := t.TempDir()
 	in := Meta{
 		TS: "2026-11-17T1500-00", ArchiveName: "claude",
-		Mode: ModePath, CapturedPath: "/home/devm/.claude",
-		IsDir: true, Status: StatusOk,
+		Mode: wire.SnapshotModePath, CapturedPath: "/home/devm/.claude",
+		IsDir: true, Status: wire.SnapshotStatusOk,
 	}
 	require.NoError(t, WriteMeta(dir, in.TS, in))
 	out, err := ReadMeta(dir, in.TS)
@@ -154,8 +156,8 @@ func TestUpdateLatest_OverwritesPrevious(t *testing.T) {
 }
 
 // TestUpdateLatest_IsAtomic hammers the temp+rename path from two
-// goroutines; the symlink must always resolve to one of the two
-// candidates (never half-written, never missing).
+// goroutines: every call succeeds, and the symlink resolves to one of
+// the two candidates (never half-written, never missing).
 func TestUpdateLatest_IsAtomic(t *testing.T) {
 	dir := t.TempDir()
 	tsA := "2026-03-01T1200-05"
@@ -165,12 +167,17 @@ func TestUpdateLatest_IsAtomic(t *testing.T) {
 	}
 
 	var wg sync.WaitGroup
+	errs := make(chan error, 100)
 	for i := 0; i < 50; i++ {
 		wg.Add(2)
-		go func() { defer wg.Done(); _ = UpdateLatest(dir, tsA) }()
-		go func() { defer wg.Done(); _ = UpdateLatest(dir, tsB) }()
+		go func() { defer wg.Done(); errs <- UpdateLatest(dir, tsA) }()
+		go func() { defer wg.Done(); errs <- UpdateLatest(dir, tsB) }()
 	}
 	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
 
 	target, err := os.Readlink(filepath.Join(dir, "latest"))
 	require.NoError(t, err)
@@ -207,8 +214,8 @@ func writeArchiveMeta(t *testing.T, dir, ts string, m Meta) {
 
 func TestSelectLatest_PrefersOkOverPostFailed(t *testing.T) {
 	dir := t.TempDir()
-	writeArchiveMeta(t, dir, "2026-11-17T1000-00", Meta{Status: StatusOk})
-	writeArchiveMeta(t, dir, "2026-11-17T1100-00", Meta{Status: StatusPostFailed})
+	writeArchiveMeta(t, dir, "2026-11-17T1000-00", Meta{Status: wire.SnapshotStatusOk})
+	writeArchiveMeta(t, dir, "2026-11-17T1100-00", Meta{Status: wire.SnapshotStatusPostFailed})
 	ts, err := SelectLatest(dir)
 	require.NoError(t, err)
 	assert.Equal(t, "2026-11-17T1000-00", ts)
@@ -216,8 +223,8 @@ func TestSelectLatest_PrefersOkOverPostFailed(t *testing.T) {
 
 func TestSelectLatest_FallsBackToPostFailedWhenNoOk(t *testing.T) {
 	dir := t.TempDir()
-	writeArchiveMeta(t, dir, "2026-11-17T1000-00", Meta{Status: StatusPostFailed})
-	writeArchiveMeta(t, dir, "2026-11-17T1100-00", Meta{Status: StatusPostFailed})
+	writeArchiveMeta(t, dir, "2026-11-17T1000-00", Meta{Status: wire.SnapshotStatusPostFailed})
+	writeArchiveMeta(t, dir, "2026-11-17T1100-00", Meta{Status: wire.SnapshotStatusPostFailed})
 	ts, err := SelectLatest(dir)
 	require.NoError(t, err)
 	assert.Equal(t, "2026-11-17T1100-00", ts)
@@ -237,7 +244,7 @@ func TestSelectLatest_MissingDirReturnsEmpty(t *testing.T) {
 }
 
 // A v0.31 archive has no "status" field; ReadMeta normalizes the zero
-// value to StatusOk so SelectLatest treats it the same as a fresh ok.
+// value to wire.SnapshotStatusOk so SelectLatest treats it the same as a fresh ok.
 func TestSelectLatest_V0_31SidecarCountsAsOk(t *testing.T) {
 	dir := t.TempDir()
 	// Hand-write a sidecar with no "status" field and a zst placeholder.
@@ -245,7 +252,7 @@ func TestSelectLatest_V0_31SidecarCountsAsOk(t *testing.T) {
 	legacy := `{"ts":"2026-11-17T1000-00","archive_name":"foo","source":"cron"}`
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "2026-11-17T1000-00.meta.json"), []byte(legacy), 0o644))
 	// A post_failed archive after it must not win.
-	writeArchiveMeta(t, dir, "2026-11-17T1100-00", Meta{Status: StatusPostFailed})
+	writeArchiveMeta(t, dir, "2026-11-17T1100-00", Meta{Status: wire.SnapshotStatusPostFailed})
 
 	ts, err := SelectLatest(dir)
 	require.NoError(t, err)

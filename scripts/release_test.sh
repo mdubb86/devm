@@ -50,6 +50,10 @@ if [ "\$1" = preflight ] && [ "\${PREFLIGHT_FAIL:-}" = 1 ]; then
     echo "publish: stubbed preflight failure" >&2
     exit 1
 fi
+if [ "\$1" = check ] && [ "\${CHECK_FAIL:-}" = 1 ]; then
+    echo "publish: stubbed check failure" >&2
+    exit 1
+fi
 EOF
         chmod +x scripts/publish.sh
         echo x > x && git add -A && git commit -q -m "init"
@@ -174,6 +178,26 @@ if echo "$OUT" | grep -q 'stubbed preflight failure' \
     ok "preflight failure stops release before tagging"
 else
     die "preflight failure should stop release before tagging (got: $OUT; log: $(cat "$BASE/publish.log" 2>/dev/null))"
+fi
+rm -rf "$BASE"
+
+# Test 9: the publish content check runs before the tag; a failure stops
+# the release with no tag and no publish.
+BASE=$(make_fixture v0.31.0)
+OUT=$(
+    cd "$BASE/repo"
+    # shellcheck disable=SC2030,SC2031 # intentional: this subshell's PATH is isolated
+    export PATH="$BASE/scaffold/stubs:$PATH"
+    SKIP_E2E=1 SKIP_CI_CHECK=1 NONINTERACTIVE=1 CHECK_FAIL=1 \
+        "$BASE/scaffold/release.sh" v0.31.1 2>&1 || true
+)
+if echo "$OUT" | grep -q 'stubbed check failure' \
+    && grep -qx 'publish check HEAD' "$BASE/publish.log" \
+    && ! git -C "$BASE/repo" rev-parse -q --verify refs/tags/v0.31.1 >/dev/null \
+    && ! grep -qF 'publish v0.31.1' "$BASE/publish.log"; then
+    ok "publish check failure stops release before tagging"
+else
+    die "publish check failure should stop release before tagging (got: $OUT; log: $(cat "$BASE/publish.log" 2>/dev/null))"
 fi
 rm -rf "$BASE"
 

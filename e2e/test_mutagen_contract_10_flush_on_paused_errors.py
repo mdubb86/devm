@@ -1,7 +1,7 @@
 """Pin: `mutagen sync flush` on an already-paused session exits non-zero
 with 'unable to flush session: session is paused' in stderr.
 
-devm's StopPhase (internal/serviceapi/mutagen_sessions.go) unconditionally
+devm's StopPhase (internal/host/mutagen_sessions.go) unconditionally
 calls flush then pause on every session. That worked as long as the
 session was ACTIVELY syncing at stop-time — but when a session had
 already been paused (e.g. after a daemon respawn, or on the second

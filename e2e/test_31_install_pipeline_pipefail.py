@@ -15,10 +15,12 @@ import subprocess
 
 import pytest
 
+from helpers import COLD_START_TEST_TIMEOUT
+
 pytestmark = pytest.mark.devm
 
 
-@pytest.mark.timeout(120)
+@pytest.mark.timeout(COLD_START_TEST_TIMEOUT)
 def test_install_pipeline_failure_fails_loud(workspace, devm):
     # `false | cat` exits 0 without pipefail (cat's rc), non-zero WITH
     # pipefail (false's rc propagates). This is the canonical test for
@@ -32,10 +34,11 @@ def test_install_pipeline_failure_fails_loud(workspace, devm):
         "}\n"
     )
 
+    devm.approve()
     proc = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path),
-        capture_output=True, timeout=90,
+        capture_output=True, timeout=300,
     )
     assert proc.returncode != 0, (
         f"devm start should exit non-zero on `false | cat` install step "

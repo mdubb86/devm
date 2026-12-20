@@ -4,14 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"text/tabwriter"
 	"time"
 
+	"github.com/mdubb86/devm/internal/client"
+	"github.com/mdubb86/devm/internal/termsafe"
+
 	"github.com/spf13/cobra"
 
-	"github.com/mdubb86/devm/internal/config"
-	"github.com/mdubb86/devm/internal/serviceapi"
+	"github.com/mdubb86/devm/internal/hostapi/hostv1"
 )
 
 var denialsJSON bool
@@ -31,41 +34,67 @@ failing to reach an upstream.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cmd.SilenceUsage = true
 		ident := cfg // capture package identity cfg before it's shadowed below
-		resolved, err := discoverProjectFn()
+		project, err := handshakeProject(cmd.Context(), ident)
 		if err != nil {
-			return err
-		}
-		cfg, err := config.Load(resolved.MacCwd)
-		if err != nil {
-			return err
-		}
-		if _, err := daemonHandshake(cmd.Context(), ident, cfg); err != nil {
 			return err
 		}
 		ctx, cancel := context.WithTimeout(cmd.Context(), 5*time.Second)
 		defer cancel()
-		snap, err := serviceapi.NewClient(ident).Denials(ctx, cfg.Project.Name)
+		resp, err := client.New(ident).Denials(ctx, project.Name)
 		if err != nil {
 			return fmt.Errorf("query denials: %w", err)
 		}
+		snap := resp.GetDenials()
 		if denialsJSON {
 			enc := json.NewEncoder(os.Stdout)
 			enc.SetIndent("", "  ")
-			return enc.Encode(snap)
+			return enc.Encode(denialsAsJSON(snap))
 		}
 		if len(snap) == 0 {
 			fmt.Println("no denials recorded for this project")
 			return nil
 		}
-		tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(tw, "COUNT\tURL\tMETHOD\tLAST SEEN")
-		now := time.Now().UTC()
-		for _, d := range snap {
-			fmt.Fprintf(tw, "%d\t%s\t%s\t%s ago\n",
-				d.Count, urlFor(d.Host, d.Path), d.Method, humaniseDuration(now.Sub(d.LastSeen)))
-		}
-		return tw.Flush()
+		return writeDenials(os.Stdout, snap, time.Now().UTC())
 	},
+}
+
+// writeDenials prints the denial table. Host, path and method are what
+// the guest requested, shown with their control characters escaped.
+func writeDenials(w io.Writer, snap []*hostv1.Denial, now time.Time) error {
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "COUNT\tURL\tMETHOD\tLAST SEEN")
+	for _, d := range snap {
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%s ago\n",
+			d.GetCount(), termsafe.String(urlFor(d.GetHost(), d.GetPath())), termsafe.String(d.GetMethod()), humaniseDuration(now.Sub(d.GetLastSeen().AsTime())))
+	}
+	return tw.Flush()
+}
+
+// denialJSON is a denial as `devm denials --json` prints it.
+type denialJSON struct {
+	Host      string    `json:"host"`
+	Path      string    `json:"path"`
+	Method    string    `json:"method"`
+	Count     int64     `json:"count"`
+	FirstSeen time.Time `json:"first_seen"`
+	LastSeen  time.Time `json:"last_seen"`
+}
+
+// denialsAsJSON is snap for `devm denials --json`: an empty list, never
+// null, when there are none.
+func denialsAsJSON(snap []*hostv1.Denial) []denialJSON {
+	out := make([]denialJSON, 0, len(snap))
+	for _, d := range snap {
+		out = append(out, denialJSON{
+			Host:      d.GetHost(),
+			Path:      d.GetPath(),
+			Method:    d.GetMethod(),
+			Count:     d.GetCount(),
+			FirstSeen: d.GetFirstSeen().AsTime(),
+			LastSeen:  d.GetLastSeen().AsTime(),
+		})
+	}
+	return out
 }
 
 // urlFor combines host and path into the readable form users would

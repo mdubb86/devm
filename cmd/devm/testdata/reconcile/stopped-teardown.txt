@@ -1,0 +1,11 @@
+Sandbox stopped.
+
+2 change(s) will apply on next `devm start`:
+  + env: web.K = "v"
+  + package jq
+
+1 change(s) require recreate:
+  ~ docker
+
+Teardown + recreate sandbox? On approval reconcile deletes the VM and starts a fresh one,
+which WIPES installed packages and everything outside synced repos and volumes, then re-runs install.

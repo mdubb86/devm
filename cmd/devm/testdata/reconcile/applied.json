@@ -1,0 +1,17 @@
+{
+  "rendered": true,
+  "sandbox_state": "running",
+  "applied": [
+    {
+      "kind": "port_add",
+      "service": "web",
+      "new": "8080"
+    },
+    {
+      "kind": "template_change",
+      "service": "web",
+      "new": "x"
+    }
+  ],
+  "next_action": "applied"
+}

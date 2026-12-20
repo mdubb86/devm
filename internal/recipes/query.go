@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // Recipe is one row from the recipes table, with the body content
@@ -92,9 +94,6 @@ func (q *Query) List(category string) ([]Recipe, error) {
 // Search runs an FTS5 query over name + description + keywords + content.
 // Returns up to limit results in FTS5's default rank order.
 func (q *Query) Search(term string, limit int) ([]Recipe, error) {
-	if limit <= 0 {
-		limit = 20
-	}
 	rows, err := q.db.QueryContext(context.Background(),
 		`SELECT r.name, r.category, r.display_name, r.description, r.keywords, r.since
 		 FROM recipes_fts f
@@ -104,6 +103,9 @@ func (q *Query) Search(term string, limit int) ([]Recipe, error) {
 		 LIMIT ?`,
 		term, limit)
 	if err != nil {
+		if isSearchTermError(err, term) {
+			return nil, fmt.Errorf("recipes: search %q: %w: %v", term, ErrInvalidSearch, err)
+		}
 		return nil, fmt.Errorf("recipes: search %q: %w", term, err)
 	}
 	defer rows.Close()
@@ -123,6 +125,36 @@ func (q *Query) Search(term string, limit int) ([]Recipe, error) {
 		return nil, err
 	}
 	return out, nil
+}
+
+// searchTermFaults are the SQLite messages for an FTS5 MATCH term it
+// cannot parse. SQLite gives them no code of their own (all are
+// SQLITE_ERROR), so they are told apart by text;
+// TestSearch_UnparsableTermIsInvalidSearch pins them.
+var searchTermFaults = []string{"fts5: syntax error", "unterminated string", "unknown special query"}
+
+// isSearchTermError reports whether err is FTS5 rejecting term, as
+// opposed to the database failing the search's own SQL.
+func isSearchTermError(err error, term string) bool {
+	var se *sqlite.Error
+	if !errors.As(err, &se) || se.Code() != sqlite3.SQLITE_ERROR {
+		return false
+	}
+	msg := se.Error()
+	for _, fault := range searchTermFaults {
+		if strings.Contains(msg, fault) {
+			return true
+		}
+	}
+	// A "column:" filter naming no column. The search's own SQL names
+	// only columns that exist, so a missing one the term names is the
+	// term's.
+	_, col, ok := strings.Cut(msg, "no such column: ")
+	if !ok {
+		return false
+	}
+	col, _, _ = strings.Cut(col, " ")
+	return strings.Contains(term, col+":")
 }
 
 // Get fetches a single recipe (with content). Returns error if not found.
@@ -237,8 +269,8 @@ func (q *Query) Version() (string, error) {
 // consumers might care about, so callers can detect stale caches
 // deterministically instead of parsing a release-identity string.
 //
-//   1 — original recipes/meta/idx tables (recipes-v1 releases)
-//   2 — added assets table (recipes-v2, this batch)
+//	1 — original recipes/meta/idx tables (recipes-v1 releases)
+//	2 — added assets table (recipes-v2, this batch)
 const CurrentSchemaVersion = 2
 
 // SchemaVersion returns the meta.schema_version integer written by

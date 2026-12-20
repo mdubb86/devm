@@ -2,6 +2,7 @@ package schema
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -189,9 +190,29 @@ func parsePhaseDuration(raw *string, fallback time.Duration) (time.Duration, boo
 	return d, true
 }
 
+// snapshotNameRE is the shape of a snapshot name. The name is the
+// entry's archive directory under <RuntimeDir>/<project>/snapshots/, so
+// it must be exactly one path segment that can neither climb out nor
+// name the directory itself; it is also part of the hook function names.
+var snapshotNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+// CheckSnapshotName reports whether name is a valid snapshot name. It is
+// the one rule for snapshot names: the schema applies it to declared
+// entries, and the archive store applies it to every name it turns
+// into a path.
+func CheckSnapshotName(name string) error {
+	if !snapshotNameRE.MatchString(name) {
+		return fmt.Errorf("invalid snapshot name %q: a snapshot name starts with a letter or digit and contains only letters, digits, '.', '_' and '-'", name)
+	}
+	return nil
+}
+
 // validateSnapshots walks each snapshots entry in declared order and
 // enforces:
 //
+//   - each name is a valid snapshot name (CheckSnapshotName).
+//   - no two names differ only in case: each is a directory on the
+//     Mac's case-insensitive filesystem.
 //   - Path mode (Path != nil) is mutually exclusive with a bare
 //     backup_<name> / restore_<name> function: having both is
 //     ambiguous and rejected.
@@ -211,7 +232,16 @@ func (c *Config) validateSnapshots(functions []string) error {
 	for _, f := range functions {
 		funcSet[f] = true
 	}
+	folded := make(map[string]string, c.Snapshots.Len())
 	for _, name := range c.Snapshots.Order {
+		if err := CheckSnapshotName(name); err != nil {
+			return fmt.Errorf("snapshots: %w", err)
+		}
+		// One archive directory per name, on a filesystem that ignores case.
+		if prior, ok := folded[strings.ToLower(name)]; ok {
+			return fmt.Errorf("snapshots: %q and %q differ only in case and would share one archive directory; rename one", prior, name)
+		}
+		folded[strings.ToLower(name)] = name
 		snap := c.Snapshots.Entries[name]
 
 		if snap.Path != nil {

@@ -139,7 +139,7 @@ func (e *egress) target(dstIP string, dport uint16) (string, bool) {
 
 	// The daemon's per-project guest-API listener is reached at the
 	// gateway IP's dedicated port (81). One listener serves every
-	// gdevm → Mac call: /pop, /propose, /passthrough, /refresh-bundle,
+	// devm → Mac call: /pop, /propose, /passthrough, /refresh-bundle,
 	// /recipes/*. Under PolicyForwarding this hairpin fires before the
 	// FORWARDING dispatch switch below; under PolicyLocked the whole
 	// target() function already returned above, so the hairpin never

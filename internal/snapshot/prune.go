@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"time"
 )
 
 // Prune deletes all but the `keep` newest archives in dir. "Newest"
@@ -47,7 +46,7 @@ func Prune(dir string, keep int) ([]string, error) {
 		// filename timestamp. A stray file like "garbage.zst" sorts
 		// lexically ahead of real stamps and would otherwise be
 		// "protected" as newest while a real archive gets pruned.
-		if _, err := time.Parse(timestampLayout, stem); err != nil {
+		if CheckTS(stem) != nil {
 			continue
 		}
 		stamps = append(stamps, stem)

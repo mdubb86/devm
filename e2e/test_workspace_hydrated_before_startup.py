@@ -21,6 +21,7 @@ def test_startup_sees_hydrated_workspace(devm, workspace):
         "}\n"
     )
     # Cold-start
+    devm.approve()
     r = subprocess.run([devm.path, "start"], cwd=str(workspace.path),
                        capture_output=True, timeout=180)
     assert r.returncode == 0, f"cold-start failed:\n{r.stderr.decode()}"

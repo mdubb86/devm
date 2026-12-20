@@ -10,7 +10,7 @@ func TestSSHAgentBridgeUnit_HasKeyDirectives(t *testing.T) {
 	s := string(body)
 	for _, want := range []string{
 		"[Service]",
-		"ExecStart=/usr/local/bin/gdevm ssh-agent-bridge",
+		"ExecStart=/usr/local/bin/devm ssh-agent-bridge",
 		"--mac-host=192.168.127.254",
 		"--mac-port=55124",
 		"--sock=/run/devm/ssh-agent.sock",

@@ -1,6 +1,7 @@
 package skills
 
 import (
+	"fmt"
 	"reflect"
 	"regexp"
 	"strings"
@@ -299,4 +300,14 @@ func TestNewArchitectureMentioned(t *testing.T) {
 			"no embedded skill mentions %q; the new architecture must be taught somewhere",
 			term)
 	}
+}
+
+// TestSchemaSkillStatesDevmsDefaultMemoryAndCPU locks schema.md's
+// defaults for an unset `memory:` and `cpu:` to the constants a start
+// applies.
+func TestSchemaSkillStatesDevmsDefaultMemoryAndCPU(t *testing.T) {
+	s, err := Get("schema")
+	require.NoError(t, err)
+	assert.Contains(t, s.Body, fmt.Sprintf("Unset is devm's default: %d MB", schema.DefaultMemoryMB))
+	assert.Contains(t, s.Body, fmt.Sprintf("Unset is devm's default: %d CPUs", schema.DefaultCPU))
 }

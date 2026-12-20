@@ -5,14 +5,10 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/mdubb86/devm/internal/guestpath"
 	"github.com/mdubb86/devm/internal/schema"
 	"github.com/mdubb86/devm/internal/scriptfile"
 )
-
-// ServiceWrapperGuestDir is the guest-side directory holding one
-// wrapper script per function-ref (ExecFunc) service. A function-form
-// service's ExecStart= points at <ServiceWrapperGuestDir>/<name>.sh.
-const ServiceWrapperGuestDir = "/opt/devm/service-wrappers"
 
 // RenderService generates a systemd unit file for the given service,
 // plus — for a function-ref (ExecFunc) service — the wrapper script
@@ -39,8 +35,9 @@ const ServiceWrapperGuestDir = "/opt/devm/service-wrappers"
 //
 // unitBody is the unit file contents — write at
 // /etc/systemd/system/<name>.service inside the VM. wrapperBody, when
-// non-empty, is written at wrapperPath (== ServiceWrapperGuestDir +
-// "/" + name + ".sh"), mode 0755.
+// non-empty, is written at wrapperPath (== guestpath.ServiceWrappersDir
+// + "/" + name + ".sh"), mode 0755; a function-form service's
+// ExecStart= points at it.
 func RenderService(svc schema.Service, name string, env map[string]string, pathPrepend []string) (unitBody []byte, wrapperPath string, wrapperBody []byte, err error) {
 	if svc.Systemd != "" {
 		// Trim trailing whitespace, ensure exactly one final newline.
@@ -62,7 +59,7 @@ func RenderService(svc schema.Service, name string, env map[string]string, pathP
 	b.WriteString("\n[Service]\n")
 	switch {
 	case svc.ExecFunc != "":
-		wrapperPath = ServiceWrapperGuestDir + "/" + name + ".sh"
+		wrapperPath = guestpath.ServiceWrappersDir + "/" + name + ".sh"
 		wrapEnv := make(map[string]string, len(env)+len(svc.Env))
 		for k, v := range env {
 			wrapEnv[k] = v

@@ -32,26 +32,18 @@ services:
     masks:
       - path: node_modules
 """.format(name=workspace.slug)
-    devm.unlock()  # devm.yaml may be locked from any prior write
     workspace.devm_yaml_path.write_text(yaml_body)
-    try:
-        r = subprocess.run(
-            [devm.path, "validate"],
-            cwd=str(workspace.path), capture_output=True, timeout=30,
-        )
-        assert r.returncode != 0, (
-            "validate succeeded on old-shape yaml — cutover broken"
-        )
-        stderr = r.stderr.decode()
-        # CheckUnknownKeys produces "unknown field" messages naming
-        # the offending path.
-        assert "masks" in stderr, f"error doesn't mention masks:\n{stderr}"
-        assert "service" in stderr.lower(), (
-            f"error doesn't scope the failure to the service subtree:\n{stderr}"
-        )
-    finally:
-        # No sandbox was created — nothing to teardown, but be safe.
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
+    r = subprocess.run(
+        [devm.path, "validate"],
+        cwd=str(workspace.path), capture_output=True, timeout=30,
+    )
+    assert r.returncode != 0, (
+        "validate succeeded on old-shape yaml — cutover broken"
+    )
+    stderr = r.stderr.decode()
+    # CheckUnknownKeys produces "unknown field" messages naming
+    # the offending path.
+    assert "masks" in stderr, f"error doesn't mention masks:\n{stderr}"
+    assert "service" in stderr.lower(), (
+        f"error doesn't scope the failure to the service subtree:\n{stderr}"
+    )

@@ -20,6 +20,7 @@ def test_install_sees_hydrated_workspace(devm, workspace):
         "  test -f $WORKSPACE/README && echo install-saw-workspace\n"
         "}\n"
     )
+    devm.approve()
     r = subprocess.run([devm.path, "start"], cwd=str(workspace.path),
                        capture_output=True, timeout=180)
     assert r.returncode == 0, r.stderr.decode()

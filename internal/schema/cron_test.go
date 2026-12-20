@@ -14,14 +14,14 @@ func TestValidateCron(t *testing.T) {
 		funcs   []string
 		wantErr []string
 	}{
-		{"valid", map[string]string{"sync-gdevm-docs": "0 * * * *"}, []string{"sync-gdevm-docs"}, nil},
+		{"valid", map[string]string{"sync-devm-docs": "0 * * * *"}, []string{"sync-devm-docs"}, nil},
 		{"absent", nil, nil, nil},
 		{"function from devm.me.sh", map[string]string{"mine": "0 3 * * *"}, []string{"mine"}, nil},
 		{"function missing", map[string]string{"nope": "0 * * * *"}, []string{"other"}, []string{"cron.nope:", "not defined in devm.sh"}},
 		{"install reserved", map[string]string{"install": "0 * * * *"}, []string{"install"}, []string{"cron.install:", "runs automatically"}},
 		{"startup reserved", map[string]string{"startup": "0 * * * *"}, []string{"startup"}, []string{"cron.startup:", "runs automatically"}},
-		{"macro rejected", map[string]string{"sync-gdevm-docs": "@hourly"}, []string{"sync-gdevm-docs"}, []string{"cron.sync-gdevm-docs:"}},
-		{"four fields rejected", map[string]string{"sync-gdevm-docs": "0 * * *"}, []string{"sync-gdevm-docs"}, []string{"cron.sync-gdevm-docs:"}},
+		{"macro rejected", map[string]string{"sync-devm-docs": "@hourly"}, []string{"sync-devm-docs"}, []string{"cron.sync-devm-docs:"}},
+		{"four fields rejected", map[string]string{"sync-devm-docs": "0 * * *"}, []string{"sync-devm-docs"}, []string{"cron.sync-devm-docs:"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

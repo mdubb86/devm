@@ -2,47 +2,38 @@ package orchestrator
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/mdubb86/devm/internal/identity"
-	"github.com/mdubb86/devm/internal/reconcile"
-	"github.com/mdubb86/devm/internal/schema"
-	"github.com/mdubb86/devm/internal/serviceapi"
-	"github.com/mdubb86/devm/internal/snapshot"
+	"github.com/mdubb86/devm/internal/client"
+	"github.com/mdubb86/devm/internal/hostapi/hostv1"
+	"github.com/mdubb86/devm/internal/wire"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// writeTouchFile creates an empty file at path. Tests use it to stand
-// up <ts>.zst placeholders so snapshot.UpdateLatest's existence check
-// for the archive succeeds.
-func writeTouchFile(path string) error {
-	return os.WriteFile(path, []byte("x"), 0o644)
+// Without a project the line says why: no devm.yaml, or the reason a
+// project that has one was skipped.
+func TestFormatStatusText_SaysWhyProjectSectionsAreSkipped(t *testing.T) {
+	out := FormatStatusText(StatusResult{})
+	assert.True(t, strings.HasSuffix(out, "\n(no devm.yaml in cwd — project sections skipped)\n"), out)
+
+	out = FormatStatusText(StatusResult{ProjectSkipped: proto.String("the devm daemon is not running")})
+	assert.True(t, strings.HasSuffix(out, "\n(the devm daemon is not running — project sections skipped)\n"), out)
+	assert.NotContains(t, out, "devm.yaml")
 }
 
 func TestFormatStatusText_RunningInSync(t *testing.T) {
 	out := FormatStatusText(StatusResult{HasProject: true,
 		Sandbox: "x", State: "running",
-		Sessions:    []Session{{PID: 27, Comm: "bash", TTY: "pts/1", User: "agent"}},
-		PendingLive: 0, PendingRecreate: 0,
+		Sessions: []Session{{PID: 27, Comm: "bash", TTY: "pts/1", User: "agent"}},
 	})
 	assert.Contains(t, out, "Sandbox: x")
 	assert.Contains(t, out, "State:   running")
 	assert.Contains(t, out, "pts/1: bash (PID 27, owner agent)")
-	assert.Contains(t, out, "In sync.")
-}
-
-func TestFormatStatusText_RunningWithPending(t *testing.T) {
-	out := FormatStatusText(StatusResult{HasProject: true,
-		Sandbox: "x", State: "running",
-		PendingLive: 2, PendingRecreate: 1,
-	})
-	assert.Contains(t, out, "Pending changes: 2 live, 1 require recreate")
-	assert.Contains(t, out, "Run `devm reconcile` to apply.")
 }
 
 func TestFormatStatusText_Stopped(t *testing.T) {
@@ -55,7 +46,7 @@ func TestFormatStatusText_Stopped(t *testing.T) {
 // FormatStatusText emits the "Snapshot warnings:" block with the
 // per-orphan remediation line whenever StatusResult.SnapshotWarnings is
 // non-empty. The whole point of this plumbing is to keep the operator
-// from missing an orphan reported by `/vm/reconcile`.
+// from missing an orphan reported by `devm reconcile`.
 func TestDevmStatus_PrintsSnapshotWarningsProminently(t *testing.T) {
 	warn := `snapshot "pg" orphaned (no yaml entry); run 'devm snapshot clear pg' or re-add to yaml`
 	out := FormatStatusText(StatusResult{
@@ -81,130 +72,21 @@ func TestFormatStatusText_NoSnapshotWarnings(t *testing.T) {
 	assert.NotContains(t, out, "Snapshot warnings:")
 }
 
-func TestFormatReconcileText_LiveOnly(t *testing.T) {
-	out := FormatReconcileText(ReconcileResult{
-		Applied: []reconcile.Change{{Kind: reconcile.KindPortAdd, Service: "api", Key: "8080", New: "8080"}},
-	})
-	assert.Contains(t, out, "Applied 1 live change")
-	assert.Contains(t, out, "+ port 8080 (api)")
-}
-
-func TestFormatReconcileText_RecreatePending(t *testing.T) {
-	out := FormatReconcileText(ReconcileResult{
-		Applied: []reconcile.Change{{Kind: reconcile.KindPortAdd, Service: "api", Key: "8080", New: "8080"}},
-		RecreateRequired: []reconcile.Change{
-			{Kind: reconcile.KindImageChange},
-		},
-		Flavor:   reconcile.FlavorTeardownVM,
-		Sessions: []Session{{PID: 27, Comm: "bash", TTY: "pts/1", User: "agent"}},
-	})
-	assert.Contains(t, out, "Applied 1 live change")
-	assert.Contains(t, out, "1 change(s) require recreate")
-	assert.Contains(t, out, "~ base image")
-	assert.Contains(t, out, "Teardown + recreate sandbox?")
-	assert.Contains(t, out, "Will hang up 1 active session")
-	assert.NotContains(t, out, "require restart")
-}
-
-func TestFormatReconcileText_RestartPending(t *testing.T) {
-	// KindMemoryChange is BucketRestartVM — distinct "restart" category,
-	// not folded into the "recreate" (teardown) section.
-	out := FormatReconcileText(ReconcileResult{
-		RecreateRequired: []reconcile.Change{
-			{Kind: reconcile.KindMemoryChange, Old: "4G", New: "8G"},
-		},
-		Flavor:   reconcile.FlavorRestartVM,
-		Sessions: []Session{{PID: 27, Comm: "bash", TTY: "pts/1", User: "agent"}},
-	})
-	assert.Contains(t, out, "1 change(s) require restart")
-	assert.Contains(t, out, "~ memory: 4G → 8G")
-	assert.Contains(t, out, "Restart sandbox (`devm stop` + `devm start`) to apply")
-	assert.Contains(t, out, "Will hang up 1 active session")
-	assert.NotContains(t, out, "require recreate")
-	assert.NotContains(t, out, "Teardown")
-}
-
-func TestFormatReconcileText_RestartAndRecreatePending_BothSectionsRender(t *testing.T) {
-	out := FormatReconcileText(ReconcileResult{
-		RecreateRequired: []reconcile.Change{
-			{Kind: reconcile.KindMemoryChange, Old: "4G", New: "8G"},
-			{Kind: reconcile.KindImageChange},
-		},
-		Flavor: reconcile.FlavorTeardownVM,
-	})
-	assert.Contains(t, out, "1 change(s) require restart")
-	assert.Contains(t, out, "~ memory: 4G → 8G")
-	assert.Contains(t, out, "1 change(s) require recreate")
-	assert.Contains(t, out, "~ base image")
-}
-
-func TestFormatReconcileText_RestartAndRecreatePending_HangupPrintedOnce(t *testing.T) {
-	out := FormatReconcileText(ReconcileResult{
-		RecreateRequired: []reconcile.Change{
-			{Kind: reconcile.KindMemoryChange, Old: "4G", New: "8G"},
-			{Kind: reconcile.KindImageChange},
-		},
-		Flavor:   reconcile.FlavorTeardownVM,
-		Sessions: []Session{{PID: 27, Comm: "bash", TTY: "pts/1", User: "agent"}},
-	})
-	assert.Equal(t, 1, strings.Count(out, "Will hang up 1 active session"),
-		"the restart and recreate sections both cover the same pending sessions — warn once, not per section")
-}
-
-func TestFormatReconcileText_IronProxyRestartAppliedNormalPath(t *testing.T) {
-	r := ReconcileResult{
-		AppliedIronProxy: []reconcile.Change{
-			{Kind: reconcile.KindNetworkAdd, Key: "api.cloudflare.com", New: "api.cloudflare.com"},
-			{Kind: reconcile.KindSecretAdd, Key: "CLOUDFLARE_TOKEN"},
-		},
-	}
-	out := FormatReconcileText(r)
-	assert.Contains(t, out, "Applied 2 network egress change")
-	assert.Contains(t, out, "network.allow: api.cloudflare.com")
-	assert.Contains(t, out, "secret: CLOUDFLARE_TOKEN")
-	// No revive line when Revived is false (default).
-	assert.NotContains(t, out, "was not running")
-}
-
-func TestFormatReconcileText_IronProxyRestartVMOff(t *testing.T) {
-	r := ReconcileResult{
-		SandboxState: "stopped",
-		AppliedIronProxy: []reconcile.Change{
-			{Kind: reconcile.KindNetworkAdd, Key: "api.example.com", New: "api.example.com"},
-		},
-	}
-	out := FormatReconcileText(r)
-	assert.Contains(t, out, "Recorded 1 network egress change")
-	assert.NotContains(t, out, "Applied")
-}
-
-func TestFormatReconcileText_IronProxyRestartRevived(t *testing.T) {
-	r := ReconcileResult{
-		AppliedIronProxy: []reconcile.Change{
-			{Kind: reconcile.KindNetworkAdd, Key: "x.com", New: "x.com"},
-		},
-		IronProxyRevived: true,
-		Sandbox:          "myproj",
-	}
-	out := FormatReconcileText(r)
-	assert.Contains(t, out, "iron-proxy for myproj was not running — respawned")
-}
-
 func TestFormatStatusJSON(t *testing.T) {
 	js := FormatStatusJSON(StatusResult{HasProject: true,
 		Sandbox: "x", State: "running",
 		Sessions:    []Session{{PID: 27, Comm: "bash", TTY: "pts/1", User: "agent"}},
-		PendingLive: 2, PendingRecreate: 1,
-		ProxyHealth: &serviceapi.ProxyHealth{Status: serviceapi.ProxyStale, NeedsSecrets: true},
+		ProxyHealth: &wire.ProxyHealth{Status: wire.ProxyStale, NeedsSecrets: true},
+		ApproveState: &hostv1.ApproveReviewResponse{Diverged: true, ApprovedSince: approvedAt(),
+			CurrentScriptSha: "sha256:new", ApprovedScriptSha: "sha256:old"},
 	})
 	var parsed map[string]any
 	assert.NoError(t, json.Unmarshal([]byte(js), &parsed))
 	proj := parsed["project"].(map[string]any)
 	assert.Equal(t, "x", proj["sandbox"])
 	assert.Equal(t, "running", proj["state"])
-	pending := proj["pending_changes"].(map[string]any)
-	assert.Equal(t, float64(2), pending["live"])
-	assert.Equal(t, float64(1), pending["recreate"])
+	approveState := proj["approve_state"].(map[string]any)
+	assert.Equal(t, []any{"devm.sh"}, approveState["changed_files"])
 	// Global health block emits both true and false bools explicitly —
 	// no omitempty swallowing the false case.
 	health := parsed["health"].(map[string]any)
@@ -226,7 +108,7 @@ func TestFormatStatusJSON_IronProxyNilOmitted(t *testing.T) {
 
 func TestFormatStatusJSON_SoftnetDrift_PresentWhenSet(t *testing.T) {
 	js := FormatStatusJSON(StatusResult{HasProject: true, Sandbox: "x", State: "running",
-		SoftnetDrift: &serviceapi.SoftnetDriftInfo{LocalSHA: "aaaa", RemoteSHA: "bbbb", Message: "softnet(sewtrue): drifted"}})
+		SoftnetDrift: &wire.SoftnetDriftInfo{LocalSHA: "aaaa", RemoteSHA: "bbbb", Message: "softnet(sewtrue): drifted"}})
 	var parsed map[string]any
 	require.NoError(t, json.Unmarshal([]byte(js), &parsed))
 	d := parsed["project"].(map[string]any)["softnet_drift"].(map[string]any)
@@ -235,33 +117,157 @@ func TestFormatStatusJSON_SoftnetDrift_PresentWhenSet(t *testing.T) {
 	assert.Equal(t, "softnet(sewtrue): drifted", d["message"])
 }
 
+// The egress policy keeps its `devm status --json` shape: policy, and
+// the window's expiry as an RFC 3339 time only while one is open.
+func TestFormatStatusJSON_Egress(t *testing.T) {
+	expires := time.Date(2026, 12, 1, 0, 5, 0, 0, time.UTC)
+	js := FormatStatusJSON(StatusResult{HasProject: true, Sandbox: "x", State: "running",
+		Egress: &hostv1.EgressStatusResponse{Policy: "passthrough", PassthroughExpiresAt: timestamppb.New(expires)}})
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal([]byte(js), &parsed))
+	eg := parsed["project"].(map[string]any)["egress"].(map[string]any)
+	assert.Equal(t, map[string]any{"policy": "passthrough", "passthrough_expires_at": "2026-12-01T00:05:00Z"}, eg)
+
+	js = FormatStatusJSON(StatusResult{HasProject: true, Sandbox: "x", State: "running",
+		Egress: &hostv1.EgressStatusResponse{Policy: "restricted"}})
+	require.NoError(t, json.Unmarshal([]byte(js), &parsed))
+	eg = parsed["project"].(map[string]any)["egress"].(map[string]any)
+	assert.Equal(t, map[string]any{"policy": "restricted"}, eg)
+
+	js = FormatStatusJSON(StatusResult{HasProject: true, Sandbox: "x", State: "stopped"})
+	assert.NotContains(t, js, `"egress"`)
+}
+
 func TestFormatStatusJSON_SoftnetDrift_OmittedWhenNil(t *testing.T) {
 	js := FormatStatusJSON(StatusResult{HasProject: true, Sandbox: "x", State: "running"})
 	assert.NotContains(t, js, "softnet_drift")
 }
 
-// TestFormatStatusJSON_MutagenHealth proves the single-project
-// `devm status --json` output carries mutagen_health under project
-// when RunStatus populated StatusResult.MutagenHealth.
-func TestFormatStatusJSON_MutagenHealth(t *testing.T) {
+// TestFormatStatusJSON_MutagenHealth_StructuredPerSession proves the
+// single-project `devm status --json` output carries the same
+// structured mutagen_health object /status/all does: state, sessions
+// (per-label state/reason/conflicts), and hint.
+func TestFormatStatusJSON_MutagenHealth_StructuredPerSession(t *testing.T) {
 	js := FormatStatusJSON(StatusResult{HasProject: true,
-		Sandbox: "x", State: "running", MutagenHealth: "dead",
+		Sandbox: "x", State: "running",
+		MutagenHealth: &wire.MutagenStatusJSON{
+			State: wire.MutagenDegraded,
+			Sessions: map[string]wire.MutagenSessionHealthJSON{
+				"config-sync": {State: wire.MutagenOK},
+				"code":        {State: wire.MutagenDegraded, Reason: "conflicts", Conflicts: 3},
+			},
+			Hint: "run `mutagen sync list devm-pieceworks-code` to review",
+		},
 	})
 	var parsed map[string]any
-	assert.NoError(t, json.Unmarshal([]byte(js), &parsed))
+	require.NoError(t, json.Unmarshal([]byte(js), &parsed))
 	proj := parsed["project"].(map[string]any)
-	assert.Equal(t, "dead", proj["mutagen_health"])
+	mh := proj["mutagen_health"].(map[string]any)
+	assert.Equal(t, "degraded", mh["state"])
+	assert.Equal(t, "run `mutagen sync list devm-pieceworks-code` to review", mh["hint"])
+	sessions := mh["sessions"].(map[string]any)
+	ok := sessions["config-sync"].(map[string]any)
+	assert.Equal(t, "ok", ok["state"])
+	assert.NotContains(t, ok, "reason")
+	assert.NotContains(t, ok, "conflicts")
+	code := sessions["code"].(map[string]any)
+	assert.Equal(t, "degraded", code["state"])
+	assert.Equal(t, "conflicts", code["reason"])
+	assert.Equal(t, float64(3), code["conflicts"])
 }
 
-// TestFormatStatusJSON_MutagenHealthOmittedWhenEmpty proves the field
-// is omitted (not emitted as "") when no verdict has been recorded,
+// TestFormatStatusJSON_MutagenHealth_OmittedWhenNil proves the whole
+// field omits from the JSON output when no verdict has been recorded,
 // matching the omitempty behavior of the other optional health fields.
-func TestFormatStatusJSON_MutagenHealthOmittedWhenEmpty(t *testing.T) {
+func TestFormatStatusJSON_MutagenHealth_OmittedWhenNil(t *testing.T) {
 	js := FormatStatusJSON(StatusResult{HasProject: true, Sandbox: "x", State: "running"})
 	var parsed map[string]any
-	assert.NoError(t, json.Unmarshal([]byte(js), &parsed))
+	require.NoError(t, json.Unmarshal([]byte(js), &parsed))
 	proj := parsed["project"].(map[string]any)
 	assert.NotContains(t, proj, "mutagen_health")
+}
+
+// TestFormatStatus_NoSubLineForNilHealth proves a project whose daemon
+// has never recorded a MutagenHealth verdict (pointer nil) emits no
+// mutagen sub-line at all — the sub-line is a verdict, and we never
+// claim one we don't have.
+func TestFormatStatus_NoSubLineForNilHealth(t *testing.T) {
+	out := FormatStatusText(StatusResult{HasProject: true,
+		Sandbox: "x", State: "running",
+	})
+	assert.NotContains(t, out, "mutagen:")
+}
+
+// TestFormatStatus_NoSubLineWhenOK proves an OK aggregate renders no
+// sub-line — only degraded/dead surfaces draw the operator's eye.
+func TestFormatStatus_NoSubLineWhenOK(t *testing.T) {
+	out := FormatStatusText(StatusResult{HasProject: true,
+		Sandbox: "x", State: "running",
+		MutagenHealth: &wire.MutagenStatusJSON{
+			State: wire.MutagenOK,
+			Sessions: map[string]wire.MutagenSessionHealthJSON{
+				"config-sync": {State: wire.MutagenOK},
+				"code":        {State: wire.MutagenOK},
+			},
+		},
+	})
+	assert.NotContains(t, out, "mutagen:")
+}
+
+// TestFormatStatus_DegradedSubLine_ListsSession pins the spec's shape
+// for a single-session degraded surface: `(label: N conflicts)` as the
+// parenthetical and the mutagen-sync-list hint pointing at that session.
+func TestFormatStatus_DegradedSubLine_ListsSession(t *testing.T) {
+	out := FormatStatusText(StatusResult{HasProject: true,
+		Sandbox: "pieceworks", State: "running",
+		MutagenHealth: &wire.MutagenStatusJSON{
+			State: wire.MutagenDegraded,
+			Sessions: map[string]wire.MutagenSessionHealthJSON{
+				"config-sync": {State: wire.MutagenOK},
+				"code":        {State: wire.MutagenDegraded, Reason: "conflicts", Conflicts: 3},
+			},
+			Hint: "run `mutagen sync list devm-pieceworks-code` to review",
+		},
+	})
+	assert.Contains(t, out,
+		"  mutagen: degraded (code: 3 conflicts) — run `mutagen sync list devm-pieceworks-code` to review\n")
+}
+
+// TestFormatStatus_DeadSubLine_ListsAllNotOKSessionsSorted_ConfigSyncFirst
+// pins the spec's deterministic parenthetical: every not-OK session
+// listed, config-sync ordered first, the rest alphabetical; each
+// entry's cause formatted per spec (session missing / reason verbatim).
+func TestFormatStatus_DeadSubLine_ListsAllNotOKSessionsSorted_ConfigSyncFirst(t *testing.T) {
+	out := FormatStatusText(StatusResult{HasProject: true,
+		Sandbox: "pieceworks", State: "running",
+		MutagenHealth: &wire.MutagenStatusJSON{
+			State: wire.MutagenDead,
+			Sessions: map[string]wire.MutagenSessionHealthJSON{
+				"code":        {State: wire.MutagenDead, Reason: "Disconnected"},
+				"config-sync": {State: wire.MutagenDead, Reason: "missing"},
+			},
+			Hint: "run `devm start` to recreate",
+		},
+	})
+	assert.Contains(t, out,
+		"  mutagen: dead (config-sync: session missing; code: Disconnected) — run `devm start` to recreate\n")
+}
+
+// A session an older devm made without labels is named as such, with
+// the restart that relabels it.
+func TestFormatStatus_UnlabeledSessions(t *testing.T) {
+	out := FormatStatusText(StatusResult{HasProject: true,
+		Sandbox: "pieceworks", State: "running",
+		MutagenHealth: &wire.MutagenStatusJSON{
+			State: wire.MutagenDegraded,
+			Sessions: map[string]wire.MutagenSessionHealthJSON{
+				"code": {State: wire.MutagenDegraded, Reason: wire.MutagenReasonUnlabeled},
+			},
+			Hint: "run `devm stop && devm start` to relabel its sessions",
+		},
+	})
+	assert.Contains(t, out,
+		"  mutagen: degraded (code: made by an older devm, without labels) — run `devm stop && devm start` to relabel its sessions\n")
 }
 
 // TestFormatStatusJSON_RebindPresentWhenSet proves the single-project
@@ -271,9 +277,9 @@ func TestFormatStatusJSON_MutagenHealthOmittedWhenEmpty(t *testing.T) {
 func TestFormatStatusJSON_RebindPresentWhenSet(t *testing.T) {
 	js := FormatStatusJSON(StatusResult{HasProject: true,
 		Sandbox: "x", State: "running",
-		ProxyHealth: &serviceapi.ProxyHealth{
-			Status: serviceapi.ProxyOK,
-			Rebind: &serviceapi.RebindReport{State: serviceapi.RebindFailed, Attempts: 3, LastError: "boom"},
+		ProxyHealth: &wire.ProxyHealth{
+			Status: wire.ProxyOK,
+			Rebind: &wire.RebindReport{State: wire.RebindFailed, Attempts: 3, LastError: "boom"},
 		},
 	})
 	var parsed map[string]any
@@ -292,7 +298,7 @@ func TestFormatStatusJSON_RebindPresentWhenSet(t *testing.T) {
 func TestFormatStatusJSON_RebindOmittedWhenNil(t *testing.T) {
 	js := FormatStatusJSON(StatusResult{HasProject: true,
 		Sandbox: "x", State: "running",
-		ProxyHealth: &serviceapi.ProxyHealth{Status: serviceapi.ProxyOK},
+		ProxyHealth: &wire.ProxyHealth{Status: wire.ProxyOK},
 	})
 	var parsed map[string]any
 	assert.NoError(t, json.Unmarshal([]byte(js), &parsed))
@@ -303,11 +309,12 @@ func TestFormatStatusJSON_RebindOmittedWhenNil(t *testing.T) {
 
 // TestFormatStatusJSON_ApproveState verifies the JSON payload carries
 // approve_state: {diverged, approved_since} when the daemon returned a
-// verdict, and approve_state: null when it didn't (old daemon, 404).
+// verdict, and approve_state: null when it has none.
 func TestFormatStatusJSON_ApproveState(t *testing.T) {
 	since := "2026-08-30T20:00:00Z"
 	js := FormatStatusJSON(StatusResult{HasProject: true, Sandbox: "x", State: "running",
-		ApproveState: &serviceapi.ApproveStateResponse{Diverged: true, ApprovedSince: &since},
+		ApproveState: &hostv1.ApproveReviewResponse{Diverged: true,
+			ApprovedSince: timestamppb.New(time.Date(2026, 8, 30, 20, 0, 0, 0, time.UTC))},
 	})
 	var parsed map[string]any
 	require.NoError(t, json.Unmarshal([]byte(js), &parsed))
@@ -326,53 +333,9 @@ func TestFormatStatusJSON_ApproveState_NullWhenAbsent(t *testing.T) {
 	assert.Nil(t, proj["approve_state"])
 }
 
-func TestFormatReconcileJSON(t *testing.T) {
-	js := FormatReconcileJSON(ReconcileResult{
-		Rendered: true, SandboxState: "running",
-		Applied:          []reconcile.Change{{Kind: reconcile.KindPortAdd, Service: "api", Key: "8080", New: "8080"}},
-		RecreateRequired: []reconcile.Change{{Kind: reconcile.KindImageChange}},
-		Flavor:           reconcile.FlavorTeardownVM,
-		Sessions:         []Session{{PID: 27, Comm: "bash", TTY: "pts/1", User: "agent"}},
-		NextAction:       "needs_approval",
-	})
-	var parsed map[string]any
-	assert.NoError(t, json.Unmarshal([]byte(js), &parsed))
-	assert.Equal(t, true, parsed["rendered"])
-	assert.Equal(t, "needs_approval", parsed["next_action"])
-	rec := parsed["recreate_required"].(map[string]any)
-	changes := rec["changes"].([]any)
-	require.Len(t, changes, 1)
-	assert.Equal(t, "image_change", changes[0].(map[string]any)["kind"])
-	assert.NotContains(t, parsed, "restart_required")
-}
-
-func TestFormatReconcileJSON_RestartRequired_SeparateFromRecreate(t *testing.T) {
-	js := FormatReconcileJSON(ReconcileResult{
-		Rendered: true, SandboxState: "running",
-		RecreateRequired: []reconcile.Change{
-			{Kind: reconcile.KindMemoryChange},
-			{Kind: reconcile.KindImageChange},
-		},
-		Flavor:     reconcile.FlavorTeardownVM,
-		NextAction: "needs_approval",
-	})
-	var parsed map[string]any
-	assert.NoError(t, json.Unmarshal([]byte(js), &parsed))
-
-	restart := parsed["restart_required"].(map[string]any)
-	restartChanges := restart["changes"].([]any)
-	require.Len(t, restartChanges, 1)
-	assert.Equal(t, "memory_change", restartChanges[0].(map[string]any)["kind"])
-
-	recreate := parsed["recreate_required"].(map[string]any)
-	recreateChanges := recreate["changes"].([]any)
-	require.Len(t, recreateChanges, 1)
-	assert.Equal(t, "image_change", recreateChanges[0].(map[string]any)["kind"])
-}
-
 func TestFormatStatusText_ProxyUnreachable(t *testing.T) {
 	res := StatusResult{HasProject: true,
-		Routing: serviceapi.RoutingStatus{Proxy: "devm", ProxyReachable: false},
+		Routing: client.RoutingStatus{Proxy: "devm", ProxyReachable: false},
 	}
 	text := FormatStatusText(res)
 	assert.Contains(t, text, "proxy: devm (unreachable)")
@@ -380,28 +343,41 @@ func TestFormatStatusText_ProxyUnreachable(t *testing.T) {
 
 func TestFormatStatusText_NoRoutes(t *testing.T) {
 	res := StatusResult{HasProject: true,
-		Routing: serviceapi.RoutingStatus{Proxy: "devm", ProxyReachable: true, Mode: ""},
+		Routing: client.RoutingStatus{Proxy: "devm", ProxyReachable: true},
 	}
 	text := FormatStatusText(res)
-	assert.Contains(t, text, "mode: (no routes)")
+	assert.Contains(t, text, "routes:  (none)")
 }
 
-func TestFormatStatusText_VMMode_WithRoutes(t *testing.T) {
+func TestFormatStatusText_WithRoutes(t *testing.T) {
 	res := StatusResult{HasProject: true,
-		Routing: serviceapi.RoutingStatus{
-			Proxy: "devm", ProxyReachable: true, Mode: "vm",
-			Routes: []serviceapi.RouteStatus{
-				{Hostname: "api.foo.test", Dial: "localhost:55432", Mode: "vm"},
-				{Hostname: "app.foo.test", Dial: "localhost:53000", Mode: "vm"},
+		Routing: client.RoutingStatus{
+			Proxy: "devm", ProxyReachable: true,
+			Routes: []client.RoutingEntry{
+				{Hostname: "api.foo.test", Dial: "127.42.0.1:55432"},
+				{Hostname: "app.foo.test", Dial: "127.42.0.1:53000"},
 			},
 		},
 	}
 	text := FormatStatusText(res)
-	assert.Contains(t, text, "mode:")
-	assert.Contains(t, text, "vm")
 	assert.Contains(t, text, "api.foo.test")
-	assert.Contains(t, text, "localhost:55432")
+	assert.Contains(t, text, "127.42.0.1:55432")
 	assert.NotContains(t, text, "resolves")
+}
+
+// TestFormatRouting_NoModeLine pins that the routing section has no
+// mode line, with routes or without: every project's routes come from
+// its applied config.
+func TestFormatRouting_NoModeLine(t *testing.T) {
+	for name, routes := range map[string][]client.RoutingEntry{
+		"empty":     nil,
+		"non-empty": {{Hostname: "api.foo.test", Dial: "127.42.0.1:8080", Project: "foo"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out := formatRouting(client.RoutingStatus{Proxy: "devm", ProxyReachable: true, Routes: routes}, "test")
+			assert.NotContains(t, out, "mode:", out)
+		})
+	}
 }
 
 func TestFormatStatusText_FiltersReservedRoutes(t *testing.T) {
@@ -413,13 +389,13 @@ func TestFormatStatusText_FiltersReservedRoutes(t *testing.T) {
 	// should render.
 	res := StatusResult{HasProject: true,
 		TLD: "test",
-		Routing: serviceapi.RoutingStatus{
-			Proxy: "devm", ProxyReachable: true, Mode: "vm",
-			Routes: []serviceapi.RouteStatus{
-				{Hostname: "_devm.foo.test", Dial: "127.42.0.1:8940", Mode: "vm", Project: "foo"},
-				{Hostname: "files.foo.test", Dial: "127.42.0.1:8941", Mode: "vm", Project: "foo"},
-				{Hostname: "preview.foo.test", Dial: "127.42.0.1:8940", Mode: "vm", Project: "foo"},
-				{Hostname: "app.foo.test", Dial: "localhost:3000", Mode: "vm", Project: "foo"},
+		Routing: client.RoutingStatus{
+			Proxy: "devm", ProxyReachable: true,
+			Routes: []client.RoutingEntry{
+				{Hostname: "_devm.foo.test", Dial: "127.42.0.1:8940", Project: "foo"},
+				{Hostname: "files.foo.test", Dial: "127.42.0.1:8941", Project: "foo"},
+				{Hostname: "preview.foo.test", Dial: "127.42.0.1:8940", Project: "foo"},
+				{Hostname: "app.foo.test", Dial: "127.42.0.1:3000", Project: "foo"},
 			},
 		},
 	}
@@ -445,12 +421,12 @@ func TestFormatStatusText_Wildcard_TagsAndShowsReservedCarveOut(t *testing.T) {
 	// under its own pieces subdomain wildcard.
 	res := StatusResult{HasProject: true,
 		TLD: "test",
-		Routing: serviceapi.RoutingStatus{
-			Proxy: "devm", ProxyReachable: true, Mode: "vm",
-			Routes: []serviceapi.RouteStatus{
-				{Hostname: "*.myproj.test", Dial: "localhost:8791", Mode: "vm", Project: "myproj"},
-				{Hostname: "files.myproj.test", Dial: "127.42.0.1:8941", Mode: "vm", Project: "myproj"},
-				{Hostname: "api.myproj.test", Dial: "localhost:8792", Mode: "vm", Project: "myproj"},
+		Routing: client.RoutingStatus{
+			Proxy: "devm", ProxyReachable: true,
+			Routes: []client.RoutingEntry{
+				{Hostname: "*.myproj.test", Dial: "127.42.0.1:8791", Project: "myproj"},
+				{Hostname: "files.myproj.test", Dial: "127.42.0.1:8941", Project: "myproj"},
+				{Hostname: "api.myproj.test", Dial: "127.42.0.1:8792", Project: "myproj"},
 			},
 		},
 	}
@@ -464,22 +440,6 @@ func TestFormatStatusText_Wildcard_TagsAndShowsReservedCarveOut(t *testing.T) {
 		"reserved exact under a same-project wildcard must be unhidden")
 	assert.Contains(t, text, "(reserved exact",
 		"reserved exact under a wildcard must carry the reserved tag")
-}
-
-func TestFormatStatusText_MixedMode_TagsRoutes(t *testing.T) {
-	res := StatusResult{HasProject: true,
-		Routing: serviceapi.RoutingStatus{
-			Proxy: "devm", ProxyReachable: true, Mode: "mixed (drift)",
-			Routes: []serviceapi.RouteStatus{
-				{Hostname: "api.foo.test", Dial: "localhost:55432", Mode: "vm"},
-				{Hostname: "app.foo.test", Dial: "localhost:3000", Mode: "local"},
-			},
-		},
-	}
-	text := FormatStatusText(res)
-	assert.Contains(t, text, "mixed (drift)")
-	assert.Contains(t, text, "(vm)")
-	assert.Contains(t, text, "(local)")
 }
 
 func TestFormatStatusText_DNSLine_SilentWhenHealthy(t *testing.T) {
@@ -543,7 +503,7 @@ func TestFormatStatusText_ProxyLine_RedWhenDown(t *testing.T) {
 func TestFormatStatusText_IronProxyHealth_OK(t *testing.T) {
 	res := StatusResult{HasProject: true,
 		Sandbox: "x", State: "running",
-		ProxyHealth: &serviceapi.ProxyHealth{Status: serviceapi.ProxyOK},
+		ProxyHealth: &wire.ProxyHealth{Status: wire.ProxyOK},
 	}
 	out := FormatStatusText(res)
 	assert.Contains(t, out, "iron-proxy: ok")
@@ -552,16 +512,31 @@ func TestFormatStatusText_IronProxyHealth_OK(t *testing.T) {
 func TestFormatStatusText_IronProxyHealth_Missing(t *testing.T) {
 	res := StatusResult{HasProject: true,
 		Sandbox: "x", State: "running",
-		ProxyHealth: &serviceapi.ProxyHealth{Status: serviceapi.ProxyMissing},
+		ProxyHealth: &wire.ProxyHealth{Status: wire.ProxyMissing},
 	}
 	out := FormatStatusText(res)
 	assert.Contains(t, out, "iron-proxy: MISSING (run 'devm reconcile')")
 }
 
+// A port clash reads as down with the held address and the recovery,
+// not as something reconcile fixes.
+func TestFormatStatusText_IronProxyHealth_PortClash(t *testing.T) {
+	res := StatusResult{HasProject: true,
+		Sandbox: "x", State: "running",
+		ProxyHealth: &wire.ProxyHealth{Status: wire.ProxyMissing, PortClash: &wire.IronProxyPortClash{
+			Listener: "DNS", Proto: "udp", Addr: "127.0.0.1:54321",
+		}},
+	}
+	out := FormatStatusText(res)
+	assert.Contains(t, out, "iron-proxy: DOWN — DNS listen 127.0.0.1:54321/udp is in use by another process")
+	assert.Contains(t, out, "devm stop && devm start")
+	assert.NotContains(t, out, "iron-proxy: MISSING (run 'devm reconcile')")
+}
+
 func TestFormatStatusText_IronProxyHealth_Stale(t *testing.T) {
 	res := StatusResult{HasProject: true,
 		Sandbox: "x", State: "running",
-		ProxyHealth: &serviceapi.ProxyHealth{Status: serviceapi.ProxyStale},
+		ProxyHealth: &wire.ProxyHealth{Status: wire.ProxyStale},
 	}
 	out := FormatStatusText(res)
 	assert.Contains(t, out, "iron-proxy: STALE (run 'devm reconcile')")
@@ -575,7 +550,7 @@ func TestFormatStatusText_IronProxyHealth_NilOmitsLine(t *testing.T) {
 
 func TestFormatStatusText_LANListener_NotBound(t *testing.T) {
 	res := StatusResult{HasProject: true,
-		Routing: serviceapi.RoutingStatus{Proxy: "devm", ProxyReachable: true},
+		Routing: client.RoutingStatus{Proxy: "devm", ProxyReachable: true},
 	}
 	out := FormatStatusText(res)
 	assert.Contains(t, out, "LAN listener: not bound")
@@ -583,10 +558,10 @@ func TestFormatStatusText_LANListener_NotBound(t *testing.T) {
 
 func TestFormatStatusText_LANListener_Bound(t *testing.T) {
 	res := StatusResult{HasProject: true,
-		Routing: serviceapi.RoutingStatus{
-			Proxy: "devm", ProxyReachable: true, Mode: "vm",
-			Routes: []serviceapi.RouteStatus{
-				{Hostname: "api.foo.test", Dial: "127.42.0.1:8080", Mode: "vm"},
+		Routing: client.RoutingStatus{
+			Proxy: "devm", ProxyReachable: true,
+			Routes: []client.RoutingEntry{
+				{Hostname: "api.foo.test", Dial: "127.42.0.1:8080"},
 			},
 			LANExposedCount: 3,
 		},
@@ -598,16 +573,33 @@ func TestFormatStatusText_LANListener_Bound(t *testing.T) {
 
 func TestFormatStatusText_ApproveGate_Diverged(t *testing.T) {
 	res := StatusResult{HasProject: true, Sandbox: "x", State: "running",
-		ApproveState: &serviceapi.ApproveStateResponse{Diverged: true},
+		ApproveState: &hostv1.ApproveReviewResponse{Diverged: true, ApprovedSince: approvedAt(),
+			CurrentDevmSha: "sha256:new", ApprovedDevmSha: "sha256:old",
+			CurrentMeScriptSha: "sha256:x", ApprovedMeScriptSha: "absent"},
 	}
 	out := FormatStatusText(res)
-	assert.Contains(t, out, "devm.yaml has changed since last approval")
-	assert.Contains(t, out, "Review")
+	assert.Contains(t, out, "devm.yaml, devm.me.sh changed since the last approval")
+	assert.Contains(t, out, "devm approve")
+	assert.NotContains(t, out, "menu bar")
+}
+
+func TestFormatStatusText_ApproveGate_NothingApproved(t *testing.T) {
+	res := StatusResult{HasProject: true, Sandbox: "x", State: "running",
+		ApproveState: &hostv1.ApproveReviewResponse{Diverged: true},
+	}
+	out := FormatStatusText(res)
+	assert.Contains(t, out, "nothing approved yet")
+	assert.Contains(t, out, "devm approve")
+}
+
+// approvedAt is when the approvals the tests show were recorded.
+func approvedAt() *timestamppb.Timestamp {
+	return timestamppb.New(time.Date(2026, 11, 22, 0, 0, 0, 0, time.UTC))
 }
 
 func TestFormatStatusText_ApproveGate_UpToDate(t *testing.T) {
 	res := StatusResult{HasProject: true, Sandbox: "x", State: "running",
-		ApproveState: &serviceapi.ApproveStateResponse{Diverged: false},
+		ApproveState: &hostv1.ApproveReviewResponse{Diverged: false},
 	}
 	out := FormatStatusText(res)
 	assert.Contains(t, out, "Approve gate: up to date.")
@@ -615,8 +607,8 @@ func TestFormatStatusText_ApproveGate_UpToDate(t *testing.T) {
 
 // TestFormatStatusText_ApproveGate_SilentWhenNil verifies the
 // approve-gate line is omitted entirely — not rendered as an error —
-// when ApproveState is nil and there was no error, matching the
-// silent-degrade contract for a daemon predating the approve gate.
+// when there is neither a verdict nor a failure: no review was asked
+// for.
 func TestFormatStatusText_ApproveGate_SilentWhenNil(t *testing.T) {
 	res := StatusResult{HasProject: true, Sandbox: "x", State: "running"}
 	out := FormatStatusText(res)
@@ -625,7 +617,7 @@ func TestFormatStatusText_ApproveGate_SilentWhenNil(t *testing.T) {
 
 func TestFormatStatusText_SoftnetDrift_PrintsMessage(t *testing.T) {
 	res := StatusResult{HasProject: true, Sandbox: "x", State: "running",
-		SoftnetDrift: &serviceapi.SoftnetDriftInfo{
+		SoftnetDrift: &wire.SoftnetDriftInfo{
 			LocalSHA: "aaaa", RemoteSHA: "bbbb",
 			Message: "softnet(sewtrue): subprocess is running an older contract (sha=bbbb, build=aaaa).\nRestart the VM to pick up the current code:\n    cd /workspace/sewtrue && devm stop && devm start",
 		},
@@ -669,10 +661,10 @@ func TestFormatDaemonStatus_MismatchColor(t *testing.T) {
 }
 
 func TestFormatStatusAllText_TableShape(t *testing.T) {
-	rows := []serviceapi.ProjectStatus{
-		{Name: "sewtrue", VMRunning: true, Proxy: serviceapi.ProxyHealth{Status: serviceapi.ProxyMissing}},
-		{Name: "everstone", VMRunning: true, Proxy: serviceapi.ProxyHealth{Status: serviceapi.ProxyOK}},
-		{Name: "ship5", VMRunning: false, Proxy: serviceapi.ProxyHealth{Status: serviceapi.ProxyMissing}},
+	rows := []wire.ProjectStatus{
+		{Name: "sewtrue", VMRunning: true, Proxy: wire.ProxyHealth{Status: wire.ProxyMissing}},
+		{Name: "everstone", VMRunning: true, Proxy: wire.ProxyHealth{Status: wire.ProxyOK}},
+		{Name: "ship5", VMRunning: false, Proxy: wire.ProxyHealth{Status: wire.ProxyMissing}},
 	}
 	UseColor = false
 	out := FormatStatusAllText(rows)
@@ -690,8 +682,8 @@ func TestFormatStatusAllText_TableShape(t *testing.T) {
 // An orphaned row (running devm VM without daemon state) renders as
 // ORPHANED with a recovery footer, and never claims a proxy verdict.
 func TestFormatStatusAllText_OrphanedRow(t *testing.T) {
-	rows := []serviceapi.ProjectStatus{
-		{Name: "tracked", VMRunning: true, Proxy: serviceapi.ProxyHealth{Status: serviceapi.ProxyOK}},
+	rows := []wire.ProjectStatus{
+		{Name: "tracked", VMRunning: true, Proxy: wire.ProxyHealth{Status: wire.ProxyOK}},
 		{Name: "lost", VMRunning: true, Orphaned: true},
 	}
 	UseColor = false
@@ -701,9 +693,34 @@ func TestFormatStatusAllText_OrphanedRow(t *testing.T) {
 	assert.Contains(t, out, "`devm stop`")
 }
 
+// A port clash reads DOWN in the table, with the held address and the
+// recovery in a footer note; reconcile does not fix it.
+func TestFormatStatusAllText_PortClashShowsDownWithReason(t *testing.T) {
+	rows := []wire.ProjectStatus{
+		{Name: "p", VMRunning: true, Proxy: wire.ProxyHealth{Status: wire.ProxyMissing,
+			PortClash: &wire.IronProxyPortClash{Listener: "HTTPS", Proto: "tcp", Addr: "127.0.0.1:4433"}}},
+	}
+	UseColor = false
+	out := FormatStatusAllText(rows)
+	assert.Regexp(t, `p\s+running\s+DOWN\s+—`, out)
+	assert.Contains(t, out, "project p's iron-proxy is DOWN — HTTPS listen 127.0.0.1:4433/tcp is in use by another process")
+	assert.Contains(t, out, "`devm stop && devm start`")
+}
+
+func TestFormatStatusJSON_IronProxyPortClash(t *testing.T) {
+	js := FormatStatusJSON(StatusResult{HasProject: true, Sandbox: "x", State: "running",
+		ProxyHealth: &wire.ProxyHealth{Status: wire.ProxyMissing,
+			PortClash: &wire.IronProxyPortClash{Listener: "DNS", Proto: "udp", Addr: "127.0.0.1:54321"}}})
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal([]byte(js), &parsed))
+	clash := parsed["project"].(map[string]any)["iron_proxy"].(map[string]any)["port_clash"].(map[string]any)
+	assert.Equal(t, "127.0.0.1:54321", clash["addr"])
+	assert.Equal(t, "udp", clash["proto"])
+}
+
 func TestFormatStatusAllText_StaleShowsReconcileRequired(t *testing.T) {
-	rows := []serviceapi.ProjectStatus{
-		{Name: "p", VMRunning: true, Proxy: serviceapi.ProxyHealth{Status: serviceapi.ProxyStale}},
+	rows := []wire.ProjectStatus{
+		{Name: "p", VMRunning: true, Proxy: wire.ProxyHealth{Status: wire.ProxyStale}},
 	}
 	UseColor = false
 	out := FormatStatusAllText(rows)
@@ -717,13 +734,13 @@ func TestFormatStatusAllText_StaleShowsReconcileRequired(t *testing.T) {
 // subsystems, and a project with healthy iron-proxy but a failed
 // rebind must not read as iron-proxy itself being broken.
 func TestFormatStatusAllText_StuckRebindShowsUnbound(t *testing.T) {
-	rows := []serviceapi.ProjectStatus{
+	rows := []wire.ProjectStatus{
 		{
 			Name:      "p",
 			VMRunning: true,
-			Proxy: serviceapi.ProxyHealth{
-				Status: serviceapi.ProxyOK,
-				Rebind: &serviceapi.RebindReport{State: serviceapi.RebindFailed, Attempts: 3, LastError: "boom"},
+			Proxy: wire.ProxyHealth{
+				Status: wire.ProxyOK,
+				Rebind: &wire.RebindReport{State: wire.RebindFailed, Attempts: 3, LastError: "boom"},
 			},
 		},
 	}
@@ -742,13 +759,13 @@ func TestFormatStatusAllText_StuckRebindShowsUnbound(t *testing.T) {
 // "required" under RECONCILE even when a rebind also failed, and the
 // column text is never clobbered with "UNBOUND".
 func TestFormatStatusAllText_IronProxyColumnUnaffectedByRebindState(t *testing.T) {
-	rows := []serviceapi.ProjectStatus{
+	rows := []wire.ProjectStatus{
 		{
 			Name:      "p",
 			VMRunning: true,
-			Proxy: serviceapi.ProxyHealth{
-				Status: serviceapi.ProxyMissing,
-				Rebind: &serviceapi.RebindReport{State: serviceapi.RebindFailed, Attempts: 2, LastError: "bind :80: address in use"},
+			Proxy: wire.ProxyHealth{
+				Status: wire.ProxyMissing,
+				Rebind: &wire.RebindReport{State: wire.RebindFailed, Attempts: 2, LastError: "bind :80: address in use"},
 			},
 		},
 	}
@@ -769,9 +786,9 @@ func TestFormatStatusAllText_Empty(t *testing.T) {
 }
 
 func TestFormatStatusAllText_Color(t *testing.T) {
-	rows := []serviceapi.ProjectStatus{
-		{Name: "ok-proj", VMRunning: true, Proxy: serviceapi.ProxyHealth{Status: serviceapi.ProxyOK}},
-		{Name: "bad-proj", VMRunning: true, Proxy: serviceapi.ProxyHealth{Status: serviceapi.ProxyMissing}},
+	rows := []wire.ProjectStatus{
+		{Name: "ok-proj", VMRunning: true, Proxy: wire.ProxyHealth{Status: wire.ProxyOK}},
+		{Name: "bad-proj", VMRunning: true, Proxy: wire.ProxyHealth{Status: wire.ProxyMissing}},
 	}
 	t.Run("plain_when_disabled", func(t *testing.T) {
 		UseColor = false
@@ -788,8 +805,8 @@ func TestFormatStatusAllText_Color(t *testing.T) {
 }
 
 func TestFormatStatusAllJSON(t *testing.T) {
-	rows := []serviceapi.ProjectStatus{
-		{Name: "p", VMRunning: true, Proxy: serviceapi.ProxyHealth{Status: serviceapi.ProxyOK}},
+	rows := []wire.ProjectStatus{
+		{Name: "p", VMRunning: true, Proxy: wire.ProxyHealth{Status: wire.ProxyOK}},
 	}
 	out := FormatStatusAllJSON(rows)
 	assert.Contains(t, out, `"name": "p"`)
@@ -797,48 +814,11 @@ func TestFormatStatusAllJSON(t *testing.T) {
 	assert.Contains(t, out, `"status": "ok"`)
 }
 
-func TestFormatChange_Template(t *testing.T) {
-	// Added template.
-	added := reconcile.Change{Kind: reconcile.KindTemplateChange, Service: "web", Detail: "/etc/nginx/nginx.conf", New: "installed"}
-	assert.Equal(t, "+ template: web → /etc/nginx/nginx.conf", formatChange(added))
-
-	// Changed template.
-	changed := reconcile.Change{Kind: reconcile.KindTemplateChange, Service: "web", Detail: "/etc/nginx/nginx.conf", Old: "previous", New: "updated"}
-	assert.Equal(t, "~ template: web → /etc/nginx/nginx.conf", formatChange(changed))
-
-	// Removed template.
-	removed := reconcile.Change{Kind: reconcile.KindTemplateChange, Service: "", Detail: "00-web-nginx.conf.sh", Old: "previous"}
-	assert.Equal(t, "- template: 00-web-nginx.conf.sh (sandbox file persists; recreate to wipe)", formatChange(removed))
-
-	// JSON mapping.
-	assert.Equal(t, "template_change", changeKindJSON(reconcile.KindTemplateChange))
-}
-
-func TestFormatChange_ServiceDirect(t *testing.T) {
-	turnedOn := reconcile.Change{Kind: reconcile.KindServiceDirectChange, Service: "db", Old: "false", New: "true"}
-	assert.Equal(t, "~ service direct: db: on", formatChange(turnedOn))
-
-	turnedOff := reconcile.Change{Kind: reconcile.KindServiceDirectChange, Service: "db", Old: "true", New: "false"}
-	assert.Equal(t, "~ service direct: db: off", formatChange(turnedOff))
-
-	assert.Equal(t, "service_direct_change", changeKindJSON(reconcile.KindServiceDirectChange))
-}
-
-func TestFormatChange_Package(t *testing.T) {
-	added := reconcile.Change{Kind: reconcile.KindPackageAdd, Key: "ripgrep", New: "ripgrep"}
-	assert.Equal(t, "+ package ripgrep", formatChange(added))
-	assert.Equal(t, "package_add", changeKindJSON(reconcile.KindPackageAdd))
-
-	removed := reconcile.Change{Kind: reconcile.KindPackageRemove, Key: "jq", Old: "jq"}
-	assert.Equal(t, "- package jq", formatChange(removed))
-	assert.Equal(t, "package_remove", changeKindJSON(reconcile.KindPackageRemove))
-}
-
 func TestFormatStatusText_UnboundRebindShowsRecovery(t *testing.T) {
-	ph := &serviceapi.ProxyHealth{
-		Status: serviceapi.ProxyOK,
-		Rebind: &serviceapi.RebindReport{
-			State:     serviceapi.RebindFailed,
+	ph := &wire.ProxyHealth{
+		Status: wire.ProxyOK,
+		Rebind: &wire.RebindReport{
+			State:     wire.RebindFailed,
 			Attempts:  3,
 			LastError: "bind :80 on 127.42.0.1: helper: connection refused",
 		},
@@ -858,9 +838,9 @@ func TestFormatStatusText_UnboundRebindShowsRecovery(t *testing.T) {
 }
 
 func TestFormatStatusText_HealthyRebindNoWarning(t *testing.T) {
-	ph := &serviceapi.ProxyHealth{
-		Status: serviceapi.ProxyOK,
-		Rebind: &serviceapi.RebindReport{State: serviceapi.RebindOK, Attempts: 1},
+	ph := &wire.ProxyHealth{
+		Status: wire.ProxyOK,
+		Rebind: &wire.RebindReport{State: wire.RebindOK, Attempts: 1},
 	}
 	r := StatusResult{
 		HasProject:   true,
@@ -875,335 +855,234 @@ func TestFormatStatusText_HealthyRebindNoWarning(t *testing.T) {
 	assert.NotContains(t, out, "Recovery:")
 }
 
-func TestFormatChange_KindMemoryChange(t *testing.T) {
-	ch := reconcile.Change{
-		Kind: reconcile.KindMemoryChange,
-		Old:  "(default)",
-		New:  "8G",
-	}
-	assert.Equal(t, "~ memory: (default) → 8G", formatChange(ch))
-}
-
-func TestFormatChange_KindCpuChange(t *testing.T) {
-	ch := reconcile.Change{
-		Kind: reconcile.KindCpuChange,
-		Old:  "6",
-		New:  "(default)",
-	}
-	assert.Equal(t, "~ cpu: 6 → (default)", formatChange(ch))
-}
-
-func TestFormatChange_KindRepoChange_Add(t *testing.T) {
-	ch := reconcile.Change{Kind: reconcile.KindRepoChange, Op: reconcile.OpAdd, Key: "main"}
-	assert.Equal(t, "+ repo main", formatChange(ch))
-}
-
-func TestFormatChange_KindRepoChange_Remove(t *testing.T) {
-	ch := reconcile.Change{Kind: reconcile.KindRepoChange, Op: reconcile.OpRemove, Key: "main"}
-	assert.Equal(t, "- repo main", formatChange(ch))
-}
-
-func TestFormatChange_KindRepoChange_URLMutate(t *testing.T) {
-	oldURL, newURL := "git@example.com:a/b.git", "git@example.com:a/c.git"
-	ch := reconcile.Change{
-		Kind: reconcile.KindRepoChange, Op: reconcile.OpMutate, Key: "main", Field: "URL",
-		OldValue: &oldURL, NewValue: &newURL,
-	}
-	assert.Equal(t, `~ repo main.URL: "git@example.com:a/b.git" → "git@example.com:a/c.git"`, formatChange(ch))
-}
-
-func TestFormatChange_KindRepoChange_URLMutate_TruncatesLongValue(t *testing.T) {
-	oldURL := strings.Repeat("x", 100)
-	newURL := "git@example.com:a/c.git"
-	ch := reconcile.Change{
-		Kind: reconcile.KindRepoChange, Op: reconcile.OpMutate, Key: "main", Field: "URL",
-		OldValue: &oldURL, NewValue: &newURL,
-	}
-	got := formatChange(ch)
-	assert.Contains(t, got, "…")
-	assert.NotContains(t, got, strings.Repeat("x", 100))
-}
-
-func TestFormatChange_KindRepoChange_LabelMutate(t *testing.T) {
-	newLabel := "main"
-	ch := reconcile.Change{
-		Kind: reconcile.KindRepoChange, Op: reconcile.OpMutate, Key: "main", Field: "Label",
-		OldValue: (*string)(nil), NewValue: &newLabel,
-	}
-	assert.Equal(t, `~ repo main.Label: (unset) → "main"`, formatChange(ch))
-}
-
-func TestFormatChange_KindVolumeChange_Add(t *testing.T) {
-	ch := reconcile.Change{Kind: reconcile.KindVolumeChange, Op: reconcile.OpAdd, Key: "claude", New: "/home/devm/.claude"}
-	assert.Equal(t, "+ volume claude at /home/devm/.claude", formatChange(ch))
-}
-
-func TestFormatChange_KindVolumeChange_Remove(t *testing.T) {
-	ch := reconcile.Change{Kind: reconcile.KindVolumeChange, Op: reconcile.OpRemove, Key: "old-name"}
-	assert.Equal(t, "- volume old-name", formatChange(ch))
-}
-
-func TestFormatChange_KindVolumeChange_LabelMutate(t *testing.T) {
-	oldLabel, newLabel := "old-label", "new-label"
-	ch := reconcile.Change{
-		Kind: reconcile.KindVolumeChange, Op: reconcile.OpMutate, Key: "claude", Field: "label",
-		OldValue: &oldLabel, NewValue: &newLabel,
-	}
-	assert.Equal(t, `~ volume claude.label: "old-label" → "new-label"`, formatChange(ch))
-}
-
-func TestFormatChange_KindCommandsChange(t *testing.T) {
-	added := reconcile.Change{Kind: reconcile.KindCommandsChange, Op: reconcile.OpAdd, Repo: "main", Key: "install"}
-	assert.Equal(t, "+ command main/install", formatChange(added))
-
-	removed := reconcile.Change{Kind: reconcile.KindCommandsChange, Op: reconcile.OpRemove, Repo: "main", Key: "install"}
-	assert.Equal(t, "- command main/install", formatChange(removed))
-
-	oldExec, newExec := "pnpm install", "pnpm install --frozen-lockfile"
-	execMutate := reconcile.Change{
-		Kind: reconcile.KindCommandsChange, Op: reconcile.OpMutate, Repo: "main", Key: "install", Field: "Exec",
-		OldValue: oldExec, NewValue: newExec,
-	}
-	assert.Equal(t, `~ command main/install.Exec: "pnpm install" → "pnpm install --frozen-lockfile"`, formatChange(execMutate))
-
-	newStartup := true
-	startupMutate := reconcile.Change{
-		Kind: reconcile.KindCommandsChange, Op: reconcile.OpMutate, Repo: "main", Key: "install", Field: "Startup",
-		OldValue: (*bool)(nil), NewValue: &newStartup,
-	}
-	assert.Equal(t, `~ command main/install.Startup: (unset) → "true"`, formatChange(startupMutate))
-
-	assert.Equal(t, "commands_change", changeKindJSON(reconcile.KindCommandsChange))
-}
-
-// TestFormatReconcileText_BundleRefreshRendersOneLine pins the
-// human-readable line the reconcile formatter emits for a
-// KindBundleRefresh entry: the synthetic bundle-drift change kind must
-// render as its own indented row alongside any other applied live
-// changes.
-func TestFormatReconcileText_BundleRefreshRendersOneLine(t *testing.T) {
-	out := FormatReconcileText(ReconcileResult{
-		Applied: []reconcile.Change{{Kind: reconcile.KindBundleRefresh}},
-	})
-	assert.Contains(t, out, "~ bundle: refreshed (daemon fingerprint updated)")
-}
-
-// TestFormatReconcileText_PathChangeRendersOneLine pins the
-// human-readable line for KindPathChange, which the formatter now
-// covers explicitly instead of falling through to "(unknown change)".
-func TestFormatReconcileText_PathChangeRendersOneLine(t *testing.T) {
-	out := FormatReconcileText(ReconcileResult{
-		Applied: []reconcile.Change{{Kind: reconcile.KindPathChange, Old: "/old", New: "/new"}},
-	})
-	assert.Contains(t, out, "~ path:")
-	assert.Contains(t, out, "/new")
-}
-
-// TestFormatReconcileText_NoChangesEmitsConvergedLine proves the
-// zero-change reconcile no longer renders as an empty string — the
-// user sees an explicit "converged" acknowledgement.
-func TestFormatReconcileText_NoChangesEmitsConvergedLine(t *testing.T) {
-	out := FormatReconcileText(ReconcileResult{})
-	assert.Contains(t, out, "Sandbox converged; no changes.")
-}
-
-// TestChangeKindJSON_HandlesBundleRefreshAndPathChange pins that
-// changeKindJSON maps the newer kinds explicitly rather than falling
-// through to "unknown" — otherwise `devm reconcile --json` would
-// silently regress on any reconcile whose changes include one of these.
-func TestChangeKindJSON_HandlesBundleRefreshAndPathChange(t *testing.T) {
-	assert.Equal(t, "bundle_refresh", changeKindJSON(reconcile.KindBundleRefresh))
-	assert.Equal(t, "path_change", changeKindJSON(reconcile.KindPathChange))
-}
-
-// TestFormatReconcileText_PendingRendersWillApplyOnNextStart pins the
-// stopped-VM UX: a bundle-refresh recorded on a stopped VM must appear
-// under "will apply on next `devm start`" instead of being silently
-// dropped into a spurious "converged" verdict.
-func TestFormatReconcileText_PendingRendersWillApplyOnNextStart(t *testing.T) {
-	out := FormatReconcileText(ReconcileResult{
-		SandboxState: "stopped",
-		Pending:      []reconcile.Change{{Kind: reconcile.KindBundleRefresh}},
-	})
-	assert.Contains(t, out, "1 change(s) will apply on next `devm start`:")
-	assert.Contains(t, out, "~ bundle: refreshed (daemon fingerprint updated)")
-	assert.NotContains(t, out, "Sandbox converged")
-}
-
-// TestFormatReconcileJSON_PendingSerialized proves the JSON output
-// carries the pending changes under a top-level "pending" array so a
-// JSON consumer can see the same drift the human formatter does.
-func TestFormatReconcileJSON_PendingSerialized(t *testing.T) {
-	out := FormatReconcileJSON(ReconcileResult{
-		Rendered:     true,
-		SandboxState: "stopped",
-		Pending:      []reconcile.Change{{Kind: reconcile.KindBundleRefresh}},
-	})
-	var parsed struct {
-		Pending []struct {
-			Kind string `json:"kind"`
-		} `json:"pending"`
-	}
-	require.NoError(t, json.Unmarshal([]byte(out), &parsed))
-	require.Len(t, parsed.Pending, 1)
-	assert.Equal(t, "bundle_refresh", parsed.Pending[0].Kind)
-}
-
-func TestFormatReconcileText_SoftnetDrift_PrintsWhenConverged(t *testing.T) {
-	out := FormatReconcileText(ReconcileResult{
-		SoftnetDrift: &serviceapi.SoftnetDriftInfo{Message: "softnet(sewtrue): drifted"}})
-	assert.Contains(t, out, "Sandbox converged; no changes.")
-	assert.Contains(t, out, "softnet(sewtrue): drifted")
-}
-
-func TestFormatReconcileText_SoftnetDrift_PrintsAfterChanges(t *testing.T) {
-	out := FormatReconcileText(ReconcileResult{
-		Applied:      []reconcile.Change{{Kind: reconcile.KindPortAdd, Service: "api", Key: "8080", New: "8080"}},
-		SoftnetDrift: &serviceapi.SoftnetDriftInfo{Message: "softnet(sewtrue): drifted"}})
-	assert.Contains(t, out, "Applied 1 live change")
-	assert.Contains(t, out, "softnet(sewtrue): drifted")
-}
-
-func TestFormatReconcileText_SoftnetDrift_SilentWhenNil(t *testing.T) {
-	assert.NotContains(t, FormatReconcileText(ReconcileResult{}), "softnet")
-}
-
-func TestFormatReconcileJSON_SoftnetDrift(t *testing.T) {
-	js := FormatReconcileJSON(ReconcileResult{
-		SoftnetDrift: &serviceapi.SoftnetDriftInfo{LocalSHA: "aaaa", RemoteSHA: "bbbb", Message: "m"}})
-	var parsed map[string]any
-	require.NoError(t, json.Unmarshal([]byte(js), &parsed))
-	d := parsed["softnet_drift"].(map[string]any)
-	assert.Equal(t, "aaaa", d["local_sha"])
-	assert.NotContains(t, FormatReconcileJSON(ReconcileResult{}), "softnet_drift")
-}
-
-// seedSnapshotIdent points $HOME at a temp dir and returns an identity
-// whose RuntimeDir() resolves under it, so snapshot primitives can
-// seed state the formatter will read back.
-func seedSnapshotIdent(t *testing.T) identity.Config {
-	t.Helper()
-	t.Setenv("HOME", t.TempDir())
-	return identity.Config{Name: "devm-test"}
-}
-
-func TestFormatSnapshotsStatus_EmptyDeclaration_OmitsSection(t *testing.T) {
-	ident := seedSnapshotIdent(t)
-	cfg := schema.Config{Project: schema.Project{Name: "p"}}
-	assert.Equal(t, "", FormatSnapshotsStatus(cfg, ident, "p"))
+func TestFormatSnapshotsStatus_NoEntries_OmitsSection(t *testing.T) {
+	assert.Equal(t, "", formatSnapshotsStatus(nil))
 }
 
 func TestFormatSnapshotsStatus_OneSuccessOneFail(t *testing.T) {
-	ident := seedSnapshotIdent(t)
-	cfg := schema.Config{
-		Project: schema.Project{Name: "p"},
-		Snapshots: schema.OrderedMap[schema.Snapshot]{
-			Entries: map[string]schema.Snapshot{"pg": {}, "redis": {}},
-			Order:   []string{"pg", "redis"},
-		},
-	}
-
-	pgDir := snapshot.EntryDir(ident, "p", "pg")
-	pgTS := "2026-11-16T0300-00"
-	require.NoError(t, snapshot.EnsureEntryDir(ident, "p", "pg"))
-	require.NoError(t, writeTouchFile(filepath.Join(pgDir, pgTS+".zst")))
-	require.NoError(t, snapshot.WriteMeta(pgDir, pgTS, snapshot.Meta{
-		TS: pgTS, HookName: "backup_pg", ArchiveName: "pg",
-		Source: snapshot.SourceCron, ExitCode: 0,
-		DurationMs: 2400, SizeBytes: 12 * 1024 * 1024,
-	}))
-	require.NoError(t, snapshot.UpdateLatest(pgDir, pgTS))
-
-	redisDir := snapshot.EntryDir(ident, "p", "redis")
-	redisTS := "2026-11-15T0300-00"
-	require.NoError(t, snapshot.EnsureEntryDir(ident, "p", "redis"))
-	require.NoError(t, writeTouchFile(filepath.Join(redisDir, redisTS+".zst")))
-	require.NoError(t, snapshot.WriteMeta(redisDir, redisTS, snapshot.Meta{
-		TS: redisTS, HookName: "backup_redis", ArchiveName: "redis",
-		Source: snapshot.SourceCron, ExitCode: 1,
-		DurationMs: 500, SizeBytes: 0,
-	}))
-	require.NoError(t, snapshot.UpdateLatest(redisDir, redisTS))
-
-	out := FormatSnapshotsStatus(cfg, ident, "p")
-	assert.Contains(t, out, "snapshots:")
-	// pg: success with duration + size suffix.
-	assert.Contains(t, out, "pg")
-	assert.Contains(t, out, "2026-11-16 03:00")
-	assert.Contains(t, out, "ok")
-	assert.Contains(t, out, "2.4s")
-	assert.Contains(t, out, "12.0 MiB")
-	// redis: failure with exit code; no duration/size suffix for a failed hook.
-	assert.Contains(t, out, "redis")
-	assert.Contains(t, out, "2026-11-15 03:00")
-	assert.Contains(t, out, "fail (exit 1)")
+	out := formatSnapshotsStatus([]*hostv1.SnapshotEntryStatus{
+		{Name: "pg", LatestTs: proto.String("2026-11-16T0300-00"), Meta: &hostv1.SnapshotMeta{DurationMs: 2400, SizeBytes: 12 << 20}, RecentFailures: proto.Int32(0)},
+		{Name: "redis", LatestTs: proto.String("2026-11-15T0300-00"), Meta: &hostv1.SnapshotMeta{ExitCode: 1, DurationMs: 500}, RecentFailures: proto.Int32(0)},
+	})
+	assert.Equal(t, "\nsnapshots:\n"+
+		"  pg    last: 2026-11-16 03:00  ok    (2.4s, 12.0 MiB)\n"+
+		"  redis last: 2026-11-15 03:00  fail (exit 1)\n", out)
 }
 
 func TestFormatSnapshotsStatus_NeverRun(t *testing.T) {
-	ident := seedSnapshotIdent(t)
-	cfg := schema.Config{
-		Project: schema.Project{Name: "p"},
-		Snapshots: schema.OrderedMap[schema.Snapshot]{
-			Entries: map[string]schema.Snapshot{"pg": {}},
-			Order:   []string{"pg"},
-		},
-	}
-	out := FormatSnapshotsStatus(cfg, ident, "p")
-	assert.Contains(t, out, "snapshots:")
-	assert.Contains(t, out, "pg")
-	assert.Contains(t, out, "last: <never>")
-	assert.NotContains(t, out, "recent failures")
+	out := formatSnapshotsStatus([]*hostv1.SnapshotEntryStatus{{Name: "pg"}})
+	assert.Equal(t, "\nsnapshots:\n  pg last: <never>\n", out)
 }
 
 func TestFormatSnapshotsStatus_RecentFailuresBadge(t *testing.T) {
-	ident := seedSnapshotIdent(t)
-	cfg := schema.Config{
-		Project: schema.Project{Name: "p"},
-		Snapshots: schema.OrderedMap[schema.Snapshot]{
-			Entries: map[string]schema.Snapshot{"pg": {}},
-			Order:   []string{"pg"},
-		},
-	}
-
-	pgDir := snapshot.EntryDir(ident, "p", "pg")
-	// A successful latest archive so the main line still renders — the
-	// failures ring is independent of the newest success.
-	pgTS := snapshot.NewTimestamp(time.Now().UTC())
-	require.NoError(t, snapshot.EnsureEntryDir(ident, "p", "pg"))
-	require.NoError(t, writeTouchFile(filepath.Join(pgDir, pgTS+".zst")))
-	require.NoError(t, snapshot.WriteMeta(pgDir, pgTS, snapshot.Meta{
-		TS: pgTS, ExitCode: 0, DurationMs: 100, SizeBytes: 42,
-	}))
-	require.NoError(t, snapshot.UpdateLatest(pgDir, pgTS))
-
-	now := time.Now().UTC()
-	for i := 0; i < 3; i++ {
-		ts := snapshot.NewTimestamp(now.Add(-time.Duration(i) * time.Hour))
-		line := `{"ts":"` + ts + `","source":"cron","exit_code":1,"reason":"boom"}`
-		require.NoError(t, snapshot.AppendFailure(pgDir, line))
-	}
-
-	out := FormatSnapshotsStatus(cfg, ident, "p")
-	assert.Contains(t, out, "⚠ 3 recent failures")
+	out := formatSnapshotsStatus([]*hostv1.SnapshotEntryStatus{
+		{Name: "pg", LatestTs: proto.String("2026-11-16T0300-00"), Meta: &hostv1.SnapshotMeta{DurationMs: 100, SizeBytes: 42}, RecentFailures: proto.Int32(3)},
+	})
+	assert.Contains(t, out, "  ⚠ 3 recent failures\n")
 }
 
-func TestFormatSnapshotsStatus_DeclarationOrderPreserved(t *testing.T) {
-	ident := seedSnapshotIdent(t)
-	cfg := schema.Config{
-		Project: schema.Project{Name: "p"},
-		Snapshots: schema.OrderedMap[schema.Snapshot]{
-			Entries: map[string]schema.Snapshot{"z": {}, "a": {}, "m": {}},
-			Order:   []string{"z", "a", "m"},
-		},
+// An entry the host could not read shows why on its own line; the
+// other entries still show.
+func TestFormatSnapshotsStatus_ReadErrors(t *testing.T) {
+	out := formatSnapshotsStatus([]*hostv1.SnapshotEntryStatus{
+		{Name: "a", Error: proto.String("readlink latest: denied")},
+		{Name: "b", LatestTs: proto.String("2026-11-14T0300-00"), MetaError: proto.String("unmarshal meta: bad")},
+		{Name: "c", LatestTs: proto.String("2026-11-13T0300-00"), Meta: &hostv1.SnapshotMeta{DurationMs: 150, SizeBytes: 900}, RecentFailuresError: proto.String("parse failures log line: bad")},
+	})
+	assert.Equal(t, "\nsnapshots:\n"+
+		"  a error: readlink latest: denied\n"+
+		"  b last: 2026-11-14 03:00  error: unmarshal meta: bad\n"+
+		"  c last: 2026-11-13 03:00  ok    (150ms, 900 B)  (recent-failures check failed: parse failures log line: bad)\n", out)
+}
+
+// The guest's process list, shown in status, cannot drive the terminal.
+func TestFormatStatusText_SessionsAreShownNotActedOn(t *testing.T) {
+	out := FormatStatusText(StatusResult{HasProject: true, Sandbox: "x", State: "running",
+		Sessions: []Session{{PID: 1, TTY: "pts/0", Comm: "evil\x1b[2J", User: "devm\x07"}},
+	})
+	assert.Contains(t, out, `evil\x1b[2J`)
+	assert.Contains(t, out, `devm\x07`)
+	assert.NotContains(t, out, "\x1b[2J")
+}
+
+// approvedState is an approve review whose approval has pending
+// (or nil) changes against the baseline.
+func approvedState(pending *hostv1.PendingChanges) *hostv1.ApproveReviewResponse {
+	return &hostv1.ApproveReviewResponse{ApprovedSince: approvedAt(), PendingChanges: pending}
+}
+
+// A running VM shows the approved changes it does not have yet, as the
+// daemon counted them from the approval and the baseline.
+func TestFormatStatusText_ApprovedButNotApplied(t *testing.T) {
+	out := FormatStatusText(StatusResult{HasProject: true, Sandbox: "x", State: "running",
+		ApproveState: approvedState(&hostv1.PendingChanges{Live: 2, Recreate: 1})})
+	assert.Contains(t, out, "Pending changes (approved, not yet applied): 2 live, 1 require recreate")
+	assert.Contains(t, out, "Run `devm reconcile` to apply.")
+
+	out = FormatStatusText(StatusResult{HasProject: true, Sandbox: "x", State: "running",
+		ApproveState: approvedState(&hostv1.PendingChanges{})})
+	assert.Contains(t, out, "In sync.")
+	assert.NotContains(t, out, "Pending changes")
+}
+
+// Changes that could not be counted say so, with the reason shown, not
+// acted on.
+func TestFormatStatusText_PendingNotCounted(t *testing.T) {
+	msg := "compute templates: template web/x: execute \"devm.sh\": map has no entry for key \x1b[2K"
+	state := approvedState(nil)
+	state.PendingError = &msg
+	out := FormatStatusText(StatusResult{HasProject: true, Sandbox: "x", State: "running", ApproveState: state})
+	assert.Contains(t, out, "Pending changes: could not be counted: ")
+	assert.Contains(t, out, `map has no entry for key \x1b[2K`)
+}
+
+// An approved devm.yaml that does not parse is flagged next to the
+// files that differ from the approval.
+func TestFormatStatusText_ApprovalThatDoesNotParse(t *testing.T) {
+	msg := "parse devm.yaml: yaml: line 2: did not find expected node content"
+	state := approvedState(nil)
+	state.Diverged = true
+	state.CurrentDevmSha, state.ApprovedDevmSha = "sha256:a", "sha256:b"
+	state.ApprovedConfigError = &msg
+	out := FormatStatusText(StatusResult{HasProject: true, Sandbox: "x", State: "running", ApproveState: state})
+	assert.Contains(t, out, "Approve gate: devm.yaml changed since the last approval")
+	assert.Contains(t, out, "the approved devm.yaml does not parse, so `devm start` and `devm reconcile` refuse it: "+msg)
+}
+
+// JSON carries the counts and the parse error.
+func TestFormatStatusJSON_PendingChangesAndApprovedConfigError(t *testing.T) {
+	msg := "parse devm.yaml: bad"
+	state := approvedState(&hostv1.PendingChanges{Live: 3, Recreate: 1})
+	state.ApprovedConfigError = &msg
+	js := FormatStatusJSON(StatusResult{HasProject: true, Sandbox: "x", State: "running", ApproveState: state})
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal([]byte(js), &parsed))
+	proj := parsed["project"].(map[string]any)
+	assert.Equal(t, map[string]any{"live": 3.0, "recreate": 1.0}, proj["pending_changes"])
+	assert.Equal(t, msg, proj["approve_state"].(map[string]any)["approved_config_error"])
+
+	js = FormatStatusJSON(StatusResult{HasProject: true, Sandbox: "x", State: "running"})
+	require.NoError(t, json.Unmarshal([]byte(js), &parsed))
+	proj = parsed["project"].(map[string]any)
+	assert.Contains(t, proj, "pending_changes")
+	assert.Nil(t, proj["pending_changes"], "null when not counted")
+}
+
+func TestFormatStatusTextLastStartFailed(t *testing.T) {
+	startedAt := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	finishedAt := startedAt.Add(time.Minute)
+	stage, errText := "provision", "apt-get exited 100"
+	restarted := "daemon restarted"
+	cases := []struct {
+		name string
+		ls   wire.LastStart
+		want string
+	}{
+		{"failed", wire.LastStart{State: "failed", Stage: &stage, Error: &errText, StartedAt: startedAt, FinishedAt: &finishedAt},
+			"last start: failed at provision: apt-get exited 100\n"},
+		{"recovered", wire.LastStart{State: "failed", Stage: &stage, Error: &restarted, StartedAt: startedAt, FinishedAt: &finishedAt},
+			"last start: failed at provision: daemon restarted\n"},
+		{"cancelled", wire.LastStart{State: "cancelled", Stage: &stage, StartedAt: startedAt, FinishedAt: &finishedAt},
+			"last start: cancelled\n"},
 	}
-	out := FormatSnapshotsStatus(cfg, ident, "p")
-	// Each name appears once on its own line; find them in rendered order.
-	zIdx := strings.Index(out, "  z ")
-	aIdx := strings.Index(out, "  a ")
-	mIdx := strings.Index(out, "  m ")
-	require.NotEqual(t, -1, zIdx)
-	require.NotEqual(t, -1, aIdx)
-	require.NotEqual(t, -1, mIdx)
-	assert.Less(t, zIdx, aIdx, "z appears before a (declaration order)")
-	assert.Less(t, aIdx, mIdx, "a appears before m (declaration order)")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ls := tc.ls
+			out := FormatStatusText(StatusResult{HasProject: true, Sandbox: "x", State: "stopped", LastStart: &ls})
+			assert.Contains(t, out, tc.want)
+			assert.NotContains(t, out, "start: running")
+		})
+	}
+
+	ok := wire.LastStart{State: "succeeded", StartedAt: startedAt, FinishedAt: &finishedAt}
+	out := FormatStatusText(StatusResult{HasProject: true, Sandbox: "x", State: "running", LastStart: &ok})
+	assert.NotContains(t, out, "start:")
+}
+
+func TestFormatStatusTextRunning(t *testing.T) {
+	startedAt := time.Date(2026, 12, 3, 10, 4, 5, 0, time.UTC)
+	stage := "provisioning"
+	ls := wire.LastStart{State: "running", Stage: &stage, StartedAt: startedAt}
+	out := FormatStatusText(StatusResult{HasProject: true, Sandbox: "x", State: "running", LastStart: &ls})
+	assert.Contains(t, out, "start: running: provisioning (since "+startedAt.Local().Format("15:04:05")+")\n")
+	assert.NotContains(t, out, "last start:")
+
+	// Between the record and the first step there is no step yet.
+	ls.Stage = nil
+	out = FormatStatusText(StatusResult{HasProject: true, Sandbox: "x", State: "running", LastStart: &ls})
+	assert.Contains(t, out, "start: running (since "+startedAt.Local().Format("15:04:05")+")\n")
+}
+
+func TestFormatStatusAllTextMarkers(t *testing.T) {
+	stage, errText := "provision", "apt-get exited 100"
+	rows := []wire.ProjectStatus{
+		{Name: "booting", VMRunning: true, Proxy: wire.ProxyHealth{Status: wire.ProxyOK},
+			LastStart: &wire.LastStart{State: "running"}},
+		{Name: "broke", VMRunning: false, Proxy: wire.ProxyHealth{Status: wire.ProxyMissing},
+			LastStart: &wire.LastStart{State: "failed", Stage: &stage, Error: &errText}},
+		{Name: "fine", VMRunning: true, Proxy: wire.ProxyHealth{Status: wire.ProxyOK},
+			LastStart: &wire.LastStart{State: "succeeded"}},
+		{Name: "halted", VMRunning: false, Proxy: wire.ProxyHealth{Status: wire.ProxyMissing},
+			LastStart: &wire.LastStart{State: "cancelled"}},
+	}
+	UseColor = false
+	out := FormatStatusAllText(rows)
+	assert.Regexp(t, `booting\s+running \(starting\)\s+ok\s+—`, out)
+	assert.Regexp(t, `broke\s+stopped \(start failed\)\s+—\s+—`, out)
+	assert.Regexp(t, `fine\s+running\s+ok`, out)
+	assert.Regexp(t, `halted\s+stopped\s+—`, out)
+	assert.Equal(t, 2, strings.Count(out, "("), "only the running and failed rows carry a marker")
+}
+
+// Single-project JSON carries last_start in the same shape as
+// /status/all, and omits it when no start was recorded.
+func TestFormatStatusJSON_LastStart(t *testing.T) {
+	stage, errText := "provision", "apt-get exited 100"
+	startedAt := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	finishedAt := startedAt.Add(time.Minute)
+	ls := wire.LastStart{State: "failed", Stage: &stage, Error: &errText, StartedAt: startedAt, FinishedAt: &finishedAt}
+	js := FormatStatusJSON(StatusResult{HasProject: true, Sandbox: "x", State: "stopped", LastStart: &ls})
+	var parsed map[string]map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal([]byte(js), &parsed))
+	assert.JSONEq(t,
+		`{"state":"failed","stage":"provision","error":"apt-get exited 100","started_at":"2026-12-03T10:00:00Z","finished_at":"2026-12-03T10:01:00Z"}`,
+		string(parsed["project"]["last_start"]))
+
+	js = FormatStatusJSON(StatusResult{HasProject: true, Sandbox: "x", State: "stopped"})
+	var none map[string]map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal([]byte(js), &none))
+	require.Contains(t, none, "project")
+	assert.NotContains(t, none["project"], "last_start")
+}
+
+// A start state the formatters don't know is shown, never dropped.
+func TestFormatStatusUnknownStartState(t *testing.T) {
+	ls := wire.LastStart{State: "paused"}
+	out := FormatStatusText(StatusResult{HasProject: true, Sandbox: "x", State: "stopped", LastStart: &ls})
+	assert.Contains(t, out, "last start: unknown start state paused\n")
+
+	UseColor = false
+	all := FormatStatusAllText([]wire.ProjectStatus{
+		{Name: "odd", Proxy: wire.ProxyHealth{Status: wire.ProxyMissing}, LastStart: &ls},
+	})
+	assert.Regexp(t, `odd\s+stopped \(unknown start state paused\)\s+—`, all)
+}
+
+// The snapshot outcomes are coloured exactly when UseColor is set.
+func TestFormatSnapshotsStatus_Colour(t *testing.T) {
+	t.Cleanup(func() { UseColor = false })
+	entries := []*hostv1.SnapshotEntryStatus{
+		{Name: "pg", LatestTs: proto.String("2026-11-16T0300-00"), Meta: &hostv1.SnapshotMeta{DurationMs: 100, SizeBytes: 42}, RecentFailures: proto.Int32(2)},
+		{Name: "redis", LatestTs: proto.String("2026-11-15T0300-00"), Meta: &hostv1.SnapshotMeta{ExitCode: 1}, RecentFailures: proto.Int32(0)},
+	}
+
+	UseColor = true
+	out := FormatStatusText(StatusResult{HasProject: true, Sandbox: "x", State: "running", Snapshots: entries})
+	assert.Contains(t, out, "\x1b[32mok  \x1b[0m  (100ms, 42 B)")
+	assert.Contains(t, out, "\x1b[31m⚠ 2 recent failures\x1b[0m")
+	assert.Contains(t, out, "\x1b[31mfail (exit 1)\x1b[0m")
+
+	UseColor = false
+	out = FormatStatusText(StatusResult{HasProject: true, Sandbox: "x", State: "running", Snapshots: entries})
+	assert.NotContains(t, out, "\x1b[")
 }

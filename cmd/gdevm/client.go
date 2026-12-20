@@ -6,18 +6,18 @@ import (
 	"time"
 )
 
-// clientURL returns the full URL for a gdevm serve endpoint path.
+// clientURL returns the full URL for a devm serve endpoint path.
 // Points at 127.0.0.1:8940 by default — the same loopback-reachable
-// address gdevm serve binds — and honors DEVM_GDEVM_SERVE_URL so
+// address devm serve binds — and honors DEVM_SERVE_URL so
 // tests can point at an httptest.NewServer URL.
 func clientURL(path string) string {
-	if base := os.Getenv("DEVM_GDEVM_SERVE_URL"); base != "" {
+	if base := os.Getenv("DEVM_SERVE_URL"); base != "" {
 		return base + path
 	}
 	return "http://127.0.0.1:8940" + path
 }
 
-// clientDo is the HTTP client gdevm run/stop/runs/logs use. No
+// clientDo is the HTTP client devm run/stop/runs/logs use. No
 // per-request timeout: /v1/run (attached) and /v1/logs?follow=
 // stream indefinitely, and the per-call context already handles
 // SIGINT cancellation. Short timeouts belong in the calling site

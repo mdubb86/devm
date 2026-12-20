@@ -11,25 +11,25 @@ import (
 	"time"
 )
 
-// runsMain implements `gdevm runs`. GETs /v1/runs from gdevm serve
+// runsMain implements `devm runs`. GETs /v1/runs from devm serve
 // and prints one row per run: NAME, PID, STARTED, MODE, STATUS. For
 // exited runs STATUS shows the exit code; for live runs it shows
 // "running". Returns 0 on success.
 func runsMain(args []string) int {
 	if len(args) > 0 {
-		fmt.Fprintln(os.Stderr, "usage: gdevm runs")
+		fmt.Fprintln(os.Stderr, "usage: devm runs")
 		return 2
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), shortClientTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, clientURL("/v1/runs"), nil)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "gdevm runs: build request: %v\n", err)
+		fmt.Fprintf(os.Stderr, "devm runs: build request: %v\n", err)
 		return 1
 	}
 	resp, err := clientDo(req)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "gdevm runs: %v\n", err)
+		fmt.Fprintf(os.Stderr, "devm runs: %v\n", err)
 		return 1
 	}
 	defer resp.Body.Close()
@@ -39,7 +39,7 @@ func runsMain(args []string) int {
 	}
 	var rows []runSummary
 	if err := json.NewDecoder(resp.Body).Decode(&rows); err != nil {
-		fmt.Fprintf(os.Stderr, "gdevm runs: parse response: %v\n", err)
+		fmt.Fprintf(os.Stderr, "devm runs: parse response: %v\n", err)
 		return 1
 	}
 	if len(rows) == 0 {

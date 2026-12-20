@@ -13,6 +13,7 @@ DESIGN NOTE — config on disk, not stdin:
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import os
 import socket
 import subprocess
@@ -23,6 +24,20 @@ from pathlib import Path
 from typing import Iterator
 
 import yaml
+
+
+# Every IPv4 and IPv6 range except loopback. Contract tests deny these as
+# upstreams so iron-proxy itself refuses any dial that would leave the Mac:
+# a test that accidentally depends on the internet fails instead of
+# silently reaching it. Lookups (e.g. of `.invalid` names) still go to the
+# system resolver, so DNS may leave the Mac; no TCP connection can.
+NON_LOOPBACK_CIDRS: tuple[str, ...] = tuple(
+    str(net)
+    for whole, loopback in (("0.0.0.0/0", "127.0.0.0/8"), ("::/0", "::1/128"))
+    for net in sorted(
+        ipaddress.ip_network(whole).address_exclude(ipaddress.ip_network(loopback))
+    )
+)
 
 
 def _free_port() -> int:
@@ -58,13 +73,6 @@ class IronProxyConfig:
     https_listen: str
     ca_cert_path: str
     ca_key_path: str
-    # CONNECT/SOCKS5 tunnel port. Iron-proxy's HTTP proxy CONNECT method
-    # is served by a SEPARATE accept loop on this port (internal/proxy/
-    # tunnel.go), NOT the http_listen handler. HTTP_PROXY-consuming
-    # clients that send `CONNECT host:443` must point at this port; the
-    # http_listen port returns 400 for CONNECT. Empty ⇒ tunnel handler
-    # not started (matches iron-proxy default).
-    tunnel_listen: str = ""
     # DNS is disabled by default in tests to avoid requiring port 53 or root.
     # When dns_enabled=True, dns_listen and dns_proxy_ip must be set.
     dns_enabled: bool = False
@@ -85,6 +93,11 @@ class IronProxyConfig:
     # for. Absent key ⇒ defaults to ["*"] (inject for any host); explicit
     # [] ⇒ no rules (never injects).
     secret_hosts: dict[str, list[str]] = field(default_factory=dict)
+    # Upstream IP ranges iron-proxy refuses to dial. The default keeps
+    # tests hermetic: only loopback backends are reachable.
+    upstream_deny_cidrs: list[str] = field(
+        default_factory=lambda: list(NON_LOOPBACK_CIDRS)
+    )
 
     def to_yaml_dict(self) -> dict:
         cfg: dict = {
@@ -92,18 +105,16 @@ class IronProxyConfig:
             "proxy": {
                 "http_listen": self.http_listen,
                 "https_listen": self.https_listen,
-                # Allow loopback upstream so the test can connect to
-                # 127.0.0.1 through the proxy in later tests. Override the
-                # default deny that blocks 127.0.0.0/8.
-                "upstream_deny_cidrs": [],
-                **({"tunnel_listen": self.tunnel_listen} if self.tunnel_listen else {}),
+                # Replaces iron-proxy's default deny list, which blocks
+                # 127.0.0.0/8 and so the loopback backends tests use.
+                "upstream_deny_cidrs": list(self.upstream_deny_cidrs),
             },
             "tls": {
                 "ca_cert": self.ca_cert_path,
                 "ca_key": self.ca_key_path,
             },
             # Metrics on a loopback ephemeral port. Matches production's
-            # 127.0.0.1:0 bind (see internal/serviceapi/ironproxy.go); mirrors
+            # 127.0.0.1:0 bind (see internal/host/ironproxy.go); mirrors
             # here so contract tests fail loud if the shape drifts. Ephemeral
             # avoids collision with a concurrent devm iron-proxy on :9090.
             "metrics": {"listen": "127.0.0.1:0"},
@@ -115,7 +126,7 @@ class IronProxyConfig:
         # The policy transform is always emitted — iron-proxy only runs
         # the egress check when a transform is present, so an omitted one
         # means allow-all. Either the built-in allowlist (empty domains
-        # included; mirrors internal/serviceapi/ironproxy.go's YAML()) or,
+        # included; mirrors internal/host/ironproxy.go's YAML()) or,
         # with grpc_target set, a grpc transform delegating the decision
         # to an external TransformService.
         if self.grpc_target:
@@ -139,7 +150,7 @@ class IronProxyConfig:
                         "proxy_value": token,
                         "match_headers": [],  # [] = all headers
                         # bool, not a list. match_path/match_body stay off
-                        # — see internal/serviceapi/ironproxy.go.
+                        # — see internal/host/ironproxy.go.
                         "match_query": True,
                     },
                     "rules": [{"host": h} for h in hosts],
@@ -179,7 +190,9 @@ def spawn(
     env: optional extra env vars merged into os.environ for the
          iron-proxy process. Use this to supply real secret values for
          the secrets transform (the YAML config only names the env var,
-         never the actual value).
+         never the actual value). HTTP_PROXY, HTTPS_PROXY and NO_PROXY
+         (any case) are dropped from os.environ first; pass them here to
+         set them.
     """
     cfg_dict = config.to_yaml_dict()
     cfg_yaml = yaml.dump(cfg_dict)
@@ -190,7 +203,14 @@ def spawn(
         f.write(cfg_yaml)
         cfg_path = f.name
 
-    proc_env = {**os.environ, **(env or {})}
+    # iron-proxy sends its own upstream dials through the proxy these name
+    # (env overrides its upstream_proxy config), so an ambient value would
+    # change where a test's traffic goes.
+    inherited = {
+        k: v for k, v in os.environ.items()
+        if k.upper() not in {"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"}
+    }
+    proc_env = {**inherited, **(env or {})}
 
     try:
         proc = subprocess.Popen(

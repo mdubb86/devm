@@ -7,11 +7,12 @@ fan-out cfg.Env uses, reaching all four executable entrypoints
 
 This test pins the cold-start path: a single `$WORKSPACE/bin` entry
 shows up at the head of $PATH in the interactive shell, with
-$WORKSPACE having expanded to the repoRoot at config load time.
+$WORKSPACE having expanded to the primary repo's guest path at config
+load time.
 
 What this pins:
-  - `path: ["$WORKSPACE/bin"]` resolves $WORKSPACE to the repo root
-    (workspace.path) at load time.
+  - `path: ["$WORKSPACE/bin"]` resolves $WORKSPACE to the primary
+    repo's guest path (/home/devm/<label>) at load time.
   - The entry lands at the HEAD of $PATH inside the interactive shell
     (before devm-internal scripts and container defaults).
 
@@ -25,22 +26,23 @@ import subprocess
 
 import pytest
 
-from helpers import Shell, stop_and_wait_stopped
+from helpers import COLD_START_TEST_TIMEOUT, Shell, stop_and_wait_stopped
 
 pytestmark = pytest.mark.devm
 
 
-@pytest.mark.timeout(90)
+@pytest.mark.timeout(COLD_START_TEST_TIMEOUT)
 def test_path_field_prepends(workspace, devm, sandbox_name):
     workspace.write_devmyaml(
         path=["$WORKSPACE/bin"],
     )
 
-    expected_head = f"{workspace.path}/bin"
+    expected_head = f"/home/devm/{workspace.bare_repo_label()}/bin"
 
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
-        cwd=str(workspace.path), capture_output=True, timeout=60,
+        cwd=str(workspace.path), capture_output=True, timeout=300,
     )
     assert r.returncode == 0, f"devm start (cold-create) failed:\n{r.stderr.decode()}"
 

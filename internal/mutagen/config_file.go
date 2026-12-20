@@ -13,7 +13,14 @@ type SessionConfig struct {
 	ScanMode  string // "accelerated"
 	VCSIgnore bool   // false — let ignore list drive .git handling
 	Ignores   []string
+	// SymlinkMode is mutagen's symlink.mode for the session ("ignore"
+	// to carry no symlinks); nil leaves mutagen's default.
+	SymlinkMode *string
 }
+
+// SymlinkModeIgnore is the symlink.mode under which a session carries
+// no symlinks between its endpoints.
+const SymlinkModeIgnore = "ignore"
 
 // ComposeConfig prepends DefaultIgnores to userIgnore, sets fixed sync/scan
 // modes, and returns a SessionConfig ready to write.
@@ -79,6 +86,10 @@ func renderYAML(cfg SessionConfig) string {
 	out += "  defaults:\n"
 	out += fmt.Sprintf("    mode: %s\n", cfg.SyncMode)
 	out += fmt.Sprintf("    scanMode: %s\n", cfg.ScanMode)
+	if cfg.SymlinkMode != nil {
+		out += "    symlink:\n"
+		out += fmt.Sprintf("      mode: %s\n", *cfg.SymlinkMode)
+	}
 	out += "    ignore:\n"
 	out += fmt.Sprintf("      vcs: %t\n", cfg.VCSIgnore)
 	out += "      paths:\n"

@@ -1,6 +1,6 @@
 """Load-time validation: devm.yaml references a function that doesn't exist in devm.sh.
 
-Pins the validation from Task 6: config.Load checks that every function
+Pins the validation in config.Parse, which checks that every function
 reference in devm.yaml resolves against Config.Functions (populated by
 scriptfile.Parse reading devm.sh + devm.me.sh).
 """
@@ -15,14 +15,16 @@ pytestmark = pytest.mark.devm
 @pytest.mark.timeout(120)
 def test_devm_yaml_references_undefined_function(workspace, devm):
     """devm.yaml declares repos.main.commands: [nope], but devm.sh doesn't
-    define nope(). devm start must fail at load with an error naming both
-    the field (repos.main.commands) and the missing function (nope).
+    define nope(). Once approved, devm start must fail at load with an
+    error naming both the field (repos.main.commands) and the missing
+    function (nope).
     """
     workspace.write_devmyaml(
         repos={"main": {"url": workspace.bare_repo_url(), "primary": True, "commands": ["nope"]}}
     )
     workspace.write_devm_sh("something-else() { true; }\n")
 
+    devm.approve()
     result = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path),

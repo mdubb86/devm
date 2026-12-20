@@ -15,14 +15,15 @@ import (
 	"time"
 
 	"github.com/mdubb86/devm/internal/identity"
+	"github.com/mdubb86/devm/internal/projectdir"
 )
 
 const (
-	dirName      = "approved-snapshot"
 	fileDevmYAML = "devm.yaml"
 	fileMeYAML   = "devm.me.yaml"
 	fileDevmSH   = "devm.sh"
 	fileMeSH     = "devm.me.sh"
+	fileOrigin   = "origin"
 	fileManifest = "manifest.json"
 	sourceUser   = "user"
 	sourceGuest  = "guest"
@@ -33,6 +34,9 @@ type Snapshot struct {
 	MeYAML   []byte
 	DevmSH   []byte
 	DevmMeSH []byte
+	// Origin is the project folder's git origin URL approved with the
+	// files (schema.ConfigFiles.Origin); nil when none was.
+	Origin   *string
 	Manifest Manifest
 }
 
@@ -48,7 +52,7 @@ type Store struct {
 func NewStore(cfg identity.Config) *Store { return &Store{cfg: cfg} }
 
 func (s *Store) dir(projectID string) string {
-	return filepath.Join(s.cfg.RuntimeDir(), projectID, dirName)
+	return filepath.Join(s.cfg.RuntimeDir(), projectID, projectdir.ApprovedSnapshot)
 }
 
 // Read returns the approved snapshot for projectID. ok=false means
@@ -92,14 +96,20 @@ func (s *Store) Read(projectID string) (Snapshot, bool, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return Snapshot{}, false, fmt.Errorf("approve: read devm.me.sh: %w", err)
 	}
-	return Snapshot{DevmYAML: devmBytes, MeYAML: meBytes, DevmSH: devmSHBytes, DevmMeSH: meSHBytes, Manifest: m}, true, nil
+	var origin *string
+	if b, err := os.ReadFile(filepath.Join(d, fileOrigin)); err == nil {
+		s := string(b)
+		origin = &s
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return Snapshot{}, false, fmt.Errorf("approve: read origin: %w", err)
+	}
+	return Snapshot{DevmYAML: devmBytes, MeYAML: meBytes, DevmSH: devmSHBytes, DevmMeSH: meSHBytes, Origin: origin, Manifest: m}, true, nil
 }
 
 // Write atomically advances the approved snapshot. Passing meYAML,
-// devmSH, or devmMeSH as nil means "not present on the Mac side" —
-// any prior stored copy is removed so a subsequent Read reflects that
-// absence.
-func (s *Store) Write(projectID string, devmYAML, meYAML, devmSH, devmMeSH []byte, source string) error {
+// devmSH, devmMeSH or origin as nil means "not present" — any prior
+// stored copy is removed so a subsequent Read reflects that absence.
+func (s *Store) Write(projectID string, devmYAML, meYAML, devmSH, devmMeSH []byte, origin *string, source string) error {
 	if projectID == "" {
 		return errors.New("approve: projectID must not be empty")
 	}
@@ -120,6 +130,13 @@ func (s *Store) Write(projectID string, devmYAML, meYAML, devmSH, devmMeSH []byt
 		return err
 	}
 	if err := writeOrRemove(filepath.Join(d, fileMeSH), devmMeSH); err != nil {
+		return err
+	}
+	var originBytes []byte
+	if origin != nil {
+		originBytes = []byte(*origin)
+	}
+	if err := writeOrRemove(filepath.Join(d, fileOrigin), originBytes); err != nil {
 		return err
 	}
 	m := Manifest{Timestamp: time.Now().UTC(), Source: source}

@@ -15,7 +15,7 @@ from playwright.sync_api import Page, sync_playwright
 def open_page(url: str, *, ignore_https_errors: bool = False) -> Iterator[Page]:
     """Open url in a fresh headless Chromium page, yield the Page.
 
-    ignore_https_errors defaults to False so devm's local CA trust
+    ignore_https_errors defaults to False so devm's browser CA trust
     is exercised — a test that turns it on has stopped proving the
     HTTPS path works.
     """

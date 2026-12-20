@@ -23,9 +23,9 @@ import (
 // trimmed off so the kept tail fits in trimTargetBytes. Newest
 // lines live at the bottom.
 const (
-	failuresFile      = "failures.log"
-	maxFailuresBytes  = 4096
-	trimTargetBytes   = 1024
+	failuresFile     = "failures.log"
+	maxFailuresBytes = 4096
+	trimTargetBytes  = 1024
 )
 
 // AppendFailure appends line to the failures ring. The line is

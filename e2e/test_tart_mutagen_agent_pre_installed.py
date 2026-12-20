@@ -9,6 +9,7 @@ pytestmark = pytest.mark.devm
 @pytest.mark.timeout(300)
 def test_mutagen_agent_pre_installed(devm, workspace):
     workspace.write_devmyaml()
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"], cwd=str(workspace.path),
         capture_output=True, timeout=180,

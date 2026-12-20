@@ -45,21 +45,16 @@ def test_dns_works_during_install_step(devm, workspace, sandbox_name):
         "}\n"
     )
 
-    try:
-        r = subprocess.run(
-            [devm.path, "start"],
-            cwd=str(workspace.path), capture_output=True, timeout=300,
-        )
-        assert r.returncode == 0, (
-            f"cold-start failed (rc={r.returncode}):\n"
-            f"stderr: {r.stderr.decode()}\n\n"
-            f"If the install step failed with NXDOMAIN, dnsmasq wasn't "
-            f"running yet when the install step ran — the v0.9.14 bug. "
-            f"Check image/provision-base.sh enables dnsmasq at boot and "
-            f"bakes the drop-in (dnsmasq-devm-test.conf)."
-        )
-    finally:
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
+    devm.approve()
+    r = subprocess.run(
+        [devm.path, "start"],
+        cwd=str(workspace.path), capture_output=True, timeout=300,
+    )
+    assert r.returncode == 0, (
+        f"cold-start failed (rc={r.returncode}):\n"
+        f"stderr: {r.stderr.decode()}\n\n"
+        f"If the install step failed with NXDOMAIN, dnsmasq wasn't "
+        f"running yet when the install step ran — the v0.9.14 bug. "
+        f"Check image/provision-base.sh enables dnsmasq at boot and "
+        f"bakes the drop-in (dnsmasq-devm-test.conf)."
+    )

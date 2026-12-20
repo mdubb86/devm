@@ -47,12 +47,14 @@ import subprocess
 
 import pytest
 
+from helpers import COLD_START_TEST_TIMEOUT
 from helpers.tart import TartSandbox
 
 pytestmark = pytest.mark.devm
 
 
-@pytest.mark.timeout(180)
+# Cold start, plus five single `tart exec` reads that take seconds in all.
+@pytest.mark.timeout(COLD_START_TEST_TIMEOUT)
 def test_after_workdir_user_render_and_take_effect(workspace, devm, sandbox_name):
     workspace.write_devmyaml(
         services={
@@ -95,6 +97,7 @@ def test_after_workdir_user_render_and_take_effect(workspace, devm, sandbox_name
         "}\n"
     )
 
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=300,

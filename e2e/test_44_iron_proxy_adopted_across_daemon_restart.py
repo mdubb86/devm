@@ -3,22 +3,22 @@
 Iron-proxy is intentionally setsid'd on spawn so it outlives daemon
 death — the running VM keeps egress enforcement even if the daemon
 crashes. On daemon startup, DiscoverIronProxies + Supervisor.Adopt
-re-attach to the still-running process so /vm/stop and /vm/status
-behave correctly post-restart instead of orphaning it.
+re-attach to the still-running process so the daemon's VM stop and
+/project/vm-status behave correctly post-restart instead of orphaning it.
 
 What this pins:
   - Cold-start spawns one iron-proxy whose config path encodes the
     project_id (`<runtime_dir>/iron-proxy/<slug>.yaml`).
   - `devm service restart` does NOT kill iron-proxy (same PID before
     and after).
-  - Both softnet listeners (`:81` pop, `:82`
-    propose/passthrough/refresh-bundle/recipes) are reachable from
+  - The guest-API listener (`:81`, serving /pop, /propose,
+    /passthrough, /refresh-bundle and /recipes) is reachable from
     inside the running guest after the daemon restart — proves the
-    adopt path re-binds them and re-pushes softnet's forward-targets
-    so guest-initiated flows survive a restart. Without this, every
-    gdevm command from the guest hits `connection refused` on the
-    stale ports the pre-restart daemon had bound.
-  - `gdevm propose` succeeds end-to-end from inside the guest after
+    adopt path re-binds it and re-pushes softnet's forward-targets so
+    guest-initiated flows survive a restart. Without this, every devm
+    command from the guest hits `connection refused` on the stale port
+    the pre-restart daemon had bound.
+  - `devm propose` succeeds end-to-end from inside the guest after
     the daemon restart — proves the adopt path rehydrates
     `cache.MacCwd` from the persisted StateSnapshot. Without this,
     every propose/passthrough/approve call returns 412 "project not
@@ -26,6 +26,10 @@ What this pins:
     stays empty across the restart otherwise. Strictly stronger than
     the /dev/tcp probe above (which only proves listeners are
     reachable, not that request handlers can serve their preconditions).
+  - A guest request made after the restart shows up in `devm logs
+    --source iron-proxy`: the adopted iron-proxy's output still reaches
+    its log store, which it writes through the setsid shim, not the
+    daemon.
   - The post-restart daemon can `teardown` cleanly — the adopted
     process is stopped, not orphaned.
 
@@ -37,10 +41,15 @@ What it doesn't cover (tested elsewhere):
 """
 from __future__ import annotations
 
+import json
 import subprocess
 import time
+from datetime import datetime, timezone
 
 import pytest
+
+from helpers.daemon_log import proxy_records
+from helpers.wait import wait_until
 
 pytestmark = pytest.mark.devm
 
@@ -60,7 +69,7 @@ def _iron_proxy_pid_for(project_id: str) -> int | None:
 
 @pytest.mark.timeout(420)
 @pytest.mark.slow
-def test_iron_proxy_survives_daemon_restart(devm, workspace, sandbox_name, devm_installed):
+def test_iron_proxy_survives_daemon_restart(devm, workspace, sandbox_name):
     workspace.write_devmyaml(
         no_repo=True,
         services={"sleep": {"exec": ["/bin/sleep", "infinity"], "restart": "always"}},
@@ -74,104 +83,115 @@ def test_iron_proxy_survives_daemon_restart(devm, workspace, sandbox_name, devm_
         "}\n"
     )
 
+    # Cold-start: spawns iron-proxy as part of the start.
+    devm.approve()
+    r = subprocess.run(
+        [devm.path, "start"],
+        cwd=str(workspace.path), capture_output=True, timeout=300,
+    )
+    assert r.returncode == 0, f"cold-start failed:\n{r.stderr.decode()}"
+
+    pid_before = _iron_proxy_pid_for(workspace.slug)
+    assert pid_before is not None, \
+        f"iron-proxy should be running for project {workspace.slug!r} after cold-start"
+
+    # Restart the daemon. `service restart` shells out to sudo
+    # internally for the launchctl kickstart; the sudo_capable
+    # fixture has already verified the env can prompt.
+    r = subprocess.run(
+        [devm.path, "service", "restart"],
+        capture_output=True, timeout=60,
+    )
+    assert r.returncode == 0, f"service restart failed:\n{r.stderr.decode()}"
+    restarted = datetime.now(timezone.utc)
+
+    # `service restart` returns once the new daemon answers /health,
+    # which it does only after its adoption pass.
+
+    pid_after = _iron_proxy_pid_for(workspace.slug)
+    assert pid_after == pid_before, (
+        f"iron-proxy PID changed across daemon restart: "
+        f"before={pid_before} after={pid_after} — adoption failed"
+    )
+
+    # Softnet-listener rebind on adopt. The softnet child process
+    # survived the daemon restart and still holds its last
+    # forward-target push from the OLD daemon — the port it forwards
+    # :81 to is the OLD daemon's guest-API listener, now dead. The
+    # adopt path (internal/host/host_adopt.go) must re-bind a fresh
+    # listener AND re-push softnet's forward map, or every devm-initiated
+    # call from the guest hits connection refused.
+    probe = subprocess.run(
+        [devm.path, "exec", "bash", "-c", "exec 3<>/dev/tcp/192.168.127.1/81"],
+        cwd=str(workspace.path), capture_output=True, timeout=15,
+    )
+    assert probe.returncode == 0, (
+        f"softnet :81 (guest API) unreachable from guest after daemon restart:\n"
+        f"{probe.stderr.decode()}\n"
+        "The adopt path in internal/host/host_adopt.go must re-bind "
+        "the guest-API listener and re-push softnet's forward-target map."
+    )
+
+    # Cache-state rehydrate. `devm propose` hits /propose on the
+    # softnet :81 forward, whose handler reads cache.ProjectRow.MacCwd
+    # and rejects with 412 "project not started" if empty. MacCwd is
+    # stamped once at the start and no watchdog check reconciles it,
+    # so a fresh-daemon cache keeps it empty across a restart unless
+    # rehydrateCacheFromStateSnapshots restores it from the persisted
+    # StateSnapshot. This is a strict superset of the /dev/tcp probe:
+    # the probe proves the port is reachable, this proves the handler
+    # can serve real requests with correct state.
+    propose = subprocess.run(
+        [devm.path, "exec", "devm", "propose", "--reason", "post-restart adopt smoke"],
+        cwd=str(workspace.path), capture_output=True, timeout=30,
+    )
+    assert propose.returncode == 0, (
+        f"devm propose failed after daemon restart (rc={propose.returncode}):\n"
+        f"stdout: {propose.stdout.decode()!r}\n"
+        f"stderr: {propose.stderr.decode()!r}\n"
+        "The adopt path must rehydrate cache.MacCwd from the persisted "
+        "StateSnapshot — otherwise every guest-initiated propose / "
+        "passthrough / approve call returns 412 until the user runs "
+        "`devm start` again."
+    )
+
+    # The adopted iron-proxy's audit lines keep reaching its log store.
+    # The request's outcome is not what this pins, only that iron-proxy
+    # saw it; the entry is written as the response completes, so it may
+    # land just after curl returns.
+    curl = subprocess.run(
+        [devm.path, "exec", "--", "curl", "-s", "-o", "/dev/null", "--max-time", "15",
+         "https://httpbin.org/get"],
+        cwd=str(workspace.path), capture_output=True, timeout=30,
+    )
+    entries: list[dict] = []
+
+    def audited() -> bool:
+        entries[:] = proxy_records(devm.path, workspace.vm_name, restarted)
+        return any((e.get("audit") or {}).get("host") == "httpbin.org" for e in entries)
+
     try:
-        # Cold-start: spawns iron-proxy as part of /vm/start.
-        r = subprocess.run(
-            [devm.path, "start"],
-            cwd=str(workspace.path), capture_output=True, timeout=300,
-        )
-        assert r.returncode == 0, f"cold-start failed:\n{r.stderr.decode()}"
+        wait_until(audited, "an iron-proxy audit entry for httpbin.org after the restart",
+                   timeout=15, interval=0.5)
+    except AssertionError as e:
+        raise AssertionError(
+            f"{e}\ncurl rc={curl.returncode} stderr={curl.stderr.decode()!r}\n"
+            "iron-proxy entries since the restart:\n"
+            + "\n".join(json.dumps(x) for x in entries[-30:])
+        ) from e
 
-        pid_before = _iron_proxy_pid_for(workspace.slug)
-        assert pid_before is not None, \
-            f"iron-proxy should be running for project {workspace.slug!r} after cold-start"
+    # Adopted process can be stopped via the regular teardown path.
+    r = subprocess.run(
+        [devm.path, "teardown", "--yes"],
+        cwd=str(workspace.path), capture_output=True, timeout=120,
+    )
+    assert r.returncode == 0, f"teardown after restart failed:\n{r.stderr.decode()}"
 
-        # Restart the daemon. `service restart` shells out to sudo
-        # internally for the launchctl kickstart; the sudo_capable
-        # fixture has already verified the env can prompt.
-        r = subprocess.run(
-            [devm.path, "service", "restart"],
-            capture_output=True, timeout=60,
-        )
-        assert r.returncode == 0, f"service restart failed:\n{r.stderr.decode()}"
-
-        # Give the new daemon a moment to run DiscoverIronProxies + Adopt.
-        # The daemon waits 5s for /health on its end before declaring
-        # restart successful (see service.go: 'service did not become
-        # healthy within 5s'), so by the time restart returned the
-        # daemon was already serving. A short settle covers any race
-        # between /health responding and the adoption loop finishing.
-        time.sleep(2)
-
-        pid_after = _iron_proxy_pid_for(workspace.slug)
-        assert pid_after == pid_before, (
-            f"iron-proxy PID changed across daemon restart: "
-            f"before={pid_before} after={pid_after} — adoption failed"
-        )
-
-        # Softnet-listener rebind on adopt. The softnet child process
-        # survived the daemon restart and still holds its last
-        # forward-target push from the OLD daemon — the ports it
-        # forwards :81/:82 to are the OLD daemon's popLn/proposeLn
-        # ports, which are now dead. The adopt path in runner.go must
-        # re-bind fresh listeners AND re-push softnet's forward map,
-        # or every gdevm-initiated call from the guest hits connection
-        # refused. Test /dev/tcp against both ports so the regression
-        # is caught for the pop AND propose surfaces (which serve
-        # /pop, /propose, /passthrough, /refresh-bundle, /recipes/*).
-        for port, name in [(81, "pop"), (82, "propose/passthrough/recipes")]:
-            probe = subprocess.run(
-                [devm.path, "exec", "bash", "-c", f"exec 3<>/dev/tcp/192.168.127.1/{port}"],
-                cwd=str(workspace.path), capture_output=True, timeout=15,
-            )
-            assert probe.returncode == 0, (
-                f"softnet :{port} ({name}) unreachable from guest after daemon restart:\n"
-                f"{probe.stderr.decode()}\n"
-                "The adopt path in internal/serviceapi/runner.go must re-bind "
-                "pop + propose listeners and re-push softnet's forward-target map."
-            )
-
-        # Cache-state rehydrate. `gdevm propose` hits /propose on the
-        # softnet :82 forward, whose handler reads cache.ProjectRow.MacCwd
-        # and rejects with 412 "project not started" if empty. MacCwd is
-        # stamped once at /vm/start and no watchdog check reconciles it,
-        # so a fresh-daemon cache keeps it empty across a restart unless
-        # rehydrateCacheFromStateSnapshots restores it from the persisted
-        # StateSnapshot. This is a strict superset of the /dev/tcp probe:
-        # the probe proves the port is reachable, this proves the handler
-        # can serve real requests with correct state.
-        propose = subprocess.run(
-            [devm.path, "exec", "gdevm", "propose", "--reason", "post-restart adopt smoke"],
-            cwd=str(workspace.path), capture_output=True, timeout=30,
-        )
-        assert propose.returncode == 0, (
-            f"gdevm propose failed after daemon restart (rc={propose.returncode}):\n"
-            f"stdout: {propose.stdout.decode()!r}\n"
-            f"stderr: {propose.stderr.decode()!r}\n"
-            "The adopt path must rehydrate cache.MacCwd from the persisted "
-            "StateSnapshot — otherwise every guest-initiated propose / "
-            "passthrough / approve call returns 412 until the user runs "
-            "`devm start` again."
-        )
-
-        # Adopted process can be stopped via the regular teardown path.
-        r = subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=120,
-        )
-        assert r.returncode == 0, f"teardown after restart failed:\n{r.stderr.decode()}"
-
-        # And iron-proxy is actually gone (SIGTERM delivered, process exited).
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            if _iron_proxy_pid_for(workspace.slug) is None:
-                break
-            time.sleep(0.2)
-        assert _iron_proxy_pid_for(workspace.slug) is None, \
-            "iron-proxy still running after teardown of adopted process"
-    finally:
-        # Best-effort cleanup if the test bailed early.
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
+    # And iron-proxy is actually gone (SIGTERM delivered, process exited).
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if _iron_proxy_pid_for(workspace.slug) is None:
+            break
+        time.sleep(0.2)
+    assert _iron_proxy_pid_for(workspace.slug) is None, \
+        "iron-proxy still running after teardown of adopted process"

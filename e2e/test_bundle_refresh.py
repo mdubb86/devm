@@ -7,7 +7,7 @@ Single VM, sequence:
   3. Mutate the on-disk snapshot to a synthetic old fingerprint;
      devm reconcile: refreshes; output includes bundle refresh line;
      snapshot fingerprint updated to current.
-  4. Mutate stale again; gdevm upgrade: refreshes; summary body
+  4. Mutate stale again; devm upgrade: refreshes; summary body
      printed; snapshot updated.
   5. Mutate stale a third time; kickstart the daemon; wait for
      health true; snapshot updated without user action
@@ -22,8 +22,10 @@ from pathlib import Path
 
 import pytest
 
+from helpers.slot import LAUNCHD_TARGET_DAEMON
 from helpers.workspace import Workspace
 from helpers.devm import Devm
+from helpers.pool import state_file_path
 
 # `install` marker gates this test to `just e2e-install` because step 5
 # calls `sudo -n launchctl kickstart`; conftest.py's auto-detector only
@@ -31,9 +33,8 @@ from helpers.devm import Devm
 # explicit marker is required here.
 pytestmark = [pytest.mark.devm, pytest.mark.install]
 
-
-def _snapshot_path(runtime_dir: Path, project: str) -> Path:
-    return runtime_dir / "state" / f"{project}.json"
+# Its steps' timeouts summed plus 60 s, so a slow step fails with its own message first.
+BUNDLE_REFRESH_TEST_TIMEOUT = 30 + 180 + 10 + 60 + 120 + 60 + 15 + 90 + 60
 
 
 def _read_snapshot(path: Path) -> dict:
@@ -41,7 +42,7 @@ def _read_snapshot(path: Path) -> dict:
 
 
 def _write_snapshot(path: Path, data: dict) -> None:
-    """Atomic write to match internal/serviceapi/state.go's WriteStateSnapshot
+    """Atomic write to match internal/host/state.go's WriteStateSnapshot
     pattern — the daemon watchdog reads this file every 60s from a background
     goroutine, so torn writes would surface as a load failure."""
     fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent))
@@ -66,7 +67,8 @@ def _current_daemon_fingerprint(devm_path: str, cwd: str) -> str:
     return json.loads(r.stdout)["daemon"]["fingerprint"]
 
 
-def test_bundle_refresh_via_reconcile_gdevm_upgrade_and_startup(
+@pytest.mark.timeout(BUNDLE_REFRESH_TEST_TIMEOUT)
+def test_bundle_refresh_via_reconcile_guest_devm_upgrade_and_startup(
     workspace: Workspace, devm: Devm
 ) -> None:
     workspace.write_devmyaml()
@@ -78,8 +80,7 @@ def test_bundle_refresh_via_reconcile_gdevm_upgrade_and_startup(
     assert r.returncode == 0, f"devm start failed:\n{r.stderr.decode()}"
 
     project = workspace.vm_name
-    runtime_dir = Path(os.path.expanduser("~/Library/Application Support/devm-e2e"))
-    snap = _snapshot_path(runtime_dir, project)
+    snap = state_file_path(project)
     current = _current_daemon_fingerprint(devm.path, str(workspace.path))
 
     # 1. Post-cold-start seed.
@@ -114,14 +115,14 @@ def test_bundle_refresh_via_reconcile_gdevm_upgrade_and_startup(
     stored = _read_snapshot(snap)
     assert stored["bundle_fingerprint"] == current
 
-    # 4. Force stale, run gdevm upgrade from inside the guest.
+    # 4. Force stale, run devm upgrade from inside the guest.
     stored["bundle_fingerprint"] = "synthetic-old-fp-2"
     _write_snapshot(snap, stored)
     r = subprocess.run(
-        [devm.path, "exec", "gdevm", "upgrade"],
+        [devm.path, "exec", "devm", "upgrade"],
         cwd=str(workspace.path), capture_output=True, timeout=60,
     )
-    assert r.returncode == 0, f"gdevm upgrade: {r.stderr.decode()}"
+    assert r.returncode == 0, f"devm upgrade: {r.stderr.decode()}"
     combined = (r.stdout + r.stderr).decode()
     assert "bundle refreshed" in combined
     stored = _read_snapshot(snap)
@@ -131,15 +132,17 @@ def test_bundle_refresh_via_reconcile_gdevm_upgrade_and_startup(
     stored["bundle_fingerprint"] = "synthetic-old-fp-3"
     _write_snapshot(snap, stored)
     subprocess.run(
-        ["sudo", "-n", "launchctl", "kickstart", "-k", "system/com.devm.e2e.service"],
+        ["sudo", "-n", "launchctl", "kickstart", "-k", LAUNCHD_TARGET_DAEMON],
         check=True, timeout=15,
     )
     # Poll the snapshot fingerprint directly rather than status --json:
     # `kickstart -k` is asynchronous, and status probes can succeed against
     # the OLD daemon before it fully dies, leading to a false-early break.
-    # The catchup sweep (internal/serviceapi/runner.go:404) is the sole
-    # writer of this file during daemon startup, so watching for the flip
-    # is the only signal that survives the async restart.
+    # The catchup sweep (the bundle drift catchup actor in internal/host/host_runner.go,
+    # which calls `BundleDriftCatchup`) runs alongside serving after the
+    # restart; nothing else touches this project meanwhile, so the flip is
+    # its work, and watching for it is the only signal that survives the
+    # async restart.
     deadline = time.time() + 90
     last_seen = None
     while time.time() < deadline:

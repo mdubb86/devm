@@ -12,7 +12,7 @@ What this pins:
   - Both pty bashes live inside one sandbox simultaneously (>=2
     pts/N bash processes visible via tart exec into the VM).
   - After both shells exit, the sandbox stays running (anchor-alive)
-    until `devm stop --yes` brings it to 'stopped'.
+    until `devm stop` brings it to 'stopped'.
 
 What it doesn't cover (tested elsewhere):
   - Concurrent reconcile from two shells (not yet pinned -- gap candidate).
@@ -22,12 +22,12 @@ import time
 
 import pytest
 
-from helpers import Shell
+from helpers import COLD_START_TEST_TIMEOUT, Shell
 
 pytestmark = pytest.mark.devm
 
 
-@pytest.mark.timeout(90)
+@pytest.mark.timeout(COLD_START_TEST_TIMEOUT)
 def test_concurrent_shells_share_sandbox(workspace, devm, tart_sandbox):
     with Shell(devm, cwd=str(workspace.path)) as first:
         first.expect_prompt(timeout=60)
@@ -46,7 +46,7 @@ def test_concurrent_shells_share_sandbox(workspace, devm, tart_sandbox):
         first.exit(timeout=30)
 
     # Anchor-alive: explicitly stop after both shells exit.
-    devm.stop(yes=True)
+    devm.stop()
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         if tart_sandbox.state() == "stopped":

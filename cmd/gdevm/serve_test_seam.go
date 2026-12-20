@@ -16,7 +16,7 @@ var (
 // setServeAddrForTest records the actual bound address once the
 // listener starts. It's harmless in production (any caller could read
 // the current bound addr) but only tests care, since
-// DEVM_GDEVM_SERVE_ADDR=127.0.0.1:0 picks an ephemeral port whose
+// DEVM_SERVE_ADDR=127.0.0.1:0 picks an ephemeral port whose
 // number isn't known until net.Listen returns.
 func setServeAddrForTest(addr string) {
 	servedAddrMu.Lock()
@@ -42,3 +42,20 @@ func readServeAddrForTest() string {
 // OS-default disposition and kills the process outright rather than
 // being caught. Always nil outside tests.
 var addrPublishedHookForTest func()
+
+// runEventHookForTest, when non-nil, is called at named points of a
+// run: "started" (bash, its forwarder and reaper are running),
+// "forward" and "forwarded" (before and after a read of its output is
+// passed on), "output-ended" (the forwarder read the output's end),
+// "reaped" (bash reaped), "catching-up" (the reaper passes on the
+// output bash left), "exit-seen" (an attached stream saw bash exit),
+// "catch-up-frame" (it wrote an output frame queued before that) and
+// "exit-frame" (it wrote the exit frame). A test blocks in it to force
+// an order between them. Always nil outside tests.
+var runEventHookForTest func(event string)
+
+func runEventForTest(event string) {
+	if h := runEventHookForTest; h != nil {
+		h(event)
+	}
+}

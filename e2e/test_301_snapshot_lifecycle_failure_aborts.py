@@ -41,6 +41,7 @@ def test_lifecycle_failure_aborts_stop(workspace, devm, sandbox_name):
 
     sandbox = TartSandbox(name=sandbox_name)
 
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=600,

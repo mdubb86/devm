@@ -32,7 +32,7 @@ snapshots:
     on_teardown: true
 
 cron:
-  sync-gdevm-docs: "0 * * * *"   # refresh the guest briefing hourly
+  sync-devm-docs: "0 * * * *"   # refresh the guest briefing hourly
 
 network:
   allow:
@@ -54,7 +54,7 @@ network:
 # there is no archive yet; restore exits 0 and the installer below
 # creates the directory from scratch.
 install() {
-  gdevm snapshot restore claude
+  devm snapshot restore claude
   ln -sf /home/devm/.claude/.claude.json /home/devm/.claude.json
   curl -fsSL https://claude.ai/install.sh | bash
   sudo install -m 755 /home/devm/.local/bin/claude /usr/local/bin/claude
@@ -80,19 +80,19 @@ link-claude-config() {
 # Runs at boot and hourly (cron:), so a snapshot restore never leaves a
 # stale copy; the import line makes every Claude session in the guest
 # load it.
-sync-gdevm-docs() {
+sync-devm-docs() {
   mkdir -p /home/devm/.claude
-  gdevm recipes asset get tool/ai/claude gdevm.md > /home/devm/.claude/gdevm.md.tmp
-  mv /home/devm/.claude/gdevm.md.tmp /home/devm/.claude/gdevm.md
-  grep -qxF '@~/.claude/gdevm.md' /home/devm/.claude/CLAUDE.md 2>/dev/null \
-    || printf '\n@~/.claude/gdevm.md\n' >> /home/devm/.claude/CLAUDE.md
+  devm recipes asset get tool/ai/claude devm-guest.md > /home/devm/.claude/devm-guest.md.tmp
+  mv /home/devm/.claude/devm-guest.md.tmp /home/devm/.claude/devm-guest.md
+  grep -qxF '@~/.claude/devm-guest.md' /home/devm/.claude/CLAUDE.md 2>/dev/null \
+    || printf '\n@~/.claude/devm-guest.md\n' >> /home/devm/.claude/CLAUDE.md
 }
 
 startup() {
   # Re-link every boot: $HOME is fresh after teardown but the symlink
   # target inside the volume persists.
   link-claude-config
-  sync-gdevm-docs
+  sync-devm-docs
 }
 ```
 
@@ -137,8 +137,8 @@ startup() {
   marketplaces from other owners need their own `/<owner>/*` entry.
 - If you also need Node for other reasons, install Node via the Node
   recipe — Claude Code's native installer doesn't depend on it.
-- **Guest briefing.** `gdevm.md` covers the guest, config proposals,
-  egress, and `gdevm`. Only the import line is added to
+- **Guest briefing.** `devm-guest.md` covers the guest, config proposals,
+  egress, and `devm`. Only the import line is added to
   `~/.claude/CLAUDE.md`; the rest of that file is yours.
 
 ## Setup
@@ -152,6 +152,6 @@ grep -qxF CLAUDE.local.md .gitignore 2>/dev/null || echo CLAUDE.local.md >> .git
 devm recipes asset get tool/ai/claude claude-local-mac.md >> CLAUDE.local.md
 ```
 
-The guest side needs no setup; `sync-gdevm-docs` above handles it.
+The guest side needs no setup; `sync-devm-docs` above handles it.
 
 Upstream network docs: <https://code.claude.com/docs/en/network-config.md>

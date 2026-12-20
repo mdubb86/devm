@@ -3,6 +3,8 @@ package render
 import (
 	"fmt"
 	"strings"
+
+	"github.com/mdubb86/devm/internal/shellquote"
 )
 
 // AptConvergeScript returns the bash body that converges the guest's
@@ -41,7 +43,7 @@ func AptConvergeScript(adds, removes []string) string {
 func joinQuoted(pkgs []string) string {
 	quoted := make([]string, len(pkgs))
 	for i, pkg := range pkgs {
-		quoted[i] = shellSingleQuoted(pkg)
+		quoted[i] = shellquote.Quote(pkg)
 	}
 	return strings.Join(quoted, " ")
 }

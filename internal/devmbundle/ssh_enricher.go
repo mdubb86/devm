@@ -20,7 +20,7 @@ type SSHBundleFields struct {
 //
 // Package-level var (not a parameter) so apply_live.go and
 // RefreshGuestBundle don't both have to thread a *ProxyServer through
-// — they live in packages that don't own one, and importing serviceapi
+// — they live in packages that don't own one, and importing host
 // into devmbundle would introduce a cycle. RunService binds this at
 // daemon startup; tests that don't care about SSH bundle bytes leave
 // it nil.

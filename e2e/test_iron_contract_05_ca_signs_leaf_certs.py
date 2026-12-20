@@ -15,10 +15,11 @@ How the MITM works:
   - Connect to https_listen (the MITM port) with TLS, SNI = target hostname.
   - Iron-proxy presents a fresh leaf cert for that hostname, signed by
     the configured CA.
-  - Send plain HTTP requests inside the TLS channel.
   - The TLS handshake validates against our CA (not the real upstream's CA).
 
-Skipped when httpbin.org is not reachable (offline CI).
+The leaf is minted before iron-proxy makes any allow decision or upstream
+dial, so the handshake alone is the whole pin: no allowlist entry and no
+upstream are involved.
 """
 import socket
 import ssl
@@ -47,13 +48,6 @@ def _generate_ca(tmp_path):
 
 
 @pytest.mark.contract
-@pytest.mark.skipif(
-    subprocess.run(
-        ["ping", "-c", "1", "-W", "2", "httpbin.org"],
-        capture_output=True,
-    ).returncode != 0,
-    reason="needs internet to httpbin.org",
-)
 def test_leaf_cert_signed_by_ca(tmp_path):
     ca_cert, ca_key = _generate_ca(tmp_path)
 
@@ -63,7 +57,7 @@ def test_leaf_cert_signed_by_ca(tmp_path):
         https_listen=f"127.0.0.1:{https_port}",
         ca_cert_path=str(ca_cert),
         ca_key_path=str(ca_key),
-        allow_domains=["httpbin.org"],
+        allow_domains=[],
     )
 
     with spawn(cfg):
@@ -75,27 +69,11 @@ def test_leaf_cert_signed_by_ca(tmp_path):
         ctx.check_hostname = False  # connecting to 127.0.0.1, not the target
         # This will raise ssl.SSLCertVerificationError if the leaf cert is not
         # signed by our CA — that's the pin we're asserting.
-        tls = ctx.wrap_socket(raw, server_hostname="httpbin.org")
-
-        # Send an HTTP request through the MITM channel to confirm a live
-        # round-trip, not just a TLS handshake.
-        tls.sendall(
-            b"GET /get HTTP/1.1\r\nHost: httpbin.org\r\nConnection: close\r\n\r\n"
-        )
-        response = b""
-        while True:
-            chunk = tls.recv(4096)
-            if not chunk:
-                break
-            response += chunk
-            if b"\r\n\r\n" in response:
-                break
+        tls = ctx.wrap_socket(raw, server_hostname="leaf.invalid")
+        leaf = tls.getpeercert()
         tls.close()
         raw.close()
 
-        # TLS handshake success + HTTP response proves:
-        # (a) leaf cert is signed by our CA, and
-        # (b) iron-proxy proxied the request to the real upstream.
-        status_line = response.split(b"\r\n")[0]
-        status_code = int(status_line.split(b" ")[1])
-        assert status_code == 200, f"upstream not reached: {status_code}"
+        # The leaf names the SNI host and is issued by our CA's subject.
+        assert leaf["subjectAltName"] == (("DNS", "leaf.invalid"),), leaf
+        assert leaf["issuer"] == ((("commonName", "devm-test-ca"),),), leaf

@@ -1,0 +1,23 @@
+{
+  "rendered": true,
+  "sandbox_state": "running",
+  "applied": [],
+  "restart_required": {
+    "changes": [
+      {
+        "kind": "memory_change",
+        "old": "4G",
+        "new": "8G"
+      }
+    ],
+    "sessions": [
+      {
+        "pid": 42,
+        "tty": "pts/0",
+        "comm": "bash",
+        "user": "devm"
+      }
+    ]
+  },
+  "next_action": "needs_approval"
+}

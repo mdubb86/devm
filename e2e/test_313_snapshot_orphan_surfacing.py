@@ -42,6 +42,8 @@ from pathlib import Path
 
 import pytest
 
+from helpers.slot import RUNTIME_DIR
+
 pytestmark = pytest.mark.devm
 
 
@@ -59,8 +61,7 @@ set -eo pipefail
 def _snapshot_dir(workspace, entry: str) -> Path:
     """Mac-side archive directory for one snapshot entry under the
     devm-e2e identity's RuntimeDir."""
-    runtime_dir = Path.home() / "Library" / "Application Support" / "devm-e2e"
-    return runtime_dir / workspace.vm_name / "snapshots" / entry
+    return RUNTIME_DIR / workspace.vm_name / "snapshots" / entry
 
 
 @pytest.mark.slow
@@ -76,6 +77,7 @@ def test_snapshot_orphan_surfacing(workspace, devm, sandbox_name):
     )
     workspace.write_devm_sh(_DEVM_SH_WITH_HOOKS)
 
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=600,

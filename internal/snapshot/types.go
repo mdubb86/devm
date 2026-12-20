@@ -20,10 +20,15 @@ package snapshot
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"path/filepath"
+	"strings"
 
 	"github.com/mdubb86/devm/internal/identity"
+	"github.com/mdubb86/devm/internal/projectdir"
+	"github.com/mdubb86/devm/internal/schema"
+	"github.com/mdubb86/devm/internal/wire"
 )
 
 // HookRunner runs a per-entry snapshot hook inside the guest. The
@@ -100,64 +105,27 @@ type TarRunner interface {
 	StatPath(ctx context.Context, entryName, guestPath string) (exists bool, isDir bool, resolvedPath string, err error)
 }
 
-// Source names what triggered a snapshot run.
-type Source string
-
-const (
-	SourceCLI        Source = "cli"
-	SourceOnStop     Source = "on_stop"
-	SourceOnTeardown Source = "on_teardown"
-	SourceCron       Source = "cron"
-	// SourceUnknown is what ReadMeta returns when the sidecar is
-	// missing but the archive is present — the archive's lineage was
-	// lost but the bytes are still restorable.
-	SourceUnknown Source = "unknown"
-)
-
-// Mode names how an archive's bytes were produced. "stream" is a
-// hook-driven tar/stream contract (backup_<name> writes to stdout,
-// restore_<name> reads from stdin). "path" is devm capturing a
-// declared guest path directly — no hooks required.
-type Mode string
-
-const (
-	ModeStream Mode = "stream"
-	ModePath   Mode = "path"
-)
-
-// Status marks how a snapshot run concluded. StatusOk means capture
-// finished cleanly. StatusPostFailed means the archive bytes are
-// good but a path-mode post-hook returned non-zero afterwards — the
-// archive is still restorable, but something downstream did not
-// recover and operators may want to investigate.
-type Status string
-
-const (
-	StatusOk         Status = "ok"
-	StatusPostFailed Status = "post_failed"
-)
-
 // Meta is the sidecar describing one archive. Serialized next to the
 // archive as <ts>.meta.json so operators and downstream tools can
 // read snapshot lineage without the daemon.
 type Meta struct {
-	TS          string `json:"ts"`
-	HookName    string `json:"hook_name"`
-	ArchiveName string `json:"archive_name"`
-	Source      Source `json:"source"`
-	ExitCode    int    `json:"exit_code"`
-	DurationMs  int64  `json:"duration_ms"`
+	TS          string              `json:"ts"`
+	HookName    string              `json:"hook_name"`
+	ArchiveName string              `json:"archive_name"`
+	Source      wire.SnapshotSource `json:"source"`
+	ExitCode    int                 `json:"exit_code"`
+	DurationMs  int64               `json:"duration_ms"`
 	// SizeBytes is the on-disk size of the compressed <ts>.zst archive,
 	// not the uncompressed hook payload. 0 when the hook wrote nothing.
-	SizeBytes    int64  `json:"size_bytes"`
-	Mode         Mode   `json:"mode,omitempty"`
-	CapturedPath string `json:"captured_path,omitempty"`
+	SizeBytes    int64             `json:"size_bytes"`
+	Mode         wire.SnapshotMode `json:"mode,omitempty"`
+	CapturedPath string            `json:"captured_path,omitempty"`
 	// IsDir records whether the captured guest path was a directory
 	// (true) or a single file (false). Restore uses it to pick tar
 	// extract flags. Set at capture time; absent on stream-mode and
 	// on v0.31 archives.
-	IsDir  bool   `json:"is_dir,omitempty"`
-	Status Status `json:"status,omitempty"`
+	IsDir  bool                `json:"is_dir,omitempty"`
+	Status wire.SnapshotStatus `json:"status,omitempty"`
 	// Orphan marks a list-response row whose archive directory exists
 	// on disk but whose entry name is absent from the current
 	// devm.yaml's snapshots: order. Never written to the sidecar; set
@@ -165,15 +133,19 @@ type Meta struct {
 	// renamed or removed a snapshot entry. The `omitempty` keeps the
 	// field invisible on normal archive metas.
 	Orphan bool `json:"orphan,omitempty"`
+	// InvalidName marks an orphan row whose directory name is not a
+	// valid snapshot name. devm never reads or clears such a directory;
+	// the operator removes it by hand. Never written to the sidecar.
+	InvalidName bool `json:"invalid_name,omitempty"`
 }
 
-// EffectiveMode returns the archive's mode, defaulting to ModeStream
+// EffectiveMode returns the archive's mode, defaulting to wire.SnapshotModeStream
 // when Mode is empty. v0.31 sidecars have no mode field; this is the
 // single resolver downstream code uses to answer "what mode is this
 // archive".
-func (m Meta) EffectiveMode() Mode {
+func (m Meta) EffectiveMode() wire.SnapshotMode {
 	if m.Mode == "" {
-		return ModeStream
+		return wire.SnapshotModeStream
 	}
 	return m.Mode
 }
@@ -182,6 +154,18 @@ func (m Meta) EffectiveMode() Mode {
 // project's volumes mirror. The path matches the volumes mirror
 // layout — <RuntimeDir>/<projectID>/... — with no interposed
 // "projects/" segment.
-func EntryDir(ident identity.Config, projectID, entryName string) string {
-	return filepath.Join(ident.RuntimeDir(), projectID, "snapshots", entryName)
+//
+// Both names become path segments, so each must be exactly one segment
+// that stays put: entryName follows schema.CheckSnapshotName, and
+// projectID may not be empty, ".", "..", absolute or contain a
+// separator. Anything else is an error — this is the guard every
+// caller that turns a request's names into a path goes through.
+func EntryDir(ident identity.Config, projectID, entryName string) (string, error) {
+	if projectID == "" || projectID == "." || projectID == ".." || strings.ContainsAny(projectID, `/\`) {
+		return "", fmt.Errorf("snapshot: invalid project id %q", projectID)
+	}
+	if err := schema.CheckSnapshotName(entryName); err != nil {
+		return "", fmt.Errorf("snapshot: %w", err)
+	}
+	return filepath.Join(ident.RuntimeDir(), projectID, projectdir.Snapshots, entryName), nil
 }

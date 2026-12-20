@@ -18,8 +18,42 @@ from typing import Iterator
 
 import pytest
 
-from helpers import Devm, Workspace, registry
-from helpers.tart import TartSandbox
+from helpers import Devm, Workspace, project_teardown, registry, slot, wait
+from helpers.project_teardown import ProjectTeardownError, teardown_project
+from helpers.slot import DEVM_E2E_BIN, LAUNCHD_PLIST_DAEMON, LAUNCHD_TARGET_DAEMON
+from helpers.softnet import contract_softnet_env
+from helpers.tart import (
+    TartSandbox, read_run_log, start_softnet_run, stop_if_running, wait_exec_ready,
+)
+
+# A run.sh SIGTERM ends every test like Ctrl-C, so fixture teardowns run.
+pytest_plugins = ["helpers.sigterm"]
+
+_PHASE_REPORTS = pytest.StashKey[dict[str, pytest.TestReport]]()
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item, call):
+    """Keep each phase's report on the item, for pytest_runtest_teardown."""
+    rep = yield
+    item.stash.setdefault(_PHASE_REPORTS, {})[rep.when] = rep
+    return rep
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_teardown(item, nextitem):
+    """Once every fixture has torn down, settle the logs of the projects
+    the test tore down: a test passed only if its setup, its call and its
+    teardown all did."""
+    try:
+        result = yield
+    except BaseException:
+        project_teardown.settle_project_logs(test_passed=False)
+        raise
+    reports = item.stash.get(_PHASE_REPORTS, {})
+    passed = all(w in reports and not reports[w].failed for w in ("setup", "call"))
+    project_teardown.settle_project_logs(test_passed=passed)
+    return result
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -72,24 +106,14 @@ def _playwright_chromium_installed():
 
 
 def pytest_collection_modifyitems(config, items):
-    """Auto-mark tests that must NOT run under pytest-xdist parallelism:
-
-      - `pty`: uses helpers.Shell (pexpect + pty.forkpty). xdist workers
-        have a background RPC thread; forkpty in a multi-threaded process
-        races on lock inheritance (Python's own DeprecationWarning on
-        forkpty spells this out).
-
-      - `install`: exercises devm's install lifecycle — `devm install`,
-        `devm uninstall`, or `devm service restart` — which mutates
-        global system state (LaunchDaemon plist, /etc/resolver/e2e.test,
-        the system CA, the tart devm-e2e-base image). Concurrent runs of
-        these tests step on each other's install/uninstall sequences.
-        Semantic pair of the `devm` marker: install = installing devm
-        itself; devm = using it. Run via `just e2e-install`.
-
-    Both markers land in run.sh's single-process phase. Detection is a
-    source-grep at collect time; matches beat missed marks because the
-    cost of a single-process-run test is only latency, not correctness.
+    """Auto-mark `install` tests: they exercise devm's install lifecycle —
+    `devm install`, `devm uninstall`, or `devm service restart` — which
+    mutates global system state (LaunchDaemon plist,
+    /etc/resolver/e2e.test, the system CA, the tart devm-e2e-base image).
+    Semantic pair of the `devm` marker: install = installing devm itself;
+    devm = using it. Run via `just e2e-install`. Detection is a
+    source-grep at collect time. run.sh runs every suite in one process
+    (`-p no:xdist`), so no test shares the host with another.
     """
     # `install` marker: tests that MUTATE the shared daemon during their
     # run. Merely NEEDING the daemon isn't enough; the session-scoped
@@ -98,6 +122,8 @@ def pytest_collection_modifyitems(config, items):
     _install_hints = (
         'devm.path, "install"',
         'devm.path, "uninstall"',
+        'devm_path, "install"',
+        'devm_path, "uninstall"',
         '"service", "restart"',
     )
     for item in items:
@@ -105,8 +131,6 @@ def pytest_collection_modifyitems(config, items):
             src = Path(item.fspath).read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        if "Shell(" in src or "from helpers import Shell" in src:
-            item.add_marker(pytest.mark.pty)
         if any(h in src for h in _install_hints):
             item.add_marker(pytest.mark.install)
 
@@ -118,7 +142,7 @@ def pytest_collection_modifyitems(config, items):
 @pytest.fixture(scope="session")
 def devm_path() -> str:
     """Path to the bootstrapped e2e devm binary."""
-    return "/usr/local/bin/devm-e2e"
+    return str(DEVM_E2E_BIN)
 
 
 # --- per-test ---
@@ -147,6 +171,7 @@ def sandbox_name(request) -> Iterator[str]:
     slug = _slug_from_node(request.node.name)
     name = f"e2e-{slug}-{secrets.token_hex(2)}"
     registry.append("sandbox", name)
+    project_teardown.register_project(name)
     try:
         yield name
     finally:
@@ -191,8 +216,15 @@ def workspace(request, devm_path, sandbox_name) -> Iterator[Workspace]:
     # yield the unresolved form, every test that compares against
     # workspace.path (CLAUDE_CONFIG_DIR, $WORKSPACE, …) trips on the
     # symlink. Linux is a no-op (mkdtemp already canonical).
-    path = Path(tempfile.mkdtemp(prefix=f"devm-e2e-{slug}-")).resolve()
+    # A repo with no `label:` takes this dir's name as its label, which
+    # devm refuses if it holds a '_' (a mutagen session name can't), and
+    # mkdtemp's random suffix can: the suffix is hex instead.
+    path = Path(tempfile.gettempdir(), f"devm-e2e-{slug}-{secrets.token_hex(4)}")
+    path.mkdir(mode=0o700)
+    path = path.resolve()
     registry.append("workspace", str(path))
+    ws: Workspace | None = None
+    teardown_error: str | None = None
     try:
         port_offset = _port_offset_from_file(Path(request.node.fspath).name)
         # project.name is a single field now, serving as both the project
@@ -220,30 +252,32 @@ def workspace(request, devm_path, sandbox_name) -> Iterator[Workspace]:
     finally:
         # Guaranteed teardown: stops the VM AND its iron-proxy child
         # (which the tart-VM-only sweep in registry can't touch — it's
-        # a Mac process, not a tart entity). Best-effort — if the daemon
-        # is down or the sandbox is already absent, teardown noops with
-        # non-zero, which we swallow.
+        # a Mac process, not a tart entity). A project with no sandbox
+        # exits 0. A non-zero exit is
+        # accepted only when the project provably left nothing behind —
+        # the case of a test whose devm.yaml has no readable, valid
+        # project.name, or declares snapshots while failing validation;
+        # teardown refuses both. Whatever the exit code, if its tart
+        # VM, state file, iron-proxy or a mutagen session is still
+        # present (daemon down mid-test, teardown error), the test's
+        # teardown fails after the rest of this cleanup runs. Only a
+        # teardown that left none of those removes the files devm keeps
+        # by design (helpers/project_teardown.py).
         try:
-            import subprocess as _sp
-            _sp.run(
-                [devm_path, "teardown", "--yes"],
-                cwd=str(path),
-                capture_output=True,
-                timeout=60,
-            )
-        except Exception:
-            pass
-        # Shut down the mac-side bare-repo http.server if one was started.
-        try:
-            ws.teardown()
-        except Exception:
-            pass
-        shutil.rmtree(path, ignore_errors=True)
-        # Sibling dirs bare_repo_url() may have created (work checkout +
-        # bare clone) aren't under `path`, so they need their own sweep.
-        shutil.rmtree(f"{path}-repo-work", ignore_errors=True)
-        shutil.rmtree(f"{path}-repo.git", ignore_errors=True)
-        registry.remove("workspace", str(path))
+            if ws is not None:
+                try:
+                    teardown_project(devm_path, path, ws.slug, timeout=project_teardown.WORKSPACE_TEARDOWN_TIMEOUT)
+                except ProjectTeardownError as e:
+                    teardown_error = str(e)
+        finally:
+            shutil.rmtree(path, ignore_errors=True)
+            # Sibling dirs bare_repo_url() may have created (work checkout +
+            # bare clone) aren't under `path`, so they need their own sweep.
+            shutil.rmtree(f"{path}-repo-work", ignore_errors=True)
+            shutil.rmtree(f"{path}-repo.git", ignore_errors=True)
+            registry.remove("workspace", str(path))
+    if teardown_error is not None:
+        pytest.fail(teardown_error)
 
 
 @pytest.fixture
@@ -272,15 +306,12 @@ def sudo_capable():
         pytest.skip("no /dev/tty — sudo can't prompt, skipping interactive test")
 
 
-_LAUNCH_DAEMON_PLIST = Path("/Library/LaunchDaemons/com.devm.e2e.service.plist")
-
-
 def _daemon_program_path() -> str | None:
     """Extract the ProgramArguments[0] from the running LaunchDaemon.
     Returns None if no daemon is registered.
     """
     r = subprocess.run(
-        ["launchctl", "print", "system/com.devm.e2e.service"],
+        ["launchctl", "print", LAUNCHD_TARGET_DAEMON],
         capture_output=True, text=True, timeout=10,
     )
     if r.returncode != 0:
@@ -290,34 +321,6 @@ def _daemon_program_path() -> str | None:
         if line.startswith("program = "):
             return line[len("program = "):].strip()
     return None
-
-
-def _install_devm(devm_path: str) -> None:
-    r = subprocess.run(
-        [devm_path, "install"],
-        capture_output=True, timeout=780,
-    )
-    if r.returncode != 0:
-        pytest.exit(
-            f"session prerequisite `devm install` failed:\n"
-            f"stdout={r.stdout.decode()!r}\n"
-            f"stderr={r.stderr.decode()!r}"
-        )
-    deadline = time.monotonic() + 15
-    sock = Path(os.path.expanduser(
-        "~/Library/Application Support/devm-e2e/devm.sock"
-    ))
-    while time.monotonic() < deadline:
-        if sock.exists():
-            return
-        time.sleep(0.25)
-
-
-def _uninstall_devm(devm_path: str) -> None:
-    subprocess.run(
-        [devm_path, "uninstall"],
-        capture_output=True, timeout=30,
-    )
 
 
 @pytest.fixture(autouse=True)
@@ -330,11 +333,14 @@ def _daemon_matches_devm_bin(request, devm_path):
     session immediately with an actionable message is better than 40
     misleading per-test failures.
 
-    Contract tests (marked `contract`) don't touch the devm daemon at
-    all — they pin behavior of external tools like tart or iron-proxy
-    directly, and skip the precondition entirely.
+    Contract tests (marked `contract` or `contract_system`) don't touch
+    the devm daemon at all — they pin behavior of external tools like
+    tart or iron-proxy directly — `selftest` tests check the harness
+    itself, and `installs_daemon` tests install the daemon themselves;
+    all of them skip the precondition entirely.
     """
-    if request.node.get_closest_marker("contract") is not None:
+    if any(request.node.get_closest_marker(m) is not None
+           for m in ("contract", "contract_system", "selftest", "installs_daemon")):
         yield
         return
 
@@ -344,27 +350,19 @@ def _daemon_matches_devm_bin(request, devm_path):
         return
 
     current_program = _daemon_program_path()
-    if current_program == devm_path and _LAUNCH_DAEMON_PLIST.exists():
+    if current_program == devm_path and LAUNCHD_PLIST_DAEMON.exists():
         yield
         return
 
     pytest.exit(
-        f"e2e devm daemon doesn't match /usr/local/bin/devm-e2e.\n"
+        f"e2e devm daemon doesn't match {devm_path}.\n"
         f"Either bootstrap didn't run, or a test left it in a broken state.\n\n"
         f"  DEVM_BIN            = {devm_path}\n"
         f"  daemon program path = {current_program!r}\n"
-        f"  plist exists        = {_LAUNCH_DAEMON_PLIST.exists()}\n\n"
+        f"  plist exists        = {LAUNCHD_PLIST_DAEMON.exists()}\n\n"
         f"Fix: `just e2e-bootstrap` (or `just e2e-teardown && just e2e-bootstrap`).",
         returncode=2,
     )
-
-
-# Kept for backward compatibility with tests that still list
-# `devm_installed` as a param — it's now a session-level guarantee,
-# so per-test it's a no-op.
-@pytest.fixture
-def devm_installed(_daemon_matches_devm_bin):
-    yield
 
 
 @pytest.fixture
@@ -377,20 +375,25 @@ def tart_sandbox(devm, sandbox_name, workspace) -> TartSandbox:
     `sandbox_name` fixture's registry cleanup — but tests can also
     call `devm.teardown(yes=True)` explicitly to verify teardown
     behavior."""
-    subprocess.run(
+    devm.approve()
+    r = subprocess.run(
         [devm.path, "start"],
-        capture_output=True, cwd=str(workspace.path), timeout=300,
+        capture_output=True, text=True, cwd=str(workspace.path), timeout=300,
     )
-    # We don't fail on non-zero; some tests may want to assert on
-    # cold-start failures themselves. The fixture just gives them a
-    # handle to inspect state.
+    if r.returncode != 0:
+        pytest.fail(
+            f"`devm start` exited {r.returncode} for {sandbox_name}.\n"
+            f"stdout:\n{r.stdout}\nstderr:\n{r.stderr}"
+        )
 
     yield TartSandbox(name=sandbox_name)
 
 
 @pytest.fixture(scope="session")
 def inspector_vm() -> Iterator[TartSandbox]:
-    """Clone cirruslabs/debian to a session-shared VM and boot it.
+    """Clone cirruslabs/debian to a session-shared VM and boot it on
+    production softnet (`tart run --net-softnet`, softnet = bin/devm-e2e),
+    the same network every devm VM runs on.
 
     Read-only tart contract tests share this VM to avoid 30-60s of
     clone+boot per test. Lifecycle tests (clone, pull, run, delete)
@@ -410,23 +413,22 @@ def inspector_vm() -> Iterator[TartSandbox]:
         subprocess.run(["tart", "pull", template], check=True, timeout=300)
         subprocess.run(["tart", "clone", template, name], check=True, timeout=60)
 
-        proc = subprocess.Popen(
-            ["tart", "run", "--no-graphics", name],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        try:
-            vm = TartSandbox(name=name)
-            assert vm.wait_running(timeout=120), f"{name} never reached running"
-            for _ in range(60):
-                if vm.ip():
-                    break
-                time.sleep(1)
-            else:
-                raise RuntimeError(f"{name} never got an IP")
-            yield vm
-        finally:
-            subprocess.run(["tart", "stop", name], capture_output=True, timeout=30)
-            proc.wait(timeout=30)
+        with contract_softnet_env() as softnet_env, \
+                tempfile.TemporaryDirectory(prefix="inspector-run-") as log_dir:
+            log_path = Path(log_dir) / "tart-run.log"
+            proc = start_softnet_run(name, env=softnet_env, log_path=log_path)
+            try:
+                vm = TartSandbox(name=name)
+                wait_exec_ready(name, proc=proc, timeout=120, log_path=log_path)
+                try:
+                    wait.wait_until(vm.ip, f"{name} to get an IP", proc=proc, timeout=60)
+                except AssertionError as e:
+                    raise RuntimeError(
+                        f"{e}\n=== tart run output ===\n{read_run_log(log_path)}"
+                    ) from e
+                yield vm
+            finally:
+                stop_if_running(name, proc)
     finally:
         subprocess.run(["tart", "delete", name], capture_output=True, timeout=10)
         registry.remove("sandbox", name)
@@ -435,7 +437,10 @@ def inspector_vm() -> Iterator[TartSandbox]:
 @pytest.fixture
 def base_clone() -> Iterator[str]:
     """Clones `devm-e2e-base` raw — NO daemon, NO provisioning — and boots
-    it headless via `tart run`. Yields the clone's name so a test can
+    it headless via `tart run` on softnet (contract_softnet_env: no
+    control socket, so softnet stays on its locked default policy —
+    exactly what a production clone of the base sees before the daemon
+    sets a policy). Yields the clone's name so a test can
     `tart exec` against the pre-daemon boot-integrity gate floor: a
     bare boot of devm-e2e-base itself, not a devm-managed project VM.
 
@@ -446,7 +451,8 @@ def base_clone() -> Iterator[str]:
     upstream template and scoped per-test (each test wants its own
     untouched floor).
 
-    `tart stop` + `tart delete` on teardown.
+    `tart stop` + `tart delete` on teardown; tart run's output appears in
+    any boot failure.
     """
     import platform as _platform
 
@@ -459,46 +465,22 @@ def base_clone() -> Iterator[str]:
     registry.append("sandbox", name)
     try:
         r = subprocess.run(
-            ["tart", "clone", "devm-e2e-base", name],
+            ["tart", "clone", slot.BASE_IMAGE, name],
             capture_output=True, timeout=60,
         )
         assert r.returncode == 0, (
-            f"tart clone devm-e2e-base failed: {r.stderr.decode(errors='replace')}"
+            f"tart clone {slot.BASE_IMAGE} failed: {r.stderr.decode(errors='replace')}"
         )
 
-        proc = subprocess.Popen(
-            ["tart", "run", "--no-graphics", name],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        try:
-            vm = TartSandbox(name=name)
-            assert vm.wait_running(timeout=60), f"{name} never reached running"
-
-            # Poll `tart exec <vm> true` for tart-guest-agent readiness.
-            # Each attempt is individually bounded; a hung attempt (the
-            # agent isn't listening yet) must not abort the whole poll —
-            # subprocess.run raises TimeoutExpired on a per-call timeout,
-            # so that's caught and treated as "not ready yet".
-            deadline = time.monotonic() + 90
-            ready = False
-            while time.monotonic() < deadline:
-                try:
-                    r = subprocess.run(
-                        ["tart", "exec", name, "true"],
-                        capture_output=True, timeout=5,
-                    )
-                    if r.returncode == 0:
-                        ready = True
-                        break
-                except subprocess.TimeoutExpired:
-                    pass
-                time.sleep(1)
-            assert ready, f"{name} never became reachable via tart exec"
-
-            yield name
-        finally:
-            subprocess.run(["tart", "stop", name], capture_output=True, timeout=30)
-            proc.wait(timeout=30)
+        with contract_softnet_env() as softnet_env, \
+                tempfile.TemporaryDirectory(prefix="baseclone-run-") as log_dir:
+            log_path = Path(log_dir) / "tart-run.log"
+            proc = start_softnet_run(name, env=softnet_env, log_path=log_path)
+            try:
+                wait_exec_ready(name, proc=proc, timeout=90, log_path=log_path)
+                yield name
+            finally:
+                stop_if_running(name, proc)
     finally:
         subprocess.run(["tart", "delete", name], capture_output=True, timeout=10)
         registry.remove("sandbox", name)

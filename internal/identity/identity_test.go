@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -69,7 +70,8 @@ func TestDerivations(t *testing.T) {
 		{"prod", Prod, map[string]string{
 			"HelperSocketPath":    "/var/run/devm-helper.sock",
 			"GroupName":           "_devm",
-			"CACommonName":        "devm Local CA",
+			"BrowserCACommonName": "devm Browser CA",
+			"GuestCACommonName":   "devm Guest CA",
 			"BaseImageName":       "devm-base",
 			"LaunchdLabelDaemon":  "com.devm.service",
 			"LaunchdLabelHelper":  "com.devm.helper",
@@ -81,7 +83,8 @@ func TestDerivations(t *testing.T) {
 		{"e2e", E2E, map[string]string{
 			"HelperSocketPath":    "/var/run/devm-e2e-helper.sock",
 			"GroupName":           "_devm-e2e",
-			"CACommonName":        "devm-e2e Local CA",
+			"BrowserCACommonName": "devm-e2e Browser CA",
+			"GuestCACommonName":   "devm-e2e Guest CA",
 			"BaseImageName":       "devm-e2e-base",
 			"LaunchdLabelDaemon":  "com.devm.e2e.service",
 			"LaunchdLabelHelper":  "com.devm.e2e.helper",
@@ -97,7 +100,8 @@ func TestDerivations(t *testing.T) {
 			got := map[string]string{
 				"HelperSocketPath":    c.HelperSocketPath,
 				"GroupName":           c.GroupName(),
-				"CACommonName":        c.CACommonName(),
+				"BrowserCACommonName": c.BrowserCACommonName(),
+				"GuestCACommonName":   c.GuestCACommonName(),
 				"BaseImageName":       c.BaseImageName(),
 				"LaunchdLabelDaemon":  c.LaunchdLabelDaemon(),
 				"LaunchdLabelHelper":  c.LaunchdLabelHelper(),
@@ -162,6 +166,23 @@ func TestRuntimeDir(t *testing.T) {
 	}
 }
 
+func TestEnsureRuntimeDir_CreatesWithMode0700(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	if err := Prod.EnsureRuntimeDir(); err != nil {
+		t.Fatalf("EnsureRuntimeDir: %v", err)
+	}
+	info, err := os.Stat(Prod.RuntimeDir())
+	if err != nil {
+		t.Fatalf("stat the runtime dir: %v", err)
+	}
+	if !info.IsDir() || info.Mode().Perm() != 0o700 {
+		t.Errorf("runtime dir mode = %v, want a directory with 0700", info.Mode())
+	}
+	if err := Prod.EnsureRuntimeDir(); err != nil {
+		t.Errorf("second EnsureRuntimeDir: %v", err)
+	}
+}
+
 func TestLogDir(t *testing.T) {
 	home, _ := os.UserHomeDir()
 	if got := Prod.LogDir(); got != filepath.Join(home, "Library", "Logs", "devm") {
@@ -169,6 +190,67 @@ func TestLogDir(t *testing.T) {
 	}
 	if got := E2E.LogDir(); got != filepath.Join(home, "Library", "Logs", "devm-e2e") {
 		t.Errorf("e2e LogDir = %q", got)
+	}
+}
+
+func TestLogStoreRoot(t *testing.T) {
+	prod, e2e := Prod.LogStoreRoot(), E2E.LogStoreRoot()
+	if want := filepath.Join("Library", "Logs", "devm", "store"); !strings.HasSuffix(prod, string(filepath.Separator)+want) {
+		t.Errorf("prod LogStoreRoot = %q, want suffix %q", prod, want)
+	}
+	if want := filepath.Join("Library", "Logs", "devm-e2e", "store"); !strings.HasSuffix(e2e, string(filepath.Separator)+want) {
+		t.Errorf("e2e LogStoreRoot = %q, want suffix %q", e2e, want)
+	}
+	if got, want := Prod.LogStoreDir(), filepath.Join(prod, "daemon"); got != want {
+		t.Errorf("LogStoreDir = %q, not the daemon store under LogStoreRoot %q", got, want)
+	}
+}
+
+// Everything root writes for the helper is under root-owned
+// /Library/Logs, never in the user's home.
+func TestHelperLogPaths(t *testing.T) {
+	for _, tc := range []struct {
+		cfg                                 Config
+		root, store, launchdOut, launchdErr string
+	}{
+		{Prod, "/Library/Logs/devm", "/Library/Logs/devm/helper",
+			"/Library/Logs/devm/com.devm.helper.out.log", "/Library/Logs/devm/com.devm.helper.err.log"},
+		{E2E, "/Library/Logs/devm-e2e", "/Library/Logs/devm-e2e/helper",
+			"/Library/Logs/devm-e2e/com.devm.e2e.helper.out.log", "/Library/Logs/devm-e2e/com.devm.e2e.helper.err.log"},
+	} {
+		if got := tc.cfg.HelperLogRoot(); got != tc.root {
+			t.Errorf("%s HelperLogRoot = %q, want %q", tc.cfg.Name, got, tc.root)
+		}
+		if got := tc.cfg.HelperLogStoreDir(); got != tc.store {
+			t.Errorf("%s HelperLogStoreDir = %q, want %q", tc.cfg.Name, got, tc.store)
+		}
+		out, errLog := tc.cfg.HelperLaunchdLogs()
+		if out != tc.launchdOut || errLog != tc.launchdErr {
+			t.Errorf("%s HelperLaunchdLogs = %q, %q, want %q, %q", tc.cfg.Name, out, errLog, tc.launchdOut, tc.launchdErr)
+		}
+	}
+}
+
+func TestLogStoreDir(t *testing.T) {
+	prod, e2e := Prod.LogStoreDir(), E2E.LogStoreDir()
+	if want := filepath.Join("Library", "Logs", "devm", "store", "daemon"); !strings.HasSuffix(prod, string(filepath.Separator)+want) {
+		t.Errorf("prod LogStoreDir = %q, want suffix %q", prod, want)
+	}
+	if want := filepath.Join("Library", "Logs", "devm-e2e", "store", "daemon"); !strings.HasSuffix(e2e, string(filepath.Separator)+want) {
+		t.Errorf("e2e LogStoreDir = %q, want suffix %q", e2e, want)
+	}
+	if prod == e2e {
+		t.Errorf("prod and e2e share a log store: %q", prod)
+	}
+}
+
+func TestRecipesCacheDir(t *testing.T) {
+	home, _ := os.UserHomeDir()
+	if got := Prod.RecipesCacheDir(); got != filepath.Join(home, "Library", "Application Support", "devm", "recipes") {
+		t.Errorf("prod RecipesCacheDir = %q", got)
+	}
+	if got := E2E.RecipesCacheDir(); got != filepath.Join(home, "Library", "Application Support", "devm-e2e", "recipes") {
+		t.Errorf("e2e RecipesCacheDir = %q", got)
 	}
 }
 
@@ -187,5 +269,37 @@ func TestCanonicalResolverContents(t *testing.T) {
 	}
 	if got := E2E.CanonicalResolverContents(); got != "nameserver 127.0.0.1\nport 51154\n" {
 		t.Errorf("e2e resolver:\n%q", got)
+	}
+}
+
+func TestPoolIPs(t *testing.T) {
+	for _, tc := range []struct {
+		cfg         Config
+		first, last string
+	}{
+		{Prod, "127.42.0.1", "127.42.0.20"},
+		{E2E, "127.42.0.21", "127.42.0.40"},
+	} {
+		ips := tc.cfg.PoolIPs()
+		if len(ips) != tc.cfg.PoolEnd-tc.cfg.PoolStart+1 || ips[0] != tc.first || ips[len(ips)-1] != tc.last {
+			t.Fatalf("%s PoolIPs() = %v, want %s..%s", tc.cfg.Name, ips, tc.first, tc.last)
+		}
+	}
+}
+
+// Without a home directory there is nowhere for state: the paths built
+// from it panic rather than come out relative to the working directory.
+func TestRuntimeDirAndLogDir_PanicWithoutAHome(t *testing.T) {
+	t.Setenv("HOME", "")
+	for name, path := range map[string]func() string{"RuntimeDir": Prod.RuntimeDir, "LogDir": E2E.LogDir} {
+		func() {
+			defer func() {
+				if r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), "no home directory") {
+					t.Errorf("%s: want a no-home panic, got %v", name, r)
+				}
+			}()
+			got := path()
+			t.Errorf("%s returned %q", name, got)
+		}()
 	}
 }

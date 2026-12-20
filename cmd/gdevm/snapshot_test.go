@@ -46,7 +46,7 @@ func TestSnapshotCreate_MainPostsToGuestAPI(t *testing.T) {
 	assert.Equal(t, "/snapshot/create", gotPath)
 	assert.Equal(t, http.MethodPost, gotMethod)
 	assert.Equal(t, "pg", gotBody.Entry)
-	assert.Equal(t, "cli", gotBody.Source, "default source for `gdevm snapshot create` is an operator-driven cli call")
+	assert.Equal(t, "cli", gotBody.Source, "default source for `devm snapshot create` is an operator-driven cli call")
 	assert.Contains(t, stdout, "snapshot pg saved")
 	assert.Contains(t, stdout, "2026-11-16T0300-00")
 	assert.Contains(t, stdout, "2.0 KiB")
@@ -134,7 +134,7 @@ func TestSnapshotList_MainOmitsEntryWhenAbsent(t *testing.T) {
 }
 
 // TestSnapshotList_NoEntryTabulatesNewColumns pins the observability
-// close: when `gdevm snapshot list` runs without an entry argument,
+// close: when `devm snapshot list` runs without an entry argument,
 // output must carry the NAME / MODE / STATUS / LATEST / SIZE / SOURCE
 // columns the Mac CLI prints, so operators can see mode and status
 // drift from inside the guest without round-tripping to the Mac.
@@ -214,7 +214,7 @@ func TestSnapshotRestore_DefaultsToLatest(t *testing.T) {
 }
 
 // TestSnapshotRestore_NothingToRestore pins the first-boot case: the
-// daemon reports there was nothing to restore. gdevm exits 0 and
+// daemon reports there was nothing to restore. devm exits 0 and
 // prints a stderr diagnostic so install hooks see a clean no-op.
 func TestSnapshotRestore_NothingToRestore(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

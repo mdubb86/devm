@@ -14,8 +14,8 @@ var InstallTemplate string
 //go:embed etc-profile-devm.sh
 var EtcProfileDevm string
 
-//go:embed gdevm-serve.service
-var GdevmServeUnit string
+//go:embed devm-serve.service
+var DevmServeUnit string
 
 //go:embed filestash.service
 var EmbeddedFilestashSystemdUnit string

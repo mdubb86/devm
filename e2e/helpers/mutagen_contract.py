@@ -19,6 +19,8 @@ import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 
+from helpers.wait import wait_until
+
 
 def binary_path() -> Path:
     """Return the path to bin/mutagen, or raise if it hasn't been staged.
@@ -120,30 +122,41 @@ def short_data_dir() -> Iterator[Path]:
 
 
 @contextlib.contextmanager
-def daemon() -> Iterator[Path]:
+def daemon(env: dict[str, str] | None = None) -> Iterator[Path]:
     """Yield a live mutagen daemon on a fresh, isolated, short-path DataDir.
 
     Starts the daemon via `mutagen daemon start` and stops it via
-    `mutagen daemon stop` on exit — no matter what the test does. If
-    daemon stop fails (e.g. the daemon already died), swallow — the
-    DataDir is torn down anyway.
+    `mutagen daemon stop` on exit — no matter what the test does. A stop
+    that fails is an error, since it can leave a detached daemon running:
+    raised if the body succeeded, added as a note to the body's exception
+    otherwise. `env` is merged into the daemon's environment (e.g.
+    MUTAGEN_SSH_PATH, which the daemon reads, not the CLI).
     """
-    import time
     with short_data_dir() as data_dir:
-        run(["daemon", "start"], data_dir=data_dir)
+        run(["daemon", "start"], data_dir=data_dir, env=env)
         # `daemon start` returns before the forked daemon child has bound
         # its socket; poll for daemon.lock so subsequent CLI calls don't
-        # race the daemon's startup. See test_mutagen_contract_01 for the
-        # underlying contract.
+        # race the daemon's startup.
         lock = data_dir / "daemon" / "daemon.lock"
-        for _ in range(50):  # up to 5s
-            if lock.exists():
-                break
-            time.sleep(0.1)
         try:
+            wait_until(lock.exists, f"mutagen daemon never wrote {lock}")
             yield data_dir
-        finally:
-            try:
-                run(["daemon", "stop"], data_dir=data_dir, check=False, timeout=10)
-            except Exception:  # noqa: BLE001
-                pass
+        except BaseException as e:
+            failed = _stop_daemon(data_dir)
+            if failed:
+                e.add_note(failed)
+            raise
+        failed = _stop_daemon(data_dir)
+        if failed:
+            raise RuntimeError(failed)
+
+
+def _stop_daemon(data_dir: Path) -> str | None:
+    """Run `mutagen daemon stop`; return what went wrong, or None."""
+    try:
+        stop = run(["daemon", "stop"], data_dir=data_dir, check=False, timeout=10)
+    except subprocess.TimeoutExpired:
+        return f"mutagen daemon stop for {data_dir} timed out after 10s"
+    if stop.returncode != 0:
+        return f"mutagen daemon stop for {data_dir} failed (rc={stop.returncode}): {stop.stderr.strip()}"
+    return None

@@ -11,9 +11,9 @@ Sequence:
   2. Cold-start with env: NAME_ENV: !secret NAME scoped to a
      network.allow host.
   3. Assert iron-proxy config on disk has a secrets transform for NAME.
-  4. Unlock + edit devm.yaml to drop the !secret NAME reference
-     (either remove NAME_ENV entirely or replace with a literal).
-     Reconcile.
+  4. Edit devm.yaml to drop the !secret NAME reference
+     (either remove NAME_ENV entirely or replace with a literal)
+     and approve it. Reconcile.
   5. Assert iron-proxy config on disk NO LONGER has the secrets
      transform for NAME.
   6. Assert snap.Cfg.Env / Services[*].Env no longer carries the
@@ -25,20 +25,18 @@ from __future__ import annotations
 
 import json
 import subprocess
-from pathlib import Path
 
 import pytest
 import yaml
 
+from helpers.pool import state_file_path
+from helpers.slot import RUNTIME_DIR
+
 pytestmark = pytest.mark.devm
 
 
-def _runtime_dir() -> Path:
-    return Path.home() / "Library" / "Application Support" / "devm-e2e"
-
-
 def _iron_proxy_config(project_id: str) -> dict | None:
-    path = _runtime_dir() / "iron-proxy" / f"{project_id}.yaml"
+    path = RUNTIME_DIR / "iron-proxy" / f"{project_id}.yaml"
     if not path.exists():
         return None
     return yaml.safe_load(path.read_text())
@@ -61,7 +59,7 @@ def _has_secret_transform_for(project_id: str, secret_name: str) -> bool:
 
 def _snapshot_secret_names(project_id: str) -> set[str]:
     """Secret names referenced anywhere in snap.Cfg.Env / Services[*].Env."""
-    path = _runtime_dir() / "state" / f"{project_id}.json"
+    path = state_file_path(project_id)
     if not path.exists():
         return set()
     snap = json.loads(path.read_text())
@@ -86,7 +84,7 @@ def _snapshot_secret_names(project_id: str) -> set[str]:
 
 @pytest.mark.timeout(420)
 @pytest.mark.slow
-def test_iron_proxy_secret_removal_takes_effect(devm, workspace, sandbox_name, devm_installed):
+def test_iron_proxy_secret_removal_takes_effect(devm, workspace, sandbox_name):
     secret_name = f"e2e_secret_{sandbox_name.replace('-', '_')}"
     secret_value = "s3kr3tv4l"
 
@@ -103,9 +101,6 @@ def test_iron_proxy_secret_removal_takes_effect(devm, workspace, sandbox_name, d
     workspace.devm_yaml_path.write_text(
         f"""project:
   name: {workspace.slug}
-
-install:
-  - "true"
 
 services:
   sleep:
@@ -124,6 +119,7 @@ env:
 
     try:
         # 1. Cold-start with the secret ref present.
+        devm.approve()
         r = subprocess.run(
             [devm.path, "start"],
             cwd=str(workspace.path), capture_output=True, timeout=300,
@@ -139,13 +135,9 @@ env:
             "cold-start snapshot should carry the secret ref"
 
         # 2. Remove the !secret ref by rewriting devm.yaml without it.
-        devm.unlock()
         workspace.devm_yaml_path.write_text(
             f"""project:
   name: {workspace.slug}
-
-install:
-  - "true"
 
 services:
   sleep:
@@ -185,16 +177,7 @@ env:
             f"got names: {snap_names}"
         )
     finally:
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
-        # Keychain cleanup via devm's first-class subcommand — same
-        # account naming as `devm secret set` (projectID/secretName under
-        # kSecAttrService="devm"). Matches test_101's cleanup pattern.
-        # Runs after teardown; workspace.path + devm.yaml still exist so
-        # `currentProjectID()` can read the project name.
-        subprocess.run(
-            [devm.path, "secret", "delete", secret_name],
-            cwd=str(workspace.path), capture_output=True, timeout=15,
-        )
+        # workspace.path + devm.yaml still exist here (the workspace
+        # fixture removes them later), so `currentProjectID()` can read
+        # the project name.
+        devm.secret_delete(secret_name)

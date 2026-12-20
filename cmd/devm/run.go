@@ -8,22 +8,28 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"sort"
 	"strings"
 	"syscall"
 
-	"github.com/mdubb86/devm/internal/config"
-	"github.com/mdubb86/devm/internal/schema"
-	"github.com/mdubb86/devm/internal/scriptfile"
+	"github.com/mdubb86/devm/internal/client"
+	"github.com/mdubb86/devm/internal/hostapi/hostv1"
+	"github.com/mdubb86/devm/internal/identity"
 
 	"github.com/spf13/cobra"
 )
 
 var runCmd = &cobra.Command{
 	Use:   "run <fn> [args...]",
-	Short: "Run a devm.sh function on the Mac host",
-	Long:  "Run a function from the project's devm.sh / devm.me.sh on the Mac host, with $DEVM_SIDE=host set so scripts can branch on the side they are running on. CLI-direct: no daemon required.",
-	Args:  cobra.MinimumNArgs(1),
+	Short: "Run an approved devm.sh function on the Mac host",
+	Long: `Run a function from the project's approved devm.sh / devm.me.sh on the
+Mac host, with $DEVM_SIDE=host set so scripts can branch on the side
+they are running on.
+
+Only approved code runs: devm.yaml, devm.me.yaml, devm.sh and devm.me.sh
+must match what was last approved, or the run is refused until
+` + "`devm approve`" + `. The functions, env and path come from the approved
+copies. Needs the devm daemon, which holds the approval.`,
+	Args: cobra.MinimumNArgs(1),
 	// DisableFlagParsing passes dash-prefixed args straight through to
 	// the user's function (devm run build --debug). Cobra's own flag
 	// parser would otherwise claim them. We special-case -h/--help below
@@ -34,88 +40,62 @@ var runCmd = &cobra.Command{
 		if args[0] == "-h" || args[0] == "--help" {
 			return cmd.Help()
 		}
-		fn, fnArgs := args[0], args[1:]
-
-		resolved, err := discoverProjectFn()
+		if err := requireDaemonInSync(cmd.Context()); err != nil {
+			return err
+		}
+		resolved, err := resolveProject(cfg)
 		if err != nil {
 			return err
 		}
-		cfg, err := config.Load(resolved.MacCwd)
+		rc, err := runProjectFunction(cmd.Context(), cfg, resolved, args[0], args[1:])
 		if err != nil {
 			return err
 		}
-		devmShExists := anyScriptFileExists(resolved.MacCwd)
-		if err := resolveRunFunction(cfg.Functions, fn, resolved.MacCwd, devmShExists); err != nil {
-			return err
+		// Preserve bash's exit code (including signal-death codes).
+		// cobra's default error handler would map any returned error to
+		// exit 1; os.Exit keeps shell chains like
+		// `devm run build && devm run deploy` short-circuiting correctly.
+		if rc != 0 {
+			os.Exit(rc)
 		}
-
-		body, err := scriptfile.RenderWrapper(scriptfile.WrapperInput{
-			FunctionName: fn,
-			Env:          buildHostEnv(cfg, resolved.MacCwd),
-			PathPrepend:  cfg.Path,
-			Cwd:          resolved.MacCwd,
-			DevmShPath:   filepath.Join(resolved.MacCwd, "devm.sh"),
-			DevmMeShPath: filepath.Join(resolved.MacCwd, "devm.me.sh"),
-		})
-		if err != nil {
-			return err
-		}
-
-		return runBash(cmd.Context(), body, fnArgs)
+		return nil
 	},
 }
 
-// anyScriptFileExists reports whether devm.sh or devm.me.sh is present
-// in dir. LoadFunctions silently skips missing files, so an empty
-// function set alone can't distinguish "file absent" from "file present
-// but defines no top-level functions" — this probe separates them for
-// the error message.
-func anyScriptFileExists(dir string) bool {
-	for _, name := range []string{"devm.sh", "devm.me.sh"} {
-		if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
-			return true
-		}
+// runProjectFunction runs fn from project's approved config files,
+// which the daemon hands over only when the files in the project folder
+// match them. It returns the function's exit code.
+func runProjectFunction(ctx context.Context, ident identity.Config, project LocalProject, fn string, fnArgs []string) (int, error) {
+	dir, err := os.MkdirTemp("", "devm-run-")
+	if err != nil {
+		return 0, fmt.Errorf("approved scripts dir: %w", err)
 	}
-	return false
+	defer os.RemoveAll(dir)
+	run, err := client.New(ident).RunFunction(ctx, &hostv1.RunFunctionRequest{
+		Project: project.Name, Function: fn, MacCwd: project.MacCwd,
+	}, printWaiting)
+	if err != nil {
+		return 0, err
+	}
+	return runApprovedFunction(run, dir, fnArgs)
 }
 
-// resolveRunFunction validates that fn is a function defined somewhere
-// in the project's devm.sh / devm.me.sh. available is the merged
-// function set; devmShExists distinguishes "neither file is on disk"
-// from "file exists but declared zero top-level functions".
-func resolveRunFunction(available []string, fn, projectRoot string, devmShExists bool) error {
-	if !devmShExists {
-		return fmt.Errorf("no devm.sh in %s — nothing to run", projectRoot)
-	}
-	if len(available) == 0 {
-		return fmt.Errorf("devm.sh in %s defines no functions", projectRoot)
-	}
-	for _, a := range available {
-		if a == fn {
-			return nil
+// runApprovedFunction runs what the daemon handed over with bash: the
+// approved devm.sh and devm.me.sh are written to dir, a private temp
+// dir the script sources them from (its first argument, before the
+// function's), so the working copies in the project folder, which the
+// guest can rewrite at any time, are never read.
+func runApprovedFunction(run *hostv1.RunFunctionResponse, dir string, fnArgs []string) (int, error) {
+	for _, f := range run.GetFiles() {
+		name := f.GetName()
+		if name == "" || name == "." || name == ".." || name != filepath.Base(name) {
+			return 0, fmt.Errorf("project/run: the daemon named an approved script %q, which is not a plain file name", name)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), f.GetContent(), 0o600); err != nil {
+			return 0, fmt.Errorf("write approved %s: %w", name, err)
 		}
 	}
-	sorted := append([]string(nil), available...)
-	sort.Strings(sorted)
-	return fmt.Errorf("function %q not found; available: %s",
-		fn, strings.Join(sorted, ", "))
-}
-
-// buildHostEnv returns the env map to pass to scriptfile.RenderWrapper
-// for a host-side run. DEVM_SIDE=host and WORKSPACE=projectRoot are
-// injected; secret-marked env entries are dropped per the spec (scripts
-// don't see secret values on either side).
-func buildHostEnv(cfg schema.Config, projectRoot string) map[string]string {
-	env := make(map[string]string, len(cfg.Env)+2)
-	for k, v := range cfg.Env {
-		if v.IsSecret() {
-			continue
-		}
-		env[k] = v.Literal
-	}
-	env["WORKSPACE"] = projectRoot
-	env["DEVM_SIDE"] = "host"
-	return env
+	return runBash(string(run.GetScript()), append([]string{dir}, fnArgs...))
 }
 
 // buildBashArgs produces the argv for `bash -s`. The `--` separator
@@ -138,15 +118,12 @@ func exitCodeFromExitError(ee *exec.ExitError) int {
 	return ee.ExitCode()
 }
 
-// runBash feeds body to bash -s, passing fnArgs as positional args so
-// the function receives them as $1, $2, ..., and forwards SIGINT /
-// SIGTERM to the child so Ctrl-C during a long-running function
-// reaches it cleanly. Stdin / stdout / stderr are wired through.
-// On a non-zero bash exit, calls os.Exit with the child's exit code
-// directly — cobra's default error path would otherwise flatten any
-// code to 1 and print "exit status N" to stderr.
-func runBash(_ context.Context, body string, fnArgs []string) error {
-	bash := exec.Command("bash", buildBashArgs(fnArgs)...)
+// runBash feeds body to bash -s, passing args as its positional args,
+// and forwards SIGINT / SIGTERM to the child so Ctrl-C during a
+// long-running function reaches it cleanly. Stdin / stdout / stderr are wired through.
+// Returns bash's exit code, shell-style (exitCodeFromExitError).
+func runBash(body string, args []string) (int, error) {
+	bash := exec.Command("bash", buildBashArgs(args)...)
 	bash.Stdin = strings.NewReader(body)
 	bash.Stdout = os.Stdout
 	bash.Stderr = os.Stderr
@@ -158,7 +135,7 @@ func runBash(_ context.Context, body string, fnArgs []string) error {
 	bash.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	if err := bash.Start(); err != nil {
-		return fmt.Errorf("start bash: %w", err)
+		return 0, fmt.Errorf("start bash: %w", err)
 	}
 	pgid := bash.Process.Pid // same as pgid because Setpgid above
 
@@ -181,17 +158,13 @@ func runBash(_ context.Context, body string, fnArgs []string) error {
 	waitErr := bash.Wait()
 	close(done)
 	if waitErr == nil {
-		return nil
+		return 0, nil
 	}
-	// Preserve bash's exit code (including signal-death codes). cobra's
-	// default error handler would map any returned error to exit 1; we
-	// bypass it with os.Exit so shell chains like
-	// `devm run build && devm run deploy` short-circuit correctly.
 	var ee *exec.ExitError
 	if errors.As(waitErr, &ee) {
-		os.Exit(exitCodeFromExitError(ee))
+		return exitCodeFromExitError(ee), nil
 	}
-	return fmt.Errorf("bash: %w", waitErr)
+	return 0, fmt.Errorf("bash: %w", waitErr)
 }
 
 func init() {

@@ -20,6 +20,7 @@ def test_mutagen_setup_failure_tears_down(devm, workspace):
             },
         },
     )
+    devm.approve()
     r = subprocess.run([devm.path, "start"], cwd=str(workspace.path),
                        capture_output=True, timeout=180)
     assert r.returncode != 0, "start with unreachable repo must fail"

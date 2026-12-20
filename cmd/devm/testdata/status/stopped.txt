@@ -1,0 +1,14 @@
+Daemon:
+  state: running
+  binary: /usr/local/bin/devm
+  fingerprint: fp (matches CLI)
+
+Sandbox: p
+State:   stopped
+
+Sandbox stopped; config changes will apply on next `devm start`.
+
+Routing:
+  proxy:  (unreachable)
+
+LAN listener: not bound

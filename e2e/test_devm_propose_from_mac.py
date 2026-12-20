@@ -1,19 +1,20 @@
 """`devm propose --reason ...` run from the Mac side records
 attribution with source "mac" -- exercises cmd/devm/propose.go's
-runMacProposeWithClient POSTing to the daemon's Unix-socket
-/vm/propose?project=<name> handler.
+runPropose POSTing to the daemon's Unix-socket /project/propose
+route.
 
-No VM needed: recordProposal (internal/serviceapi/propose.go) reads
-the on-disk devm.yaml straight from the project's state dir and writes
+No VM needed: recordProposal (internal/host/propose.go) reads
+the on-disk config files straight from the project's folder and writes
 last-proposal.json; it never touches the sandbox.
 """
 from __future__ import annotations
 
 import json
 import subprocess
-from pathlib import Path
 
 import pytest
+
+from helpers.slot import RUNTIME_DIR
 
 pytestmark = pytest.mark.devm
 
@@ -29,7 +30,7 @@ def test_mac_side_propose_records_metadata(workspace, devm, sandbox_name):
     assert result.returncode == 0, result.stderr
 
     meta_path = (
-        Path.home() / "Library" / "Application Support" / "devm-e2e"
+        RUNTIME_DIR
         / sandbox_name / "last-proposal.json"
     )
     assert meta_path.exists(), f"no last-proposal.json at {meta_path}"

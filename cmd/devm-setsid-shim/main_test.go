@@ -2,6 +2,9 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mdubb86/devm/internal/logstore"
+	"github.com/mdubb86/devm/internal/setsidshim/shimargs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
@@ -28,21 +33,17 @@ import (
 func TestShim_ChildRunsInNewSession(t *testing.T) {
 	shim := buildShim(t)
 
-	// Target: a shell that prints its own PID ($$) then idles, so the
+	// Target: a shell that writes its own PID ($$) then idles, so the
 	// test can read the PID and query its session id directly.
-	cmd := exec.Command(shim, "sh", "-c", "echo $$; sleep 5")
-	stdout, err := cmd.StdoutPipe()
-	require.NoError(t, err)
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	cmd := shimCmd(t, shim, "sh", "-c", "echo $$ > "+pidFile+"; sleep 5")
 	require.NoError(t, cmd.Start())
 	t.Cleanup(func() {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 	})
 
-	line, err := bufio.NewReader(stdout).ReadString('\n')
-	require.NoError(t, err, "reading child PID from shim's stdout")
-	childPID, err := strconv.Atoi(strings.TrimSpace(line))
-	require.NoError(t, err, "parsing child PID %q", line)
+	childPID := readPID(t, pidFile)
 
 	childSID, err := unix.Getsid(childPID)
 	require.NoError(t, err)
@@ -60,7 +61,7 @@ func TestShim_ChildRunsInNewSession(t *testing.T) {
 func TestShim_PropagatesExitCode(t *testing.T) {
 	shim := buildShim(t)
 
-	cmd := exec.Command(shim, "sh", "-c", "exit 42")
+	cmd := shimCmd(t, shim, "sh", "-c", "exit 42")
 	err := cmd.Run()
 	require.Error(t, err)
 	exitErr, ok := err.(*exec.ExitError)
@@ -68,16 +69,61 @@ func TestShim_PropagatesExitCode(t *testing.T) {
 	assert.Equal(t, 42, exitErr.ExitCode())
 }
 
-// TestShim_UsageErrorWhenNoArgs — running the shim with no args
-// must exit non-zero with a usable message (not crash).
-func TestShim_UsageErrorWhenNoArgs(t *testing.T) {
+// TestShim_UsageErrors: a command line without the store, the source,
+// the -- or a child exits non-zero with the usage, and starts nothing.
+func TestShim_UsageErrors(t *testing.T) {
 	shim := buildShim(t)
+	store := filepath.Join(t.TempDir(), "store")
+	for name, args := range map[string][]string{
+		"no args":      nil,
+		"no store":     {"--source", "s", "--", "true"},
+		"no source":    {"--log-store", store, "--", "true"},
+		"no separator": {"--log-store", store, "--source", "s", "true"},
+		"no child":     {"--log-store", store, "--source", "s", "--"},
+		"stray arg":    {"--log-store", store, "--source", "s", "x", "--", "true"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := exec.Command(shim, args...).CombinedOutput()
+			var exitErr *exec.ExitError
+			require.ErrorAs(t, err, &exitErr)
+			assert.NotEqual(t, 0, exitErr.ExitCode())
+			assert.Contains(t, string(out), "usage: devm-setsid-shim --log-store DIR")
+			_, serr := os.Stat(store)
+			assert.ErrorIs(t, serr, os.ErrNotExist, "a usage error opened the store")
+		})
+	}
+}
 
-	err := exec.Command(shim).Run()
-	require.Error(t, err)
-	exitErr, ok := err.(*exec.ExitError)
-	require.True(t, ok)
-	assert.NotEqual(t, 0, exitErr.ExitCode())
+// A flag's value may be "--": the child starts after the "--" that
+// ends the flags, not at the first "--" anywhere.
+func TestParseArgs_FlagValueIsSeparator(t *testing.T) {
+	c, err := parseArgs([]string{"--log-store", "st", "--project", "--", "--source", "s", "--", "child", "--", "x"})
+	require.NoError(t, err)
+	assert.Equal(t, config{store: "st", source: "s", project: "--", child: []string{"child", "--", "x"}}, c)
+}
+
+// A "--" taken as a flag's value does not also end the flags.
+func TestParseArgs_SeparatorOnlyAsFlagValue(t *testing.T) {
+	_, err := parseArgs([]string{"--log-store", "st", "--source", "--", "child"})
+	assert.ErrorContains(t, err, `unexpected argument "child" before --`)
+	_, err = parseArgs([]string{"--log-store", "st", "--source", "--"})
+	assert.ErrorContains(t, err, "missing -- before the child command")
+}
+
+// The argument list devm starts the shim with parses back to what it
+// was built from.
+func TestParseArgs_ReadsWhatShimargsBuilds(t *testing.T) {
+	c, err := parseArgs(shimargs.Args("/s", "iron-proxy", "p", []string{"/bin/x", "--", "-a"}))
+	require.NoError(t, err)
+	assert.Equal(t, config{store: "/s", source: "iron-proxy", project: "p", child: []string{"/bin/x", "--", "-a"}}, c)
+	c, err = parseArgs(shimargs.Args("/s", "mutagen", "", []string{"/bin/x"}))
+	require.NoError(t, err)
+	assert.Equal(t, config{store: "/s", source: "mutagen", child: []string{"/bin/x"}}, c)
+}
+
+func TestParseArgs_MissingSeparator(t *testing.T) {
+	_, err := parseArgs([]string{"--log-store", "st", "--source", "s", "child"})
+	assert.ErrorContains(t, err, `unexpected argument "child" before --`)
 }
 
 // TestShim_ChildSurvivesShimDeath proves the shim's core job: when
@@ -91,7 +137,7 @@ func TestShim_ChildSurvivesShimDeath(t *testing.T) {
 	shim := buildShim(t)
 
 	// Launch shim with a sleep long enough to observe post-shim-death survival.
-	cmd := exec.Command(shim, "sleep", "30")
+	cmd := shimCmd(t, shim, "sleep", "30")
 	require.NoError(t, cmd.Start())
 	// Kill the shim on any early-exit path so a poll timeout doesn't
 	// leave a shim that eventually spawns a `sleep 30` orphan that
@@ -158,7 +204,7 @@ func TestShim_IgnoresSIGTERM(t *testing.T) {
 	shim := buildShim(t)
 
 	// Same probe shape as TestShim_ChildSurvivesShimDeath.
-	cmd := exec.Command(shim, "sleep", "30")
+	cmd := shimCmd(t, shim, "sleep", "30")
 	require.NoError(t, cmd.Start())
 	t.Cleanup(func() {
 		_ = cmd.Process.Kill()
@@ -201,49 +247,29 @@ func TestShim_IgnoresSIGTERM(t *testing.T) {
 	}
 }
 
-// TestShim_ChildSurvivesParentStdoutClose pins the invariant that
-// dropped in production and killed iron-proxy for everstone: when the
-// process on the OTHER side of the shim's inherited stdout pipe goes
-// away, iron-proxy's next write hits EPIPE. Go's runtime handler for
-// SIGPIPE on fd 1/2 terminates the process. That's how a daemon
-// restart (SIGTERM, SIGKILL, launchctl bootout — any exit) reaches
-// through the setsid boundary and kills iron-proxy despite the shim.
-//
-// This test simulates the daemon's pexec pipe: shim's stdout/stderr is
-// a fresh pipe the test owns. The child writes to stdout continuously
-// (like iron-proxy's request-audit log). The test closes the pipe's
-// read-end — the equivalent of the daemon dying. The child MUST stay
-// alive: the shim's job is to absorb the broken-pipe write and keep
-// the child unaware.
-//
-// Fails today because the shim currently passes its inherited stdout
-// through verbatim; the child inherits the pipe's write-end and dies
-// on the next write. Passes after the shim interposes a fresh pipe
-// and a tee-absorb goroutine.
-func TestShim_ChildSurvivesParentStdoutClose(t *testing.T) {
+// TestShim_ChildSurvivesADeadStderrAndAFailedStore pins the invariant
+// that once killed iron-proxy on every daemon restart: whatever the
+// shim's own stdio and store do, the child's writes always complete.
+// The shim's stdout and stderr are a pipe whose read-end is closed, as
+// the daemon's death leaves it, and the store cannot be opened, so the
+// shim's report of that hits a broken pipe. The child writes
+// continuously; it must stay alive.
+func TestShim_ChildSurvivesADeadStderrAndAFailedStore(t *testing.T) {
 	shim := buildShim(t)
 
 	r, w, err := os.Pipe()
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = r.Close(); _ = w.Close() })
+	require.NoError(t, r.Close())
+	t.Cleanup(func() { _ = w.Close() })
 
-	// Child writes "tick\n" continuously via `yes tick`. That's what
-	// makes the SIGPIPE cascade observable: as soon as the read-end
-	// closes, the very next write triggers it.
-	cmd := exec.Command(shim, "yes", "tick")
+	cmd := exec.Command(shim, "--log-store", unopenableStore(t), "--source", "s", "--", "yes", "tick")
 	cmd.Stdout = w
 	cmd.Stderr = w
 	require.NoError(t, cmd.Start())
-	// Close our copy of the write-end. Child + shim still hold theirs.
 	_ = w.Close()
 	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
 
-	// Locate the `yes` child of the shim. Under `go test ./...` peak
-	// fork storm, macOS deprioritises freshly-forked processes and the
-	// shim can take several seconds just to run Go's runtime init before
-	// it ever reaches its own fork/exec of the yes child; the siblings
-	// (TestShim_ChildSurvivesShimDeath, TestShim_IgnoresSIGTERM) use
-	// the same 10s budget for the same reason.
+	// Same 10s start budget as TestShim_ChildSurvivesShimDeath.
 	var childPID int
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
 		childPID = findNamedChildOf(t, cmd.Process.Pid, "yes")
@@ -254,31 +280,336 @@ func TestShim_ChildSurvivesParentStdoutClose(t *testing.T) {
 	}
 	require.NotZero(t, childPID, "expected `yes` child of shim %d", cmd.Process.Pid)
 
-	// Drain a little output to confirm the pipe is flowing end-to-end
-	// before we close it — otherwise a slow start could race the close.
-	if err := r.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-		t.Fatalf("SetReadDeadline: %v", err)
-	}
-	buf := make([]byte, 4096)
-	n, err := r.Read(buf)
-	require.NoError(t, err, "reading initial output from child")
-	require.NotZero(t, n, "expected child output before closing pipe")
-
-	// Close the pipe's read-end — this is the moment the daemon "dies".
-	// Any subsequent write from the child to stdout will EPIPE.
-	require.NoError(t, r.Close())
-
-	// Poll: the child must stay alive. Pre-fix, `yes` sees SIGPIPE on
-	// its next write and terminates within milliseconds.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if err := syscall.Kill(childPID, 0); err != nil {
-			t.Fatalf("child (pid %d) died after parent-pipe close: %v — "+
-				"shim did not absorb the broken-pipe write. iron-proxy "+
-				"dies the same way on real daemon shutdown.", childPID, err)
+			t.Fatalf("child (pid %d) died: %v — the shim stopped draining it", childPID, err)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// TestShim_WritesTheChildsLinesToTheStore: each line the child writes
+// on stdout or stderr is one INFO record in the store, with the line as
+// msg and the source and project the shim was given. A 3 MiB line is
+// three records in order, the second and third marked continued, and
+// the line after it is whole again.
+func TestShim_WritesTheChildsLinesToTheStore(t *testing.T) {
+	shim := buildShim(t)
+	store := filepath.Join(t.TempDir(), "store")
+	child := fmt.Sprintf("echo out-1; echo err-1 >&2; head -c %d /dev/zero | tr '\\0' x; echo; echo out-2; printf tail", 3<<20)
+
+	cmd := exec.Command(shim, "--log-store", store, "--source", "iron-proxy", "--project", "web", "--", "sh", "-c", child)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	require.NoError(t, cmd.Run(), "shim stderr: %s", stderr.String())
+	assert.Empty(t, stderr.String())
+
+	records, _, err := logstore.Since(store, time.Time{}, nil)
+	require.NoError(t, err)
+	var stdout, errs []logstore.Record
+	for _, r := range records {
+		assert.Equal(t, "INFO", r.Level)
+		assert.Equal(t, "iron-proxy", r.Source)
+		assert.Equal(t, "web", r.Project)
+		if strings.HasPrefix(r.Msg, "err-") {
+			errs = append(errs, r)
+		} else {
+			stdout = append(stdout, r)
+		}
+	}
+	require.Len(t, errs, 1)
+	assert.Equal(t, "err-1", errs[0].Msg)
+	assert.Empty(t, errs[0].Attrs)
+
+	require.Len(t, stdout, 6)
+	assert.Equal(t, "out-1", stdout[0].Msg)
+	for i, piece := range stdout[1:4] {
+		assert.Equal(t, strings.Repeat("x", 1<<20), piece.Msg, "piece %d", i)
+		if i == 0 {
+			assert.Empty(t, piece.Attrs, "the first piece is marked continued")
+		} else {
+			assert.Equal(t, map[string]any{"continued": true}, piece.Attrs, "piece %d", i)
+		}
+	}
+	assert.Equal(t, "out-2", stdout[4].Msg)
+	assert.Empty(t, stdout[4].Attrs, "the line after the long one is marked continued")
+	assert.Equal(t, "tail", stdout[5].Msg, "a last line with no newline is lost")
+
+	info, err := os.Stat(store)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o700), info.Mode().Perm())
+}
+
+// TestShim_WithoutProject: a shim given no project writes records with
+// no project key.
+func TestShim_WithoutProject(t *testing.T) {
+	shim := buildShim(t)
+	store := filepath.Join(t.TempDir(), "store")
+	require.NoError(t, exec.Command(shim, "--log-store", store, "--source", "mutagen", "--", "echo", "hi").Run())
+
+	records, _, err := logstore.Since(store, time.Time{}, nil)
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	assert.Equal(t, "hi", records[0].Msg)
+	assert.Equal(t, "mutagen", records[0].Source)
+	assert.NotContains(t, string(records[0].Raw), `"project"`)
+}
+
+// TestShim_WaitsForThePreviousShimsStore: a shim started while the
+// previous run's shim still holds the store waits for it to exit, then
+// writes its child's lines after the previous child's.
+func TestShim_WaitsForThePreviousShimsStore(t *testing.T) {
+	shim := buildShim(t)
+	tmp := t.TempDir()
+	store := filepath.Join(tmp, "store")
+	release := filepath.Join(tmp, "release")
+
+	first := exec.Command(shim, "--log-store", store, "--source", "s", "--", "sh", "-c",
+		"echo first; while [ ! -e "+release+" ]; do sleep 0.01; done")
+	require.NoError(t, first.Start())
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- first.Wait() }()
+	t.Cleanup(func() { _ = first.Process.Kill() })
+	require.Eventually(t, func() bool {
+		records, _, err := logstore.Since(store, time.Time{}, nil)
+		return err == nil && len(records) == 1
+	}, 10*time.Second, 10*time.Millisecond, "the first shim never stored its line")
+
+	second := exec.Command(shim, "--log-store", store, "--source", "s", "--", "echo", "second")
+	var stderr bytes.Buffer
+	second.Stderr = &stderr
+	require.NoError(t, second.Start())
+	secondDone := make(chan error, 1)
+	go func() { secondDone <- second.Wait() }()
+	t.Cleanup(func() { _ = second.Process.Kill() })
+
+	// The second shim's child finishes at once; the shim itself must
+	// still be waiting on the store.
+	select {
+	case err := <-secondDone:
+		t.Fatalf("the second shim exited (%v) while the first held the store; stderr: %s", err, stderr.String())
+	case <-time.After(500 * time.Millisecond):
+	}
+
+	require.NoError(t, os.WriteFile(release, nil, 0o644))
+	require.NoError(t, <-firstDone)
+	select {
+	case err := <-secondDone:
+		require.NoError(t, err, "stderr: %s", stderr.String())
+	case <-time.After(10 * time.Second):
+		t.Fatal("the second shim did not finish after the first exited")
+	}
+	assert.Empty(t, stderr.String())
+
+	records, _, err := logstore.Since(store, time.Time{}, nil)
+	require.NoError(t, err)
+	var msgs []string
+	for _, r := range records {
+		msgs = append(msgs, r.Msg)
+	}
+	assert.Equal(t, []string{"first", "second"}, msgs)
+}
+
+// TestShim_StoreOpenFailure: a store the shim cannot open is reported
+// on its stderr, naming the store, and the child still runs to
+// completion, its output drained though there is nowhere to put it.
+// When the child exits the shim reports how many lines it dropped.
+func TestShim_StoreOpenFailure(t *testing.T) {
+	shim := buildShim(t)
+	store := unopenableStore(t)
+	marker := filepath.Join(t.TempDir(), "finished")
+
+	// Far more output than a pipe holds, on both streams, so a shim that
+	// stopped draining would leave the child blocked on a write.
+	cmd := exec.Command(shim, "--log-store", store, "--source", "s", "--", "sh", "-c",
+		"yes tick 2>/dev/null | head -n 200000; yes tock 2>/dev/null | head -n 200000 >&2; touch "+marker+"; exit 3")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	require.NoError(t, cmd.Start())
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+
+	select {
+	case err := <-done:
+		var exitErr *exec.ExitError
+		require.ErrorAs(t, err, &exitErr)
+		assert.Equal(t, 3, exitErr.ExitCode(), "the child's exit code was not passed on")
+	case <-time.After(20 * time.Second):
+		t.Fatal("the child never finished: the shim stopped draining it")
+	}
+	_, err := os.Stat(marker)
+	require.NoError(t, err, "the child did not run to completion")
+	assert.Contains(t, stderr.String(), "devm-setsid-shim: open log store")
+	assert.Contains(t, stderr.String(), store)
+	assert.Contains(t, stderr.String(), "devm-setsid-shim: log store never opened; 400000 lines were dropped\n")
+}
+
+// TestShim_RetriesTheStoreUntilItOpens: a store that cannot be opened
+// when the shim starts is tried again until it opens. Meanwhile the
+// child's output is drained and dropped, so the child, writing far more
+// than a pipe holds, never blocks; once the store opens its first record
+// is a WARN counting the dropped lines, and the child's later lines
+// follow it. The failure is reported once however many tries fail.
+func TestShim_RetriesTheStoreUntilItOpens(t *testing.T) {
+	shim := buildShimWith(t, "-X main.storeRetry=20ms")
+	tmp := t.TempDir()
+	parent := filepath.Join(tmp, "parent")
+	require.NoError(t, os.WriteFile(parent, nil, 0o644))
+	store := filepath.Join(parent, "store")
+	written := filepath.Join(tmp, "written")
+	release := filepath.Join(tmp, "release")
+
+	// yes inherits the shim's ignored SIGPIPE, so it reports the pipe
+	// head closes; that report is not one of the lines counted here.
+	const ticks = 200000
+	cmd := exec.Command(shim, "--log-store", store, "--source", "s", "--project", "p", "--", "sh", "-c",
+		fmt.Sprintf("yes tick 2>/dev/null | head -n %d; touch %s; while [ ! -e %s ]; do sleep 0.01; done; echo after-1; echo after-2 >&2", ticks, written, release))
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	require.NoError(t, cmd.Start())
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(written)
+		return err == nil
+	}, 20*time.Second, 10*time.Millisecond, "the child blocked writing while the store could not be opened")
+	// Let several tries fail before the store can open.
+	time.Sleep(200 * time.Millisecond)
+	require.NoError(t, os.Remove(parent))
+	require.NoError(t, os.Mkdir(parent, 0o700))
+	require.Eventually(t, func() bool {
+		records, _, err := logstore.Since(store, time.Time{}, nil)
+		return err == nil && len(records) > 0
+	}, 10*time.Second, 10*time.Millisecond, "the shim never opened the store")
+	require.NoError(t, os.WriteFile(release, nil, 0o644))
+
+	select {
+	case err := <-done:
+		require.NoError(t, err, "stderr: %s", stderr.String())
+	case <-time.After(10 * time.Second):
+		t.Fatal("the shim did not finish after its child")
+	}
+
+	records, _, err := logstore.Since(store, time.Time{}, nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, records)
+	gap := records[0]
+	assert.Equal(t, "WARN", gap.Level)
+	assert.Equal(t, "s", gap.Source)
+	assert.Equal(t, "p", gap.Project)
+	require.IsType(t, json.Number(""), gap.Attrs["dropped"])
+	n, err := gap.Attrs["dropped"].(json.Number).Int64()
+	require.NoError(t, err)
+	dropped := int(n)
+	assert.Equal(t, fmt.Sprintf("log store open after %d lines were dropped", dropped), gap.Msg)
+	assert.Positive(t, dropped)
+
+	// Lines still in the pipe when the store opened are stored rather
+	// than dropped; either way none goes missing.
+	var stored int
+	var rest []string
+	for _, r := range records[1:] {
+		assert.Equal(t, "INFO", r.Level)
+		if r.Msg == "tick" {
+			stored++
+		} else {
+			rest = append(rest, r.Msg)
+		}
+	}
+	assert.Equal(t, ticks, dropped+stored)
+	assert.ElementsMatch(t, []string{"after-1", "after-2"}, rest)
+
+	assert.Equal(t, 1, strings.Count(stderr.String(), "devm-setsid-shim: open log store"), "stderr: %s", stderr.String())
+	assert.Contains(t, stderr.String(), store)
+	assert.Contains(t, stderr.String(), fmt.Sprintf("devm-setsid-shim: log store open after %d lines were dropped\n", dropped))
+}
+
+// TestShim_NoGapRecordWhenNothingWasDropped: a store that opens on a
+// later try before the child has written anything holds only the
+// child's lines, with no WARN record, since nothing was lost.
+func TestShim_NoGapRecordWhenNothingWasDropped(t *testing.T) {
+	shim := buildShimWith(t, "-X main.storeRetry=20ms")
+	tmp := t.TempDir()
+	parent := filepath.Join(tmp, "parent")
+	require.NoError(t, os.WriteFile(parent, nil, 0o644))
+	store := filepath.Join(parent, "store")
+	release := filepath.Join(tmp, "release")
+
+	cmd := exec.Command(shim, "--log-store", store, "--source", "s", "--", "sh", "-c",
+		"while [ ! -e "+release+" ]; do sleep 0.01; done; echo only")
+	stderrPipe, err := cmd.StderrPipe()
+	require.NoError(t, err)
+	require.NoError(t, cmd.Start())
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	lines := make(chan string, 16)
+	go func() {
+		defer close(lines)
+		sc := bufio.NewScanner(stderrPipe)
+		for sc.Scan() {
+			lines <- sc.Text()
+		}
+	}()
+	nextLine := func() string {
+		select {
+		case l, ok := <-lines:
+			require.True(t, ok, "the shim's stderr closed early")
+			return l
+		case <-time.After(10 * time.Second):
+			t.Fatal("no line on the shim's stderr")
+			return ""
+		}
+	}
+
+	// Make the store openable only once the first open has failed.
+	assert.Contains(t, nextLine(), "devm-setsid-shim: open log store")
+	require.NoError(t, os.Remove(parent))
+	require.NoError(t, os.Mkdir(parent, 0o700))
+	assert.Equal(t, "devm-setsid-shim: log store open after 0 lines were dropped", nextLine())
+	require.NoError(t, os.WriteFile(release, nil, 0o644))
+
+	_, open := <-lines
+	assert.False(t, open, "unexpected further stderr")
+	require.NoError(t, cmd.Wait())
+	records, _, err := logstore.Since(store, time.Time{}, nil)
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	assert.Equal(t, "INFO", records[0].Level)
+	assert.Equal(t, "only", records[0].Msg)
+}
+
+// unopenableStore returns a store path the shim cannot create: its
+// parent is a regular file.
+func unopenableStore(t *testing.T) string {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(file, nil, 0o644))
+	return filepath.Join(file, "store")
+}
+
+// shimCmd is the shim running child, with a store in a temp dir.
+func shimCmd(t *testing.T, shim string, child ...string) *exec.Cmd {
+	t.Helper()
+	store := filepath.Join(t.TempDir(), "store")
+	return exec.Command(shim, append([]string{"--log-store", store, "--source", "test", "--"}, child...)...)
+}
+
+// readPID waits for path to hold a PID and returns it.
+func readPID(t *testing.T, path string) int {
+	t.Helper()
+	var pid int
+	require.Eventually(t, func() bool {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return false
+		}
+		pid, err = strconv.Atoi(strings.TrimSpace(string(b)))
+		return err == nil
+	}, 10*time.Second, 10*time.Millisecond, "no pid in %s", path)
+	return pid
 }
 
 // findNamedChildOf returns the PID of a process whose command name is
@@ -326,9 +657,15 @@ func findSleepChildOf(t *testing.T, parentPID int) int {
 // buildShim compiles the shim into a temp dir and returns its path.
 func buildShim(t *testing.T) string {
 	t.Helper()
+	return buildShimWith(t, "")
+}
+
+// buildShimWith is buildShim linked with ldflags.
+func buildShimWith(t *testing.T, ldflags string) string {
+	t.Helper()
 	dir := t.TempDir()
 	out := filepath.Join(dir, "shim")
-	build := exec.Command("go", "build", "-o", out, ".")
+	build := exec.Command("go", "build", "-ldflags", ldflags, "-o", out, ".")
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build shim: %v\n%s", err, output)
 	}

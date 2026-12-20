@@ -19,37 +19,30 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"os/exec"
 	"sort"
 	"strings"
 	"sync"
 
+	"github.com/mdubb86/devm/internal/daemonlog"
 	"github.com/mdubb86/devm/internal/devmbundle"
 	"github.com/mdubb86/devm/internal/docker"
 	"github.com/mdubb86/devm/internal/guestbin"
+	"github.com/mdubb86/devm/internal/guestexec"
 	"github.com/mdubb86/devm/internal/mutagen"
 	"github.com/mdubb86/devm/internal/render"
 	"github.com/mdubb86/devm/internal/repohelpers"
-	"github.com/mdubb86/devm/internal/sandbox/tart"
 	"github.com/mdubb86/devm/internal/schema"
 	"github.com/mdubb86/devm/internal/scriptfile"
 )
 
-// tartExecer is the subset of *tart.Tart used by Provisioner. Defined as
-// an interface so tests can inject fakes without shelling out to tart.
-type tartExecer interface {
-	ExecWithRetry(ctx context.Context, name string, argv []string) tart.ExecResult
-	ExecStream(ctx context.Context, name string, stdin io.Reader, argv []string, onLine func(stream, line string)) (int, error)
-}
-
 // Provisioner ships the composed provisioning script to a Tart VM.
 type Provisioner struct {
-	Tart   tartExecer
+	Guest  guestexec.GuestExec
 	VMName string
 	Cfg    schema.Config
 
-	// CARootPEM is the contents of ~/Library/Application Support/devm/ca/root.crt.
+	// CARootPEM is the guest CA root (devmca.GuestCertPath).
 	// Threaded into devmbundle.Build's BuildInput so install.sh inside the
 	// guest installs it into /usr/local/share/ca-certificates/devm.crt and
 	// merges it into the trusted bundle via update-ca-certificates.
@@ -76,8 +69,8 @@ type Provisioner struct {
 	MacCwd string
 
 	// TLD is the daemon's identity TLD (identity.Config.TLD). Threaded
-	// into devmbundle.BuildInput so RenderGdevmServeUnit stamps it into
-	// the guest's gdevm-serve.service as Environment=DEVM_TLD=<tld> — the
+	// into devmbundle.BuildInput so RenderDevmServeUnit stamps it into
+	// the guest's devm-serve.service as Environment=DEVM_TLD=<tld> — the
 	// signal the guest-side preview mux reads via os.Getenv to decide
 	// whether to enable the preview.<project>.<tld> file-serving route.
 	TLD string
@@ -87,9 +80,16 @@ type Provisioner struct {
 	// as the root of RenderTemplates' scratch namespace.
 	DaemonRuntimeDir string
 
-	// StepTimeoutSeconds bounds every install:/startup: command in the
-	// composed script (render.ProvisionScriptInput.StepTimeoutSeconds). The
-	// daemon fills this from DEVM_INSTALL_STEP_TIMEOUT_S; zero means
+	// Templates are Cfg's template installers by basename
+	// (render.RenderTemplatesByBasename), shipped in the bundle. The
+	// start renders them once and records the same map as the
+	// baseline's TemplateContents, so the baseline holds exactly what
+	// the guest was given.
+	Templates map[string]string
+
+	// StepTimeoutSeconds bounds every devm.sh install()/startup() command
+	// in the composed script (render.ProvisionScriptInput.StepTimeoutSeconds). The
+	// start fills this from DEVM_INSTALL_STEP_TIMEOUT_S; zero means
 	// "unset" and RenderProvisionUserScript falls back to its own default.
 	StepTimeoutSeconds int
 
@@ -101,7 +101,7 @@ type Provisioner struct {
 	PackageRemoves []string
 
 	// MacTimezone is the Mac's IANA zone name, resolved by the CLI
-	// and passed through /vm/start. When non-empty, the bundle script
+	// and passed through startVM. When non-empty, the bundle script
 	// runs `timedatectl set-timezone <MacTimezone>` in the guest so
 	// user-visible timestamps match the Mac. Empty leaves the guest
 	// at UTC. See internal/hostinfo.ResolveMacTimezone.
@@ -110,9 +110,9 @@ type Provisioner struct {
 	// SSHClientConfig / SSHJumpClientPriv / SSHKnownHostsAppend /
 	// SSHAgentBridgeUnit are the four blobs install.sh stages under
 	// /opt/devm/ssh-client/ when the project's cfg.SSH is non-empty.
-	// The CLI fetches them from the daemon (POST /vm/ssh-bundle-fields)
-	// after /vm/start so the daemon's single SSH producer (serviceapi's
-	// computeSSHBundleFields) stays the one write path. All four are
+	// The daemon's start fills them once the VM is up, from its single
+	// SSH producer (the host's computeSSHBundleFields), which stays the
+	// one write path. All four are
 	// nil when cfg.SSH is empty; the bundle writers skip each nil entry.
 	SSHClientConfig     []byte
 	SSHJumpClientPriv   []byte
@@ -173,79 +173,87 @@ func IsPostInstallFailure(err error) bool {
 }
 
 // RunBundle ships the bundle-extract prerequisites (render.
-// RenderProvisionBundleScript) plus the bundle tar in ONE streaming `tart
-// exec -i`, run while softnet is OPEN, before mutagen sync setup. It sets
+// RenderProvisionBundleScript) plus the bundle tar on stdin in ONE guest
+// command, run while softnet is OPEN, before mutagen sync setup. It sets
 // p.firstBoot (read by RunUser's and RunEnforced's scriptInput too) from
-// the guest's first-boot marker. Every streamed line is written to w
-// (diagnostic capture) and forwarded to onLine (stage-marker parsing /
-// spinner — may be nil). The script's exit code is the whole result: a
-// non-zero exit returns a *StepFailure classified by the last stage the
-// script reached.
-func (p *Provisioner) RunBundle(ctx context.Context, w io.Writer, onLine func(stream, line string)) error {
-	p.firstBoot = !p.markerExists(ctx)
+// the guest's first-boot marker. Every line the script writes, on either
+// stream, goes to onLine (may be nil) as the guest wrote it. The
+// script's exit code is the whole result: a non-zero exit returns a
+// *StepFailure classified by the last stage the script reached.
+func (p *Provisioner) RunBundle(ctx context.Context, onLine func(stream, line string)) error {
+	marker, err := p.markerExists(ctx)
+	if err != nil {
+		return &StepFailure{Step: "extract", Err: err}
+	}
+	p.firstBoot = !marker
 
 	body, err := p.buildBundle()
 	if err != nil {
 		return &StepFailure{Step: "extract", Err: err}
 	}
 
-	in, err := p.scriptInput()
+	in, err := p.scriptInput(ctx)
 	if err != nil {
 		return &StepFailure{Step: "extract", Err: err}
 	}
 	script := render.RenderProvisionBundleScript(in)
-	return p.execScript(ctx, script, bytes.NewReader(body), w, onLine)
+	return p.execScript(ctx, script, bytes.NewReader(body), onLine)
 }
 
 // RunUser ships the user-declared-work half of provisioning (render.
-// RenderProvisionUserScript) in ONE streaming `tart exec -i`, run while
-// softnet is still OPEN, after mutagen sync has hydrated the workspace and
-// before the ENFORCED flip. No bundle is sent on stdin — RunBundle already
+// RenderProvisionUserScript) in ONE guest command, run while softnet is
+// still OPEN, after mutagen sync has hydrated the workspace and before
+// the ENFORCED flip. No bundle is sent on stdin — RunBundle already
 // extracted /opt/devm. Same StepFailure classification and streaming
-// behavior as RunBundle. Callers must call RunBundle first so p.firstBoot
-// is set from the guest's marker.
-func (p *Provisioner) RunUser(ctx context.Context, w io.Writer, onLine func(stream, line string)) error {
-	in, err := p.scriptInput()
+// behavior as RunBundle. Callers must call RunBundle first so
+// p.firstBoot is set from the guest's marker.
+func (p *Provisioner) RunUser(ctx context.Context, onLine func(stream, line string)) error {
+	in, err := p.scriptInput(ctx)
 	if err != nil {
 		return &StepFailure{Step: "install", Err: err}
 	}
 	script := render.RenderProvisionUserScript(in)
-	return p.execScript(ctx, script, nil, w, onLine)
+	return p.execScript(ctx, script, nil, onLine)
 }
 
 // RunEnforced ships the ENFORCED-egress half of provisioning (render.
-// RenderProvisionEnforcedScript) in ONE streaming `tart exec -i`, run
-// immediately after softnet has been flipped to ENFORCED. No bundle is sent
-// on stdin — /opt/devm was already extracted by RunBundle. Same
-// StepFailure classification and streaming behavior as RunBundle/RunUser.
-// Callers must call RunBundle first so p.firstBoot is set from the guest's
+// RenderProvisionEnforcedScript) in ONE guest command, run immediately
+// after softnet has been flipped to ENFORCED. No bundle is sent on stdin
+// — /opt/devm was already extracted by RunBundle. Same StepFailure
+// classification and streaming behavior as RunBundle/RunUser. Callers
+// must call RunBundle first so p.firstBoot is set from the guest's
 // marker.
-func (p *Provisioner) RunEnforced(ctx context.Context, w io.Writer, onLine func(stream, line string)) error {
-	in, err := p.scriptInput()
+func (p *Provisioner) RunEnforced(ctx context.Context, onLine func(stream, line string)) error {
+	in, err := p.scriptInput(ctx)
 	if err != nil {
 		return &StepFailure{Step: "enforce", Err: err}
 	}
 	script := render.RenderProvisionEnforcedScript(in)
-	return p.execScript(ctx, script, nil, w, onLine)
+	return p.execScript(ctx, script, nil, onLine)
 }
 
-// execScript is the shared ExecStream + stage-classification plumbing
-// RunBundle, RunUser, and RunEnforced all use.
-func (p *Provisioner) execScript(ctx context.Context, script []byte, stdin io.Reader, w io.Writer, onLine func(stream, line string)) error {
+// execScript runs script in the guest, passing each output line to
+// onLine and classifying a failure by the last stage marker seen. A line
+// over guestexec's limit fails the script, after the rest of its output
+// has been passed on.
+func (p *Provisioner) execScript(ctx context.Context, script []byte, stdin io.Reader, onLine func(stream, line string)) error {
 	var st stageTracker
-	wrapped := func(stream, line string) {
-		st.observe(line)
-		if w != nil {
-			fmt.Fprintln(w, line)
-		}
-		if onLine != nil {
-			onLine(stream, line)
-		}
+	lines := func(stream string) io.WriteCloser {
+		return guestexec.NewLineWriter(func(line string) {
+			st.observe(line)
+			if onLine != nil {
+				onLine(stream, line)
+			}
+		})
 	}
-
-	exit, err := p.Tart.ExecStream(ctx, p.VMName, stdin,
-		[]string{"bash", "-c", string(script)}, wrapped)
-	if err != nil {
+	stdout, stderr := lines("stdout"), lines("stderr")
+	exit, err := p.Guest.Run(ctx, p.VMName, guestexec.Command{
+		Argv:   []string{"bash", "-c", string(script)},
+		Stdin:  stdin,
+		Stdout: stdout,
+		Stderr: stderr,
+	})
+	if err = errors.Join(err, stdout.Close(), stderr.Close()); err != nil {
 		return &StepFailure{Step: st.current(), Err: err}
 	}
 	if exit != 0 {
@@ -255,13 +263,13 @@ func (p *Provisioner) execScript(ctx context.Context, script []byte, stdin io.Re
 }
 
 // scriptInput assembles the ProvisionScriptInput from the project config.
-func (p *Provisioner) scriptInput() (render.ProvisionScriptInput, error) {
+func (p *Provisioner) scriptInput(ctx context.Context) (render.ProvisionScriptInput, error) {
 	// Emit the gitconfig when either repo bindings exist OR the git
 	// identity resolves — otherwise a bare workspace with an
 	// identity-only config gets no /home/devm/.gitconfig at all.
 	// .git-credentials still only ships when there are bindings.
 	var creds, gitconfig string
-	bindings := p.repoBindings()
+	bindings := p.repoBindings(ctx)
 	identity := p.gitIdentity()
 	if len(bindings) > 0 || identity.UserName != "" || identity.UserEmail != "" {
 		creds, gitconfig = render.RenderGitCredentials(bindings, identity)
@@ -366,11 +374,12 @@ func (p *Provisioner) gitIdentity() render.GitIdentity {
 // repoBindings flattens p.Cfg.Repos (sorted by key for deterministic
 // output) into the slice RenderGitCredentials consumes. An entry's URL
 // is used verbatim when set; a nil URL (the primary, per schema
-// validation) derives from `git remote get-url origin` in p.MacCwd. An
-// entry with no secret needs no injected credential and is skipped, as
-// is an entry whose URL fails to derive (logged, not fatal — the rest
-// of provisioning should still proceed).
-func (p *Provisioner) repoBindings() []render.RepoBinding {
+// validation) is the git origin approved with the config
+// (p.Cfg.Files.Origin), never the folder's live one. An entry with no
+// secret needs no injected credential and is skipped, as is an entry
+// with no approved origin (logged, not fatal — the rest of provisioning
+// should still proceed).
+func (p *Provisioner) repoBindings(ctx context.Context) []render.RepoBinding {
 	names := make([]string, 0, len(p.Cfg.Repos))
 	for name := range p.Cfg.Repos {
 		names = append(names, name)
@@ -387,12 +396,12 @@ func (p *Provisioner) repoBindings() []render.RepoBinding {
 		if r.URL != nil {
 			url = *r.URL
 		} else {
-			derived, err := repohelpers.DeriveRepoURL(p.MacCwd)
+			approved, err := repohelpers.ApprovedRepoURL(name, p.Cfg.Files.Origin)
 			if err != nil {
-				log.Printf("provision: repos.%s: derive URL from %s: %v", name, p.MacCwd, err)
+				daemonlog.Infof(ctx, "provision: %v", err)
 				continue
 			}
-			url = derived
+			url = approved
 		}
 		bindings = append(bindings, render.RepoBinding{URL: url, Secret: r.Secret})
 	}
@@ -412,30 +421,21 @@ func (p *Provisioner) buildBundle() ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("extract mutagen agent: %w", err)
 	}
-	devmSh, err := devmbundle.ReadOptionalFile(p.MacCwd, "devm.sh")
-	if err != nil {
-		return nil, fmt.Errorf("read devm.sh: %w", err)
-	}
-	devmMeSh, err := devmbundle.ReadOptionalFile(p.MacCwd, "devm.me.sh")
-	if err != nil {
-		return nil, fmt.Errorf("read devm.me.sh: %w", err)
-	}
 	in := devmbundle.BuildInput{
 		Cfg:                    p.Cfg,
-		RepoRoot:               p.WorkspaceVMPath,
-		DaemonRuntimeDir:       p.DaemonRuntimeDir,
+		Templates:              p.Templates,
 		TLD:                    p.TLD,
 		CARootPEM:              p.CARootPEM,
 		SSHAuthorizedPubkey:    p.SSHAuthorizedPubkey,
 		SSHHostPriv:            p.SSHHostPriv,
 		SSHHostPub:             p.SSHHostPub,
-		Gdevm:                  guestbin.Gdevm(),
+		GuestDevm:              guestbin.Devm(),
 		CommandsManifest:       commandsManifest,
 		MutagenAgentLinuxArm64: mutagenAgent,
 		MutagenVersion:         strings.TrimPrefix(mutagen.EmbeddedVersion(), "v"),
 		SizingConf:             render.RenderSizingConf(p.Cfg),
-		DevmSh:                 devmSh,
-		DevmMeSh:               devmMeSh,
+		DevmSh:                 p.Cfg.Files.DevmSH,
+		DevmMeSh:               p.Cfg.Files.DevmMeSH,
 	}
 	if p.Cfg.DockerEnabled() {
 		in.DockerRuncShim = docker.Shim()
@@ -443,7 +443,7 @@ func (p *Provisioner) buildBundle() ([]byte, error) {
 	}
 	if p.Cfg.SSH != nil && len(*p.Cfg.SSH) > 0 {
 		if p.SSHClientConfig == nil {
-			return nil, fmt.Errorf("ssh bundle fields: cfg.SSH is non-empty but SSHClientConfig is nil — caller must POST /vm/ssh-bundle-fields after /vm/start and splat the response into the Provisioner")
+			return nil, fmt.Errorf("ssh bundle fields: cfg.SSH is non-empty but SSHClientConfig is nil — the start must fill the Provisioner's SSH fields from computeSSHBundleFields")
 		}
 		in.SSHClientConfig = p.SSHClientConfig
 		in.SSHJumpClientPriv = p.SSHJumpClientPriv
@@ -490,19 +490,31 @@ const provisionedMarker = "/var/lib/devm/provisioned"
 
 // markerExists reports whether the first-boot marker is present in the guest.
 //
-// ExecWithRetry, not Exec: this is the first guest call after boot, and a
-// transient guest-agent transport drop here would misclassify a restart as a
-// first boot — re-running the apt/install:/docker steps, where they fail and
-// tear down a healthy VM. A genuine "marker absent" is a clean exit 1 (not a
-// transport flake), so it is not retried.
-func (p *Provisioner) markerExists(ctx context.Context) bool {
-	return p.Tart.ExecWithRetry(ctx, p.VMName, []string{"test", "-f", provisionedMarker}).ExitCode == 0
+// Retried on a transport error: this is the first guest call after boot,
+// and a transient guest-agent transport drop here would misclassify a
+// restart as a first boot — re-running the apt/install:/docker steps,
+// where they fail and tear down a healthy VM. A genuine "marker absent" is
+// a clean exit 1, not a transport error, so it is not retried.
+func (p *Provisioner) markerExists(ctx context.Context) (bool, error) {
+	code, err := guestexec.RunRetryTransport(ctx, p.Guest, p.VMName, guestexec.Command{
+		Argv: []string{"test", "-f", provisionedMarker},
+	})
+	if err != nil {
+		return false, fmt.Errorf("check the first-boot marker: %w", err)
+	}
+	switch code {
+	case 0:
+		return true, nil
+	case 1:
+		return false, nil
+	}
+	return false, fmt.Errorf("check the first-boot marker: test -f %s exited %d", provisionedMarker, code)
 }
 
 // stageTracker records the most recent `::devm:stage:<name>::` marker seen
 // on the streamed output, so a script failure can be classified by the
 // stage it had reached. observe is called concurrently from the stdout and
-// stderr scan goroutines, so it locks.
+// stderr copy goroutines, so it locks.
 type stageTracker struct {
 	mu    sync.Mutex
 	stage string

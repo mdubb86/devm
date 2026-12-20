@@ -7,6 +7,8 @@ instead of four.
 
 What this pins:
   - Cold-create path brings the VM to 'running' state.
+  - The start's daemon records carry the project: `devm logs --source
+    daemon --project <vm>` returns them, and only records about <vm>.
   - tart exec (via tart_sandbox.exec) works on the running VM.
   - tart exec propagates the inner command's exit code, both a zero
     and a non-zero (17) exit (was test_55).
@@ -30,14 +32,35 @@ What it doesn't cover (tested elsewhere):
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import pytest
+
+from helpers.daemon_log import daemon_log_since
 
 pytestmark = pytest.mark.devm
 
 
 @pytest.mark.slow
 @pytest.mark.timeout(900)  # first-time devm-base build via the autouse fixture is ~5 min
-def test_cold_start_exec_bash_identity(tart_sandbox):
+def test_cold_start_exec_bash_identity(devm, request):
+    # t0 has to precede the fixture's `devm start`, so the fixture is
+    # requested here rather than in the signature.
+    t0 = datetime.now(timezone.utc)
+    tart_sandbox = request.getfixturevalue("tart_sandbox")
+
+    # ---- The start's daemon records carry the project. ----
+    project = tart_sandbox.name
+    records = daemon_log_since(devm.path, t0, project=project)
+    msgs = [r["msg"] for r in records]
+    for want in (f"start: {project}: begun", f"start: {project}: succeeded"):
+        assert want in msgs, (
+            f"no daemon record {want!r} under --project {project}; got:\n"
+            + "\n".join(msgs[-50:])
+        )
+    strays = [r for r in records if r.get("project") != project]
+    assert not strays, f"--project {project} returned records about another project: {strays!r}"
+
     # ---- (was test_50) Cold-create path brings the VM to 'running'
     # ---- state; tart exec works on it. ----
     current = tart_sandbox.state()

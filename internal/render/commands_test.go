@@ -77,3 +77,23 @@ func TestRenderCommandsManifest_Deterministic(t *testing.T) {
 		assert.Equal(t, first, again, "manifest must be byte-identical across runs")
 	}
 }
+
+// A repo whose label derives from the project folder cannot have a
+// guest path without one: the manifest must refuse rather than send the
+// guest's `run` dispatcher to the bare home directory.
+func TestRenderCommandsManifest_RefusesAnEmptyGuestPath(t *testing.T) {
+	cfg := schema.Config{
+		Project: schema.Project{Name: "pieceworks"},
+		Repos: map[string]schema.RepoConfig{
+			"pieceworks": {Commands: []string{"deep-check"}},
+		},
+	}
+	// "/x/..." derives the label "..": a guest path outside the guest home.
+	for _, macCwd := range []string{"", ".", "/", "/x/..."} {
+		body, err := RenderCommandsManifest(cfg, macCwd)
+		require.Error(t, err, "macCwd %q", macCwd)
+		assert.Nil(t, body)
+		assert.Contains(t, err.Error(), `repos.pieceworks`)
+		assert.Contains(t, err.Error(), "guest path")
+	}
+}

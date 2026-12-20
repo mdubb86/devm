@@ -27,18 +27,21 @@ import json
 import socket
 import subprocess
 import time
-from pathlib import Path
+from datetime import datetime, timezone
 
 import pytest
 
+from helpers.daemon_log import daemon_log_matching, daemon_log_msgs
+from helpers.pool import book_address
+from helpers.slot import HELPER_SOCKET, SSH_CONFIG
+
 pytestmark = pytest.mark.devm
 
-E2E_RUNTIME_DIR = Path.home() / "Library/Application Support/devm-e2e"
-E2E_HELPER_SOCK = "/var/run/devm-e2e-helper.sock"
-E2E_ERR_LOG = Path.home() / "Library/Logs/com.devm.e2e.service.err.log"
+E2E_HELPER_SOCK = str(HELPER_SOCKET)
 
 
 def _cold_start(devm, workspace) -> None:
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path),
@@ -52,9 +55,8 @@ def _cold_start(devm, workspace) -> None:
 
 
 def _project_ip(slug: str) -> str:
-    snap = json.loads((E2E_RUNTIME_DIR / "state" / f"{slug}.json").read_text())
-    ip = snap.get("project_ip", "")
-    assert ip, f"state snapshot for {slug} has no project_ip: {snap}"
+    ip = book_address(slug)
+    assert ip, f"the address book holds no address for {slug}"
     return ip
 
 
@@ -68,7 +70,7 @@ def _assert_ssh_whoami(vm_name: str, deadline_s: float = 90.0) -> None:
     last = None
     while time.monotonic() < end:
         r = subprocess.run(
-            ["ssh", "-F", str(E2E_RUNTIME_DIR / "ssh_config"),
+            ["ssh", "-F", str(SSH_CONFIG),
              "-o", "ConnectTimeout=5", f"devm-{vm_name}", "whoami"],
             capture_output=True, text=True, timeout=20,
         )
@@ -126,7 +128,7 @@ def test_ssh_after_teardown_start_skips_squatted_ip(devm, workspace):
     )
 
     # --- Squat the freed IP's :22, then start again ---
-    err_log_offset = E2E_ERR_LOG.stat().st_size if E2E_ERR_LOG.exists() else 0
+    t0 = datetime.now(timezone.utc)
     squatter = _squat(first_ip, 22)
     try:
         _cold_start(devm, workspace)
@@ -145,13 +147,12 @@ def test_ssh_after_teardown_start_skips_squatted_ip(devm, workspace):
         # known_hosts: success proves the right VM answers on :22.
         _assert_ssh_whoami(workspace.vm_name)
 
-        # The skip must be loud in the daemon's error log.
-        assert E2E_ERR_LOG.exists(), f"expected daemon error log at {E2E_ERR_LOG}"
-        with E2E_ERR_LOG.open() as f:
-            f.seek(err_log_offset)
-            tail = f.read()
-        assert f"pool IP {first_ip}:22 is held by a listener outside daemon state" in tail, (
-            f"expected squat-skip error in daemon err log, got:\n{tail}"
+        # The skip must be loud in the daemon's log.
+        skips = daemon_log_matching(
+            devm.path, t0, f"pool IP {first_ip}:22 is held by a socket outside daemon state",
         )
+        tail = "\n".join(daemon_log_msgs(devm.path, t0))
+        assert skips, f"expected squat-skip error in daemon log, got:\n{tail}"
+        assert all(r["level"] == "ERROR" for r in skips), skips
     finally:
         squatter.close()

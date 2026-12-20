@@ -1,16 +1,16 @@
 """Verify the emitted ssh_config Host block uses `HostName <proj>.e2e.test`
 and `Port 22` (not a raw loopback IP / picked host port) — the B3
 retirement of `SSHHostPort` in favor of a fixed `:22` on the project's
-allocated ProjectIP, DNS-resolved (internal/serviceapi/sshconfig/
+allocated ProjectIP, DNS-resolved (internal/operator/sshconfig/
 sshconfig.go's `blockTmpl`; see docs/superpowers/specs/
 2026-07-19-per-project-bind-isolation-design.md's SSH section). Also
 verifies `ssh` actually connects using that config.
 
 Adapted from the task-7 brief's sketch:
   - The brief's draft read the ssh_config from a hardcoded
-    `~/Library/Application Support/devm/ssh_config` — this reuses
-    test_93_ssh_access.py's already-proven `_get_runtime_dir()` helper,
-    which points at the bootstrapped devm-e2e install's runtime dir.
+    `~/Library/Application Support/devm/ssh_config` — this reads it
+    from helpers.slot.RUNTIME_DIR, the bootstrapped devm-e2e install's
+    runtime dir.
   - The brief's connectivity check ran bare `ssh devm-<proj>`, which
     only works if the user's own `~/.ssh/config` already `Include`s
     devm's ssh_config (a one-time manual step, not guaranteed in a
@@ -29,26 +29,21 @@ from __future__ import annotations
 
 import subprocess
 import time
-from pathlib import Path
 
 import pytest
+
+from helpers.slot import SSH_CONFIG
 
 pytestmark = pytest.mark.devm
 
 
-def _get_runtime_dir() -> Path:
-    """The bootstrapped devm-e2e daemon's runtime directory. Mirrors
-    test_93_ssh_access.py's helper of the same name."""
-    return Path.home() / "Library" / "Application Support" / "devm-e2e"
-
-
 @pytest.mark.timeout(400)
 def test_ssh_config_uses_hostname_and_port_22(devm, workspace):
-    runtime_dir = _get_runtime_dir()
-    ssh_config = runtime_dir / "ssh_config"
+    ssh_config = SSH_CONFIG
 
     workspace.write_devmyaml()
 
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=300,

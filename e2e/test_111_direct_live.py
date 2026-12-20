@@ -3,8 +3,8 @@ no shell, no teardown, no VM bounce.
 
 Modeled on test_92_iron_proxy_reconcile.py (edit devm.yaml → `devm
 reconcile` → assert new behavior live, on the SAME running VM,
-tart-PID-unchanged bounce proof) crossed with test_37_route_vm.py's
-`/routes` probe, and reuses test_91_docker.py's docker-in-VM scaffold.
+tart-PID-unchanged bounce proof) crossed with a probe of the daemon's
+`/routes` endpoint, and reuses test_91_docker.py's docker-in-VM scaffold.
 The design doc's `KindServiceDirectChange` bucket is `BucketLive` with
 a real `ApplyLive` path (NOT the "classified live but silently
 deferred to next cold-start" trap `KindPortAdd` falls into) — this
@@ -23,43 +23,35 @@ Sequence:
      but `direct: false` (proxied — the default). Baseline: DNS
      answers the project's pool IP (`127.42.0.N`).
   2. Start the `nc` listener container, published at the declared port.
-  3. Flip `direct: true`, `devm reconcile` (no shell). Assert: DNS
-     still answers the pool IP (unchanged — post-B3 DNS never
-     distinguishes direct from non-direct); the port's banner is
+  3. Flip `direct: true`, `devm reconcile` (no shell). Assert: the
+     daemon's route is marked direct; Mac-side DNS still answers the
+     pool IP; in-guest DNS answers loopback for the hostname (softnet's
+     direct set, so guest traffic stays in-guest); the port's banner is
      readable from the Mac.
-  4. Flip back to `direct: false`, `devm reconcile`. Assert: DNS still
-     answers the pool IP; the port is NO LONGER reachable from the Mac
-     (softnet's direct listener is torn down once the route is
-     withdrawn) — the direct/non-direct signal lives in reachability,
-     not DNS.
+  4. Flip back to `direct: false`, `devm reconcile`. Assert: the route
+     is no longer direct; Mac-side DNS still answers the pool IP;
+     in-guest DNS is back to softnet's hairpin address (192.0.2.2).
+     The port stays exposed on the pool IP either way:
+     `computeExposeMap` exposes every service with a hostname and a
+     port, so `direct:` changes routing and guest DNS, not Mac
+     reachability.
 
 Throughout, the VM's `tart run` PID is checked unchanged (mirrors
 test_92's bounce-proof) — direct changes must never recreate the VM.
 
 What this pins:
-  - Live add: softnet route re-push + DNS answer change, all without
-    `devm shell`/teardown, made visible via Mac-side reachability.
-  - Live withdraw: the SAME machinery in reverse — DNS reverts, and
-    (crucially) the port actually stops being reachable, not just
-    that the config LOOKS reverted.
+  - Live add: route flag + in-guest DNS change, all without
+    `devm shell`/teardown; the service is reachable from the Mac.
+  - Live withdraw: the same two signals revert — the guest resolver
+    actually answers differently, not just the config.
   - No VM bounce for either direction.
 
 What it doesn't cover (tested elsewhere):
-  - Cold-start-time correctness (routes/nft/Caddyfile/split-horizon
+  - Cold-start-time correctness (routes/nft/split-horizon
     freshly provisioned) — test_110.
   - Persistence across `devm stop`/reboot and the docker-vs-host-process
     firewall gate — test_112.
   - `direct: true` without hostname validation — test_113.
-
-KNOWN GAP (reconcile stdout): `internal/orchestrator/format.go`'s
-`formatChange`/`changeKindJSON` switches enumerate every other
-`reconcile.Kind*` constant but have NO case for
-`KindServiceDirectChange` — a direct flip currently renders as the
-literal string `"(unknown change)"` in `devm reconcile` output (text
-mode) and `"unknown"` (JSON mode), even though the underlying
-live-apply (this test's real subject) works. Filed as a follow-up;
-this test does not assert on `reconcile` stdout text for that reason —
-only on functional behavior (DNS/reachability).
 """
 from __future__ import annotations
 
@@ -75,7 +67,6 @@ from helpers.direct import (
     dig_a as _dig_a,
     dns_addr as _dns_addr,
     get_routes as _get_routes,
-    tcp_connect as _tcp_connect,
     tcp_read_banner as _tcp_read_banner,
 )
 from helpers.exec_retry import devm_exec_with_retry
@@ -86,6 +77,11 @@ pytestmark = pytest.mark.devm
 # happen to run concurrently against distinct VMs.
 DIRECT_PORT = 54422
 CONTAINER_PORT = 9100
+
+# softnet's in-guest .test answers (internal/softnet/contract.go):
+# HostLoopIP for a direct hostname, InterceptedTestIP for every other.
+GUEST_DIRECT_ANSWER = "127.0.0.1"
+GUEST_HAIRPIN_ANSWER = "192.0.2.2"
 
 
 def _tart_pid(vm_name: str) -> int | None:
@@ -99,15 +95,37 @@ def _tart_pid(vm_name: str) -> int | None:
     return int(pids[0]) if pids else None
 
 
+def _route_for(project_id: str, hostname: str) -> dict:
+    routes = _get_routes()
+    entry = next(
+        (e for e in routes.get(project_id, []) if e["hostname"] == hostname),
+        None,
+    )
+    assert entry is not None, (
+        f"no route for {hostname!r}: {routes.get(project_id)}"
+    )
+    return entry
+
+
+def _guest_resolve(workspace, devm, hostname: str) -> str:
+    """First address `getent hosts` returns inside the guest."""
+    devm.approve()
+    r = subprocess.run(
+        [devm.path, "exec", "getent", "hosts", hostname],
+        cwd=str(workspace.path), capture_output=True, text=True, timeout=60,
+    )
+    assert r.returncode == 0, (
+        f"in-guest getent hosts {hostname} failed (rc={r.returncode}):\n"
+        f"stdout={r.stdout!r}\nstderr={r.stderr!r}"
+    )
+    return r.stdout.split()[0]
+
+
 def _set_direct(workspace, devm, value: bool) -> None:
-    # devm.yaml is host-immutable (config-lock) while the VM runs; unlock
-    # before editing. The `devm reconcile` each caller runs right after
-    # this re-locks it (unlock -> edit -> reconcile always ends locked,
-    # per test_120_config_lock.py), so each call needs its own unlock.
-    devm.unlock()
     cfg = yaml.safe_load(workspace.devm_yaml_path.read_text())
     cfg["services"]["nc"]["direct"] = value
     workspace.devm_yaml_path.write_text(yaml.safe_dump(cfg, sort_keys=False))
+    devm.approve()
 
 
 @pytest.mark.slow
@@ -121,6 +139,7 @@ def test_direct_live_add_and_withdraw(workspace, devm, sandbox_name):
         },
     )
 
+    devm.approve()
     start = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=480,
@@ -173,20 +192,22 @@ def test_direct_live_add_and_withdraw(workspace, devm, sandbox_name):
             f"stderr={reconcile.stderr.decode()!r}"
         )
 
-        routes = _get_routes()
-        entry = next(
-            (e for e in routes.get(project_id, []) if e["hostname"] == hostname),
-            None,
-        )
-        assert entry is not None and entry.get("direct") is True, (
+        entry = _route_for(project_id, hostname)
+        assert entry.get("direct") is True, (
             f"route for {hostname!r} not marked direct after reconcile: "
-            f"{routes.get(project_id)}"
+            f"{entry}"
         )
 
         answer = _dig_a(hostname, dns_host, dns_port)
         assert answer == pool, (
             f"after live direct-add, DNS should answer the pool IP "
             f"{pool!r} for {hostname!r}; got {answer!r}"
+        )
+
+        guest_answer = _guest_resolve(workspace, devm, hostname)
+        assert guest_answer == GUEST_DIRECT_ANSWER, (
+            f"after live direct-add, in-guest DNS should answer "
+            f"{GUEST_DIRECT_ANSWER} for {hostname!r}; got {guest_answer!r}"
         )
 
         deadline = time.time() + 30
@@ -222,13 +243,17 @@ def test_direct_live_add_and_withdraw(workspace, devm, sandbox_name):
             f"pool IP {pool!r} for {hostname!r}; got {answer!r}"
         )
 
-        # Give softnet's route withdrawal a moment to actually close the
-        # port, then confirm the Mac can no longer reach it.
-        time.sleep(2)
-        assert not _tcp_connect(pool, DIRECT_PORT, timeout=3), (
-            f"Mac could still reach {pool}:{DIRECT_PORT} after live "
-            f"direct-withdraw — softnet's direct listener should have "
-            f"been torn down"
+        entry = _route_for(project_id, hostname)
+        assert not entry.get("direct"), (
+            f"route for {hostname!r} still marked direct after "
+            f"withdraw: {entry}"
+        )
+
+        guest_answer = _guest_resolve(workspace, devm, hostname)
+        assert guest_answer == GUEST_HAIRPIN_ANSWER, (
+            f"after live direct-withdraw, in-guest DNS should answer "
+            f"softnet's hairpin {GUEST_HAIRPIN_ANSWER} for {hostname!r}; "
+            f"got {guest_answer!r}"
         )
 
         assert _tart_pid(workspace.vm_name) == pid_before, (

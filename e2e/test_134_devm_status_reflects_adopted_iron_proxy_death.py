@@ -1,40 +1,34 @@
-"""134: `devm status` reflects iron-proxy death (adopted-supervisor path).
+"""134: an adopted iron-proxy's death shows as MISSING at once, until the
+daemon runs it again.
 
 The scenario that fooled `devm status` on buzztrack (2026-07-31):
-iron-proxy was adopted post-daemon-restart, then died. `devm status`
-kept reporting `iron-proxy: ok` because `Supervisor.Status()` for
-adopted entries only checks `syscall.Kill(pid, 0)` — it doesn't verify
-the process at that PID is still iron-proxy.
-
-This test exercises the adopted path (via `devm service restart`)
-because that's where the observed bug lives. Pexec-managed variant
-isn't tested here — pexec respawns iron-proxy in <500ms after death,
-so any window where status could lie is tiny and racy to catch.
+iron-proxy was adopted after a daemon restart, then died, and status
+kept reporting `iron-proxy: ok`. Status reads the daemon's state cache
+(/handshake). The supervisor watches every adopted process for exit; the
+daemon records the iron-proxy missing at once and, after the
+supervisor's restart delay, heals it
+(docs/superpowers/specs/2026-11-23-daemon-heals-iron-proxy-design.md).
 
 Sequence: cold-start → devm service restart (iron-proxy now adopted) →
-SIGKILL both shim + child → poll devm status every 200ms for 5s →
-assert never lies (status=ok while pgrep confirms iron-proxy dead) and
-eventually reports MISSING.
-
-Caveat about coverage: the observed bug is PID reuse — after iron-proxy
-dies, macOS recycles the PID to some other process and kill(pid, 0)
-succeeds for the wrong process. This test does NOT force reuse
-(deterministic PID reassignment is impossible on macOS), so on machines
-without natural churn during the 5-second window, the test passes even
-if Bug A is live. What this test DOES reliably catch: any regression
-where sup.Status returns Present=true for an adopted PID that returned
-ESRCH from kill(0), or where the daemon fails to remove the adopted
-entry after Stop, or a similar code-path bug that manifests without
-requiring PID reuse. Consider this a code-path pin, not a repro.
+SIGKILL shim + iron-proxy → poll /handshake (what status renders; fast
+enough to see the restart delay), then ps → assert:
+  - MISSING within a second of the kill, and never `ok` while no
+    iron-proxy runs (the lie);
+  - then a new iron-proxy, a different process from the killed ones (PID
+    and start time), and `devm status` reports `iron-proxy: ok`.
 """
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
 import time
 
+import psutil
 import pytest
+
+from helpers.direct import UnixSocketHTTP, socket_path
 
 pytestmark = pytest.mark.devm
 
@@ -86,10 +80,24 @@ def _status_iron_proxy_line(devm_path: str, workspace_path: str) -> str:
     return ""
 
 
+def _handshake_proxy_status(project_id: str) -> str:
+    """The iron-proxy status the daemon's /handshake reports for the
+    project — what `devm status` renders — or "" when it has none."""
+    conn = UnixSocketHTTP(socket_path())
+    try:
+        conn.request("GET", f"/handshake?name={project_id}")
+        resp = conn.getresponse()
+        assert resp.status == 200, f"GET /handshake returned {resp.status}"
+        body = json.loads(resp.read())
+    finally:
+        conn.close()
+    return (body.get("proxy") or {}).get("status", "")
+
+
 @pytest.mark.timeout(600)
 @pytest.mark.slow
 def test_devm_status_reflects_adopted_iron_proxy_death(
-    devm, workspace, sandbox_name, devm_installed,
+    devm, workspace, sandbox_name,
 ):
     workspace.write_devmyaml(
         no_repo=True,
@@ -104,107 +112,84 @@ def test_devm_status_reflects_adopted_iron_proxy_death(
         "}\n"
     )
 
-    try:
-        # 1. Cold-start.
-        r = subprocess.run(
-            [devm.path, "start"],
-            cwd=str(workspace.path), capture_output=True, timeout=300,
-        )
-        assert r.returncode == 0, f"cold-start failed:\n{r.stderr.decode()}"
+    # 1. Cold-start.
+    devm.approve()
+    r = subprocess.run(
+        [devm.path, "start"],
+        cwd=str(workspace.path), capture_output=True, timeout=300,
+    )
+    assert r.returncode == 0, f"cold-start failed:\n{r.stderr.decode()}"
 
-        pid_before = _iron_proxy_child_pid(workspace.slug)
-        assert pid_before is not None, "iron-proxy should be running after cold-start"
+    pid_before = _iron_proxy_child_pid(workspace.slug)
+    assert pid_before is not None, "iron-proxy should be running after cold-start"
 
-        # 2. Service restart — iron-proxy now adopted.
-        r = subprocess.run(
-            [devm.path, "service", "restart"],
-            capture_output=True, timeout=60,
-        )
-        assert r.returncode == 0, f"service restart failed:\n{r.stderr.decode()}"
-        time.sleep(2)  # Adoption settle window, same as test_44.
-        pid_after_restart = _iron_proxy_child_pid(workspace.slug)
-        assert pid_after_restart == pid_before, (
-            f"iron-proxy PID changed across service restart: "
-            f"{pid_before} → {pid_after_restart}. Adoption failed; "
-            f"cannot exercise adopted-supervisor status path."
-        )
+    # 2. Service restart — iron-proxy now adopted.
+    r = subprocess.run(
+        [devm.path, "service", "restart"],
+        capture_output=True, timeout=60,
+    )
+    assert r.returncode == 0, f"service restart failed:\n{r.stderr.decode()}"
+    pid_after_restart = _iron_proxy_child_pid(workspace.slug)
+    assert pid_after_restart == pid_before, (
+        f"iron-proxy PID changed across service restart: "
+        f"{pid_before} → {pid_after_restart}. Adoption failed; "
+        f"cannot exercise adopted-supervisor status path."
+    )
 
-        # 3. Kill iron-proxy AND its shim. Adopted iron-proxy has no
-        # pexec auto-restart; killing both ensures no one respawns it
-        # during the observation window.
-        pids_to_kill = _iron_proxy_pids_for(workspace.slug)
-        assert len(pids_to_kill) >= 2, (
-            f"expected both shim + iron-proxy PIDs, got {pids_to_kill}"
-        )
-        for pid in pids_to_kill:
+    # 3. Kill iron-proxy AND its shim.
+    pids_to_kill = _iron_proxy_pids_for(workspace.slug)
+    assert len(pids_to_kill) >= 2, (
+        f"expected both shim + iron-proxy PIDs, got {pids_to_kill}"
+    )
+    killed = {pid: psutil.Process(pid).create_time() for pid in pids_to_kill}
+    for pid in pids_to_kill:
+        os.kill(pid, signal.SIGKILL)
+    killed_at = time.monotonic()
+
+    # 4. Poll /handshake and pgrep until a new iron-proxy runs and the
+    # daemon reports it ok. The killed processes' PIDs, reused by
+    # another process, are not a new iron-proxy: compare start times.
+    def new_proxies() -> list[int]:
+        out = []
+        for pid in _iron_proxy_pids_for(workspace.slug):
             try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass  # already gone
+                if killed.get(pid) != psutil.Process(pid).create_time():
+                    out.append(pid)
+            except psutil.NoSuchProcess:
+                pass
+        return out
 
-        # Settle: wait for kernel to actually reap the killed processes so ps
-        # no longer shows them (avoids a race where the first poll iteration
-        # still sees zombies and prematurely triggers the "respawned" branch).
-        settle_deadline = time.monotonic() + 3.0
-        while time.monotonic() < settle_deadline:
-            if not _iron_proxy_pids_for(workspace.slug):
-                break
-            time.sleep(0.1)
-
-        # 4. Poll for 5 seconds. Assert status eventually reports MISSING
-        # (STALE is unreachable here — it requires Present+Running with a
-        # version mismatch, not a dead process) WHILE pgrep confirms
-        # iron-proxy is actually dead. A single observation of "ok"
-        # while pgrep is empty is the bug.
-        deadline = time.monotonic() + 5.0
-        saw_missing = False
-        saw_lie = False
-        first_lie_snapshot = ""
-        while time.monotonic() < deadline:
-            alive_pids = _iron_proxy_pids_for(workspace.slug)
-            status_line = _status_iron_proxy_line(devm.path, str(workspace.path))
-
-            if not alive_pids and "iron-proxy: ok" in status_line:
-                # LIE: no iron-proxy alive, but status says ok. Under this
-                # test's harness, this can only fire via naturally-occurring
-                # PID reuse (see module docstring's coverage caveat) — we
-                # don't force reuse, so a pass here doesn't rule out Bug A.
-                saw_lie = True
-                if not first_lie_snapshot:
-                    first_lie_snapshot = (
-                        f"pgrep=empty, status={status_line!r}"
-                    )
-            if not alive_pids and "MISSING" in status_line:
-                saw_missing = True
-                break
-            if alive_pids:
-                # Something respawned iron-proxy (shouldn't happen for
-                # adopted, but be robust to unexpected behavior).
-                break
-
-            time.sleep(0.2)
-
-        assert not saw_lie, (
-            f"devm status LIED: reported `iron-proxy: ok` while iron-proxy was "
-            f"actually dead (pgrep found nothing).\n"
-            f"First observed lie: {first_lie_snapshot}\n"
-            f"This is the buzztrack Bug A (Supervisor.Status returns "
-            f"Present=true for adopted PIDs based on kill(pid, 0) alone, "
-            f"without verifying the process is still iron-proxy)."
-        )
-        # If we exited the loop without ever seeing MISSING, the loop
-        # broke because iron-proxy came back alive (respawned somehow).
-        # That's not the bug we're testing for, but we should still
-        # note it.
-        if not saw_missing:
-            final_alive = _iron_proxy_pids_for(workspace.slug)
-            assert final_alive, (
-                f"iron-proxy neither showed as MISSING nor respawned within 5s. "
-                f"Final pgrep: empty. Final status: "
-                f"{_status_iron_proxy_line(devm.path, str(workspace.path))!r}"
+    saw_missing = False
+    lie = ""
+    respawned: list[int] = []
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        # /handshake first, then ps: a respawn landing between the two
+        # reads then shows as missing-and-alive, never as ok-and-dead, so
+        # ok with none alive is a real lie.
+        status = _handshake_proxy_status(workspace.slug)
+        alive = new_proxies()
+        # The daemon learns of the exit from the kernel within
+        # milliseconds; a second is far past that, and far short of the
+        # watchdog's 60 s pass.
+        if not alive and status == "ok" and (saw_missing or time.monotonic() - killed_at > 1.0):
+            lie = lie or (
+                f"/handshake says ok {time.monotonic() - killed_at:.2f}s after the "
+                f"iron-proxy was killed, with none running"
             )
-    finally:
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
+        if not alive and status == "missing":
+            saw_missing = True
+        if alive and status == "ok":
+            respawned = alive
+            break
+        time.sleep(0.05)
+
+    assert not lie, (
+        f"devm status LIED: the daemon reported iron-proxy ok while none ran: {lie}"
+    )
+    assert saw_missing, "the dead adopted iron-proxy was never reported missing"
+    assert respawned, (
+        f"the adopted iron-proxy was not run again within 60s; "
+        f"/handshake: {_handshake_proxy_status(workspace.slug)!r}"
+    )
+    assert "iron-proxy: ok" in _status_iron_proxy_line(devm.path, str(workspace.path))

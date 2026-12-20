@@ -57,6 +57,7 @@ def test_docker_first_class_end_to_end(workspace, devm):
         },
     )
 
+    devm.approve()
     start = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path),
@@ -109,14 +110,14 @@ def test_docker_first_class_end_to_end(workspace, devm):
     # ---- Assertion 2: container HTTPS to an allow-listed host succeeds
     # ---- WITHOUT -k. This is the key positive assertion the shim
     # ---- unlocks — container's TLS client MUST trust the mounted
-    # ---- devm CA bundle.
+    # ---- guest CA bundle.
     #
     # `-e CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt` points
     # curl at the guest's merged trust bundle — bind-mounted into
     # every container by devm-runc-shim, and the store devm's caenv
     # env-var injection targets by default. Overrides curlimages/curl's
     # image-baked ENV CURL_CA_BUNDLE=/cacert.pem, which pins curl to
-    # a bundled cert store that does NOT include devm's CA. Clearing
+    # a bundled cert store that does NOT include devm's guest CA. Clearing
     # the var to empty (as an older revision of this test tried) makes
     # curl fall through to its compile-time default, which on this
     # image is also not the merged bundle → cert verify fails.

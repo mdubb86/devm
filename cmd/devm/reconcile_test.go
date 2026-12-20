@@ -2,246 +2,279 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
-	"time"
 
-	"github.com/mdubb86/devm/internal/identity"
-	"github.com/mdubb86/devm/internal/orchestrator"
-	"github.com/mdubb86/devm/internal/reconcile"
-	"github.com/mdubb86/devm/internal/sandbox/tart"
-	"github.com/mdubb86/devm/internal/schema"
-	"github.com/mdubb86/devm/internal/serviceapi"
-	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/mdubb86/devm/internal/host"
+	"github.com/mdubb86/devm/internal/hostapi/hostv1"
+	"github.com/mdubb86/devm/internal/identity"
 )
 
-// TestRepushRoutes_Success spins a real serviceapi.Server with the
-// routes admin endpoints registered, same technique as
-// startHandshakeDaemon/startStatusAllDaemon, and asserts repushRoutes
-// pushes the project's routes into the daemon's table. The project has
-// no pre-existing routes, so repushRoutes falls back to ModeVM; the
-// service is Direct so buildRoutes(ModeVM) doesn't need a running VM
-// (no tart.IP call).
-func TestRepushRoutes_Success(t *testing.T) {
-	cleanup := startRoutesDaemon(t)
-	defer cleanup()
+var (
+	restartReason  = hostv1.RecreateReason_RECREATE_REASON_RESTART
+	teardownReason = hostv1.RecreateReason_RECREATE_REASON_TEARDOWN
+)
 
-	cfg := schema.Config{
-		Project: schema.Project{Name: "p"},
-		Services: schema.OrderedMapOf(map[string]schema.Service{
-			"web": {Port: 8080, Hostname: "web.test", Direct: true},
-		}),
+// recreateResult is what the daemon reports for a running VM whose
+// change only the recreate reason applies.
+func recreateResult(reason hostv1.RecreateReason) *hostv1.ReconcileProjectResponse {
+	return &hostv1.ReconcileProjectResponse{
+		SandboxState:     hostv1.SandboxState_SANDBOX_STATE_RUNNING,
+		RecreateRequired: []*hostv1.ReconcileChange{{Kind: "memory_change", Summary: "~ memory"}},
+		RecreateReason:   reason.Enum(),
 	}
-
-	repushRoutes(identity.Prod, cfg)
-
-	got, err := serviceapi.NewClient(identity.Prod).ListRoutes(t.Context())
-	require.NoError(t, err)
-	require.Contains(t, got, "p")
-	byHost := map[string]serviceapi.Route{}
-	for _, r := range got["p"] {
-		byHost[r.Hostname] = r
-	}
-	require.Contains(t, byHost, "web.test")
-	assert.Equal(t, 8080, byHost["web.test"].BackendPort)
-	assert.Equal(t, serviceapi.ModeVM, byHost["web.test"].Mode)
 }
 
-// TestRepushRoutes_PreservesExistingLocalMode is the regression pin
-// for the "reconcile silently overrides `devm route local`" bug:
-// repushRoutes must repush in the project's EXISTING mode, not a
-// hardcoded ModeVM. Pre-seeds the fake daemon with a ModeLocal route
-// for the project (as `devm route local` would have applied), then
-// asserts the routes repushRoutes re-applies are still ModeLocal.
-func TestRepushRoutes_PreservesExistingLocalMode(t *testing.T) {
-	cleanup := startRoutesDaemon(t)
-	defer cleanup()
-
-	cfg := schema.Config{
-		Project: schema.Project{Name: "p"},
-		Services: schema.OrderedMapOf(map[string]schema.Service{
-			"web": {Port: 8080, Hostname: "web.test"},
-		}),
-	}
-
-	seeded, err := buildRoutes(cfg, serviceapi.ModeLocal)
-	require.NoError(t, err)
-	_, err = serviceapi.NewClient(identity.Prod).ApplyRoutes(t.Context(), cfg.Project.Name, seeded)
-	require.NoError(t, err)
-
-	repushRoutes(identity.Prod, cfg)
-
-	got, err := serviceapi.NewClient(identity.Prod).ListRoutes(t.Context())
-	require.NoError(t, err)
-	require.Contains(t, got, "p")
-	byHost := map[string]serviceapi.Route{}
-	for _, r := range got["p"] {
-		byHost[r.Hostname] = r
-	}
-	require.Contains(t, byHost, "web.test")
-	assert.Equal(t, serviceapi.ModeLocal, byHost["web.test"].Mode, "repushRoutes must not flip a project already on ModeLocal back to ModeVM")
+// stubReconcile makes the reconcile command, run in a project dir with
+// a daemon whose stops run through the returned ops, see res, and
+// records whether a start ran. The stop runs as the command runs it
+// unless the test stubs runStopFn too.
+func stubReconcile(t *testing.T, res *hostv1.ReconcileProjectResponse) (ops *host.StopOpsForTest, started *bool) {
+	t.Helper()
+	return stubReconcileIn(t, "project:\n  name: p\n", res)
 }
 
-// TestRepushRoutes_DaemonDown asserts the c.Available guard makes
-// repushRoutes a silent no-op when nothing is listening on the
-// socket: no panic, no error to check (void function), no daemon to
-// have been talked to.
-func TestRepushRoutes_DaemonDown(t *testing.T) {
-	t.Setenv("HOME", t.TempDir()) // no daemon listening here
-
-	cfg := schema.Config{
-		Project: schema.Project{Name: "p"},
-		Services: schema.OrderedMapOf(map[string]schema.Service{
-			"web": {Port: 8080, Hostname: "web.test", Direct: true},
-		}),
-	}
-
-	assert.NotPanics(t, func() {
-		repushRoutes(identity.Prod, cfg)
-	})
-}
-
-// TestReconcileCmd_SkipSnapshot_PropagatesToStopDeps pins that
-// `devm reconcile --skip-snapshot --yes` threads the flag into StopDeps
-// when the daemon reports a recreate-required change, so the
-// orchestrator bypasses the lifecycle snapshot block on the teardown
-// side of the recreate.
-func TestReconcileCmd_SkipSnapshot_PropagatesToStopDeps(t *testing.T) {
-	// Isolate the daemon handshake call: no daemon listens under this
-	// HOME, which requireDaemonInSync tolerates as a nil-error no-op.
-	t.Setenv("HOME", t.TempDir())
-
-	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "devm.yaml"),
-		[]byte("project:\n  name: p\n"), 0o644))
-	stubResolveProjectFn(t, "p", dir)
-
+// stubReconcileIn is stubReconcile in a project whose devm.yaml is
+// devmYAML.
+func stubReconcileIn(t *testing.T, devmYAML string, res *hostv1.ReconcileProjectResponse) (ops *host.StopOpsForTest, started *bool) {
+	t.Helper()
+	_, ops = projectDir(t, map[string]string{"devm.yaml": devmYAML})
 	origReconcile := runReconcileFn
-	origStop := runStopFn
-	origShell := runShellFlowFn
+	origStart := runStartFn
 	t.Cleanup(func() {
 		runReconcileFn = origReconcile
-		runStopFn = origStop
-		runShellFlowFn = origShell
+		runStartFn = origStart
+		reconcileYes = false
+		reconcileSkipSnapshot = false
+		reconcileJSON = false
 	})
-
-	runReconcileFn = func(_ identity.Config, _ schema.Config, _ *tart.Tart, _ string, _ orchestrator.ReconcileOptions) (int, orchestrator.ReconcileResult, error) {
-		return 0, orchestrator.ReconcileResult{
-			RecreateRequired: []reconcile.Change{{Kind: reconcile.KindMemoryChange}},
-			Flavor:           reconcile.FlavorRestartVM,
-		}, nil
+	reconcileYes, reconcileSkipSnapshot, reconcileJSON = false, false, false
+	runReconcileFn = func(_ context.Context, _ identity.Config, project LocalProject) (*hostv1.ReconcileProjectResponse, error) {
+		if project.Name != "p" {
+			return nil, fmt.Errorf("reconcile of %q, want p", project.Name)
+		}
+		return res, nil
 	}
-	var captured orchestrator.StopDeps
-	var capturedMode orchestrator.Destructiveness
-	runStopFn = func(_ context.Context, d orchestrator.StopDeps, _ string, mode orchestrator.Destructiveness) (int, error) {
-		captured = d
-		capturedMode = mode
+	started = new(bool)
+	runStartFn = func(context.Context, identity.Config, LocalProject, io.Writer, <-chan os.Signal) (int, error) {
+		*started = true
 		return 0, nil
 	}
-	shellCalled := false
-	runShellFlowFn = func(_ *cobra.Command, _ string, _ []string) error {
-		shellCalled = true
-		return nil
-	}
-
-	// Reset flags after the test — cobra binds package globals.
-	t.Cleanup(func() {
-		reconcileSkipSnapshot = false
-		reconcileYes = false
-	})
-
 	reconcileCmd.SetContext(context.Background())
+	return ops, started
+}
+
+func TestReconcileCmd_SkipSnapshot_PropagatesToTheStop(t *testing.T) {
+	_, started := stubReconcile(t, recreateResult(restartReason))
+	call := captureRunStop(t)
+
 	require.NoError(t, reconcileCmd.ParseFlags([]string{"--yes", "--skip-snapshot"}))
 	require.NoError(t, reconcileCmd.RunE(reconcileCmd, nil))
 
-	assert.True(t, captured.SkipSnapshot, "--skip-snapshot must set StopDeps.SkipSnapshot")
-	assert.Equal(t, orchestrator.StopPreserve, capturedMode, "FlavorRestartVM must map to StopPreserve")
-	assert.Equal(t, "p", captured.Cfg.Project.Name, "StopDeps.Cfg must carry the loaded project config")
-	assert.True(t, shellCalled, "recreate path must invoke the shell flow after a successful stop")
+	require.True(t, call.called)
+	assert.Equal(t, &hostv1.StopProjectRequest{Project: "p", SkipSnapshot: true}, call.req, "a restart keeps the disk and the routes")
+	assert.Equal(t, stopCommand{name: "reconcile", failurePrefix: "recreate (restart): "}, call.cmd)
+	assert.True(t, *started, "recreate path must start the project after a successful stop")
 }
 
-// TestReconcileCmd_SkipSnapshotDefaultsFalse pins that omitting the
-// flag leaves SkipSnapshot at its zero value — lifecycle snapshots
-// still run when the recreate path fires.
 func TestReconcileCmd_SkipSnapshotDefaultsFalse(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	_, started := stubReconcile(t, recreateResult(teardownReason))
+	call := captureRunStop(t)
 
-	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "devm.yaml"),
-		[]byte("project:\n  name: p\n"), 0o644))
-	stubResolveProjectFn(t, "p", dir)
-
-	origReconcile := runReconcileFn
-	origStop := runStopFn
-	origShell := runShellFlowFn
-	t.Cleanup(func() {
-		runReconcileFn = origReconcile
-		runStopFn = origStop
-		runShellFlowFn = origShell
-	})
-
-	runReconcileFn = func(_ identity.Config, _ schema.Config, _ *tart.Tart, _ string, _ orchestrator.ReconcileOptions) (int, orchestrator.ReconcileResult, error) {
-		return 0, orchestrator.ReconcileResult{
-			RecreateRequired: []reconcile.Change{{Kind: reconcile.KindMemoryChange}},
-			Flavor:           reconcile.FlavorRestartVM,
-		}, nil
-	}
-	var captured orchestrator.StopDeps
-	runStopFn = func(_ context.Context, d orchestrator.StopDeps, _ string, _ orchestrator.Destructiveness) (int, error) {
-		captured = d
-		return 0, nil
-	}
-	runShellFlowFn = func(_ *cobra.Command, _ string, _ []string) error { return nil }
-
-	t.Cleanup(func() {
-		reconcileSkipSnapshot = false
-		reconcileYes = false
-	})
-	reconcileSkipSnapshot = false
-
-	reconcileCmd.SetContext(context.Background())
 	require.NoError(t, reconcileCmd.ParseFlags([]string{"--yes"}))
 	require.NoError(t, reconcileCmd.RunE(reconcileCmd, nil))
 
-	assert.False(t, captured.SkipSnapshot, "default must be false")
+	require.True(t, call.called)
+	assert.Equal(t, &hostv1.StopProjectRequest{Project: "p", Destroy: true}, call.req, "a recreate deletes the disk, keeps the routes and takes its snapshots")
+	assert.True(t, *started)
 }
 
-// startRoutesDaemon spins a real serviceapi.Server with the /routes/*
-// admin endpoints registered, bound to a temp socket under a
-// $HOME-scoped runtime dir. repushRoutes talks to it via the default
-// serviceapi.NewClient(), which resolves the socket from
-// identity.Prod.SocketPath(). Same idiom as startHandshakeDaemon
-// (handshake_test.go) and startStatusAllDaemon (status_test.go).
-func startRoutesDaemon(t *testing.T) func() {
-	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "sapi-rp-")
-	require.NoError(t, err)
-	t.Cleanup(func() { os.RemoveAll(dir) })
-	t.Setenv("HOME", dir)
+// The recreate's stop and teardown run in the host, through the daemon,
+// as `devm stop` and `devm teardown` do, keeping the project's routes;
+// the start follows.
+func TestReconcileRecreate_UsesHostStop(t *testing.T) {
+	for reason, want := range map[hostv1.RecreateReason][]string{
+		restartReason:  {"lock", "snapshot:pg:on_stop", "stopVM(destroy=false)", "unlock"},
+		teardownReason: {"lock", "snapshot:pg:on_teardown", "step:stopping the vm"},
+	} {
+		t.Run(reason.String(), func(t *testing.T) {
+			ops, started := stubReconcile(t, recreateResult(reason))
+			writeAppliedSnapshots(t, "p")
 
-	_, err = serviceapi.EnsureRuntimeDir(identity.Prod)
-	require.NoError(t, err)
-	socket := identity.Prod.SocketPath()
-	srv := serviceapi.NewServer(socket, serviceapi.Build{Version: "dev"})
-	routes := serviceapi.NewRoutes(identity.Prod.TLD)
-	proxy := serviceapi.NewProxyServer(identity.Prod, routes, nil)
-	serviceapi.RegisterRoutesHandlers(srv, identity.Prod, routes, proxy)
+			require.NoError(t, reconcileCmd.ParseFlags([]string{"--yes"}))
+			out := captureStderr(t, func() {
+				require.NoError(t, reconcileCmd.RunE(reconcileCmd, nil))
+			})
 
-	ctx, cancel := context.WithCancel(context.Background())
-	errCh := make(chan error, 1)
-	go func() { errCh <- srv.Serve(ctx) }()
+			assert.Contains(t, out, "[devm] taking lifecycle snapshots\n")
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(socket); err == nil {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+			calls := ops.Calls()
+			require.GreaterOrEqual(t, len(calls), len(want), calls)
+			assert.Equal(t, want, calls[:len(want)])
+			assert.NotContains(t, calls, "removeRoutes")
+			assert.True(t, *started)
+		})
 	}
-	require.FileExists(t, socket)
+}
 
-	return func() { cancel(); <-errCh }
+// A recreate that fails says it was the recreate, and that `devm
+// reconcile`, the command the user ran, finishes it.
+func TestReconcileRecreate_FailureNamesTheRecreate(t *testing.T) {
+	ops, started := stubReconcile(t, recreateResult(teardownReason))
+	ops.StepErr = map[string]error{"removing the baseline": errors.New("disk full")}
+
+	require.NoError(t, reconcileCmd.ParseFlags([]string{"--yes", "--skip-snapshot"}))
+	var err error
+	captureStderr(t, func() { err = reconcileCmd.RunE(reconcileCmd, nil) })
+
+	require.Error(t, err)
+	assert.Equal(t, "recreate (teardown): disk full\nrun `devm reconcile` again to finish", err.Error())
+	assert.False(t, *started)
+}
+
+// An applied config the host cannot read refuses the recreate before
+// the prompt, and its text points at no other command.
+func TestReconcileRecreate_UnreadableAppliedConfigRefuses(t *testing.T) {
+	ops, started := stubReconcile(t, recreateResult(teardownReason))
+	require.NoError(t, os.MkdirAll(filepath.Join(host.StateDir(identity.Prod), "p.json"), 0o700))
+
+	require.NoError(t, reconcileCmd.ParseFlags(nil))
+	err := reconcileCmd.RunE(reconcileCmd, nil)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot read the config applied to p")
+	assert.True(t, strings.HasSuffix(err.Error(), "; pass --skip-snapshot to go on without them"), err.Error())
+	assert.NotContains(t, err.Error(), "devm teardown")
+	assert.Empty(t, ops.Calls())
+	assert.False(t, *started)
+}
+
+// failedStopChildEnv marks the re-executed test binary that runs
+// TestReconcileCmd_FailedStopExitsWithStopRC's reconcile, which ends
+// in os.Exit and so cannot run in the parent test process.
+const failedStopChildEnv = "DEVM_TEST_RECONCILE_FAILED_STOP_CHILD"
+
+// coldStartMarker is printed by the child's start stub; its presence in
+// the child's output means the cold start was reached.
+const coldStartMarker = "reconcile-test: cold start reached"
+
+// TestReconcileCmd_FailedStopExitsWithStopRC pins that a recreate whose
+// stop exits non-zero exits with that code and never reaches the cold
+// start. The stub returns 3 so the test proves the code is passed
+// through rather than a generic 1.
+func TestReconcileCmd_FailedStopExitsWithStopRC(t *testing.T) {
+	if os.Getenv(failedStopChildEnv) == "1" {
+		runFailedStopReconcileChild(t)
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestReconcileCmd_FailedStopExitsWithStopRC$")
+	cmd.Env = append(os.Environ(), failedStopChildEnv+"=1")
+	out, err := cmd.CombinedOutput()
+
+	var exitErr *exec.ExitError
+	require.ErrorAs(t, err, &exitErr, "child must exit non-zero; output:\n%s", out)
+	assert.Equal(t, 3, exitErr.ExitCode(), "reconcile must exit with the stop's rc; output:\n%s", out)
+	assert.NotContains(t, string(out), coldStartMarker, "a failed stop must not be followed by a cold start")
+}
+
+func runFailedStopReconcileChild(t *testing.T) {
+	stubReconcile(t, recreateResult(teardownReason))
+	runStopFn = func(context.Context, identity.Config, stopCommand, *hostv1.StopProjectRequest, io.Writer, <-chan os.Signal) (int, error) {
+		return 3, nil
+	}
+	runStartFn = func(context.Context, identity.Config, LocalProject, io.Writer, <-chan os.Signal) (int, error) {
+		fmt.Println(coldStartMarker)
+		return 0, nil
+	}
+
+	require.NoError(t, reconcileCmd.ParseFlags([]string{"--yes"}))
+	err := reconcileCmd.RunE(reconcileCmd, nil)
+	t.Fatalf("reconcile returned instead of exiting: err=%v", err)
+}
+
+func TestPlanRecreate(t *testing.T) {
+	got, err := planRecreate(restartReason)
+	require.NoError(t, err)
+	assert.Equal(t, recreatePlan{flavor: "restart", prompt: "restart required — proceed?"}, got)
+
+	got, err = planRecreate(teardownReason)
+	require.NoError(t, err)
+	assert.Equal(t, recreatePlan{flavor: "teardown", destroy: true, prompt: "recreate required — proceed?"}, got)
+
+	_, err = planRecreate(hostv1.RecreateReason_RECREATE_REASON_UNSPECIFIED)
+	require.Error(t, err)
+}
+
+func TestReconcileYesFlagHelp_NamesRestartAndRecreate(t *testing.T) {
+	f := reconcileCmd.Flags().Lookup("yes")
+	require.NotNil(t, f)
+	assert.Equal(t, "Skip the restart/recreate confirmation prompt", f.Usage)
+}
+
+// A stopped VM with only pending changes exits cleanly: no prompt, no
+// stop, no start.
+func TestReconcileCmd_StoppedVMPendingOnly_ExitsCleanly(t *testing.T) {
+	ops, started := stubReconcile(t, &hostv1.ReconcileProjectResponse{
+		SandboxState: hostv1.SandboxState_SANDBOX_STATE_STOPPED,
+		Pending:      []*hostv1.ReconcileChange{{Kind: "memory_change", Summary: "~ memory"}},
+	})
+	call := captureRunStop(t)
+	ops.Running = false
+	require.NoError(t, reconcileCmd.ParseFlags(nil))
+	require.NoError(t, reconcileCmd.RunE(reconcileCmd, nil))
+	assert.False(t, call.called, "no stop")
+	assert.Empty(t, ops.Calls(), "no stop")
+	assert.False(t, *started, "no start")
+}
+
+// A stopped VM that still has its disk keeps the recreate for a
+// teardown change: --yes deletes the VM and starts a fresh one.
+func TestReconcileCmd_StoppedVMTeardownChange_RecreatesWithYes(t *testing.T) {
+	ops, started := stubReconcile(t, &hostv1.ReconcileProjectResponse{
+		SandboxState:     hostv1.SandboxState_SANDBOX_STATE_STOPPED,
+		RecreateRequired: []*hostv1.ReconcileChange{{Kind: "docker_enabled_change", Summary: "~ docker"}},
+		RecreateReason:   teardownReason.Enum(),
+	})
+	ops.Running = false
+	call := captureRunStop(t)
+	require.NoError(t, reconcileCmd.ParseFlags([]string{"--yes"}))
+	require.NoError(t, reconcileCmd.RunE(reconcileCmd, nil))
+	require.True(t, call.called)
+	assert.True(t, call.req.GetDestroy())
+	assert.True(t, *started)
+}
+
+// A stopped VM's recreate would first take its on_teardown snapshots,
+// which need a running guest: reconcile refuses before the prompt, and
+// stops and deletes nothing.
+func TestReconcileCmd_StoppedVMWithTeardownSnapshot_RefusesBeforePrompt(t *testing.T) {
+	ops, started := stubReconcile(t, &hostv1.ReconcileProjectResponse{
+		SandboxState:     hostv1.SandboxState_SANDBOX_STATE_STOPPED,
+		RecreateRequired: []*hostv1.ReconcileChange{{Kind: "docker_enabled_change", Summary: "~ docker"}},
+		RecreateReason:   teardownReason.Enum(),
+	})
+	ops.Running = false
+	writeAppliedSnapshots(t, "p")
+	call := captureRunStop(t)
+
+	// Without --yes on a stdin that is not a terminal, reaching the
+	// prompt would fail with "pass --yes" instead.
+	require.NoError(t, reconcileCmd.ParseFlags(nil))
+	err := reconcileCmd.RunE(reconcileCmd, nil)
+
+	require.Error(t, err)
+	assert.Equal(t, "the sandbox is stopped, so the pg snapshot can't be taken; run `devm start` first, or pass --skip-snapshot", err.Error())
+	assert.False(t, call.called)
+	assert.Empty(t, ops.Calls())
+	assert.False(t, *started)
 }

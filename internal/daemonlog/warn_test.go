@@ -2,32 +2,38 @@ package daemonlog
 
 import (
 	"bytes"
-	"io"
-	"os"
+	"context"
+	"log/slog"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
-func TestWarnf_WritesToStderrWithPrefix(t *testing.T) {
-	orig := os.Stderr
-	r, w, err := os.Pipe()
-	require.NoError(t, err)
-	os.Stderr = w
-	t.Cleanup(func() { os.Stderr = orig })
-
-	Warnf("category: something happened: %s", "detail")
-
-	require.NoError(t, w.Close())
+func TestWarnf_WritesMessageWithoutStack(t *testing.T) {
+	prev := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(prev) })
 	var buf bytes.Buffer
-	_, err = io.Copy(&buf, r)
-	require.NoError(t, err)
+	SetOutput(&buf)
+
+	Warnf(context.Background(), "category: something happened: %s", "detail")
 
 	out := buf.String()
-	assert.True(t, strings.HasPrefix(out, "[WARN] "), "expected [WARN] prefix; got %q", out)
-	assert.Contains(t, out, "category: something happened: detail")
-	assert.True(t, strings.HasSuffix(out, "\n"), "expected trailing newline; got %q", out)
+	assert.Equal(t, "category: something happened: detail\n", out)
 	assert.NotContains(t, out, "goroutine ", "Warnf must not append a stack trace")
+}
+
+func TestSetSplitOutput_SeparatesInfoFromProblems(t *testing.T) {
+	prev := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	var info, problems bytes.Buffer
+	SetSplitOutput(&info, &problems)
+
+	ctx := context.Background()
+	Infof(ctx, "x: progress")
+	Warnf(ctx, "x: drift")
+	Errorf(ctx, "x: failed")
+
+	assert.Equal(t, "x: progress\n", info.String())
+	assert.True(t, strings.HasPrefix(problems.String(), "x: drift\nx: failed\ngoroutine stack:\n"), "got %q", problems.String())
 }

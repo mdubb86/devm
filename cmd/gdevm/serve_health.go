@@ -14,7 +14,7 @@ type healthResponse struct {
 }
 
 // healthHandler serves the guest daemon's liveness probe: the Mac-side
-// watchdog hits this to confirm gdevm serve is up and reachable.
+// watchdog hits this to confirm devm serve is up and reachable.
 func healthHandler(started time.Time) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

@@ -53,6 +53,7 @@ def test_iron_proxy_reconcile_allowlist_add(workspace, devm):
         },
     )
 
+    devm.approve()
     start = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path),
@@ -91,21 +92,12 @@ def test_iron_proxy_reconcile_allowlist_add(workspace, devm):
     pid_before = _tart_pid(workspace.vm_name)
     assert pid_before is not None, "expected a running tart process for the VM"
 
-    # Add example.com to allow list and reconcile. devm.yaml is
-    # host-immutable (config-lock) while the VM runs; unlock before
-    # editing — the reconcile call below re-locks it (unlock -> edit ->
-    # reconcile always ends locked, per test_120_config_lock.py).
-    devm.unlock()
+    # Add example.com to allow list and reconcile.
     cfg = yaml.safe_load(workspace.devm_yaml_path.read_text())
     cfg["network"]["allow"].append("example.com")
     workspace.devm_yaml_path.write_text(yaml.safe_dump(cfg, sort_keys=False))
 
-    approve = subprocess.run(
-        [devm.path, "approve"],
-        cwd=str(workspace.path), input=b"y\n",
-        capture_output=True, timeout=30,
-    )
-    assert approve.returncode == 0, f"approve failed: {approve.stderr.decode()!r}"
+    devm.approve()
 
     reconcile = subprocess.run(
         [devm.path, "reconcile"],
@@ -136,7 +128,7 @@ def test_iron_proxy_reconcile_allowlist_add(workspace, devm):
     # example.com is a real reachable host; expected 200 or a 3xx
     # redirect. Definitely NOT 403 anymore.
     assert code != "403", (
-        f"example.com should no longer be denied; still got 403"
+        "example.com should no longer be denied; still got 403"
     )
 
     # VM was not bounced.

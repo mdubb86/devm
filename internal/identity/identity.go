@@ -10,6 +10,7 @@
 package identity
 
 import (
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -102,6 +103,18 @@ func Load() Config {
 	panic("identity.Load: unknown profile: " + Profile)
 }
 
+// PoolIPs are cfg's per-project loopback addresses, 127.42.0.<n> for n
+// in PoolStart..PoolEnd: the lo0 aliases the helper provisions and the
+// daemon hands out. The 127.42.0.0/24 range is devm-wide; the bounds are
+// per identity.
+func (c Config) PoolIPs() []string {
+	ips := make([]string, 0, c.PoolEnd-c.PoolStart+1)
+	for n := c.PoolStart; n <= c.PoolEnd; n++ {
+		ips = append(ips, fmt.Sprintf("127.42.0.%d", n))
+	}
+	return ips
+}
+
 // IsE2E reports whether this Config is the e2e identity. Gates test-only
 // behavior (e.g. file-based delay hooks under RuntimeDir()) so a prod
 // daemon never reads or reacts to them.
@@ -111,13 +124,32 @@ func (c Config) IsE2E() bool {
 
 // RuntimeDir is where the daemon persists per-user state (socket,
 // iron-proxy configs, CA material, project state snapshots).
-// ~/Library/Application Support/<Name>/. On errors reading the home
-// dir, returns just the leaf under an empty string — install-time
-// callers will fail loudly at file ops rather than silently writing
-// to the wrong place.
+// ~/Library/Application Support/<Name>/.
 func (c Config) RuntimeDir() string {
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, "Library", "Application Support", c.Name)
+	return filepath.Join(homeDir(), "Library", "Application Support", c.Name)
+}
+
+// EnsureRuntimeDir creates RuntimeDir, mode 0700, when it does not
+// exist.
+func (c Config) EnsureRuntimeDir() error {
+	dir := c.RuntimeDir()
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return fmt.Errorf("create runtime dir %s: %w", dir, err)
+	}
+	return nil
+}
+
+// homeDir is the user's home directory. Without one there is no place
+// for devm's state: a path built from an empty home would be relative,
+// resolve against the process's working directory, and let state land
+// outside either identity's slot. launchd and every shell set HOME, so
+// its absence is a broken environment and panics.
+func homeDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		panic(fmt.Sprintf("identity: no home directory: %v", err))
+	}
+	return home
 }
 
 // SocketPath is the daemon's Unix domain socket path.
@@ -135,14 +167,69 @@ func (c Config) SecretsDir() string {
 	return filepath.Join(c.RuntimeDir(), "secrets")
 }
 
+// RecipesCacheDir is where the daemon keeps its recipes cache: the
+// synced recipes.db and when it was last checked. Under RuntimeDir, so
+// prod and e2e never share it and uninstall removes it.
+func (c Config) RecipesCacheDir() string {
+	return filepath.Join(c.RuntimeDir(), "recipes")
+}
+
 // LogDir is where the daemon and its supervised child processes
 // (Tart VMs, iron-proxy) write log files, and where install/uninstall
 // redirect subprocess output. ~/Library/Logs/<Name>/. Kept separate
 // from RuntimeDir (~/Library/Application Support/<Name>/) so prod and
 // e2e logs never land in the same directory.
 func (c Config) LogDir() string {
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, "Library", "Logs", c.Name)
+	return filepath.Join(UserLogsDir(homeDir()), c.Name)
+}
+
+// LogStoreRoot is the directory holding every log store, one directory
+// each. Under LogDir, so prod and e2e never share a store.
+func (c Config) LogStoreRoot() string { return filepath.Join(c.LogDir(), "store") }
+
+// HelperLogRoot is where everything written as root for the root helper
+// goes: its log store and launchd's files for its output. Root writes
+// nothing in the user's home, where the user could plant a symlink and
+// redirect the write; /Library/Logs and everything under it is root's.
+func (c Config) HelperLogRoot() string {
+	return filepath.Join("/Library/Logs", c.Name)
+}
+
+// HelperLogStoreDir is the root helper's log store. It is outside
+// LogStoreRoot, so a reader of every store reads HelperLogRoot as a
+// second root of stores.
+func (c Config) HelperLogStoreDir() string {
+	return filepath.Join(c.HelperLogRoot(), "helper")
+}
+
+// HelperLaunchdLogs are the files launchd writes the root helper's
+// stdout and stderr to.
+func (c Config) HelperLaunchdLogs() (stdout, stderr string) {
+	return LaunchdLogs(c.HelperLogRoot(), c.LaunchdLabelHelper())
+}
+
+// LogStoreDir is the daemon's log store: the segment files its own log
+// records go to.
+func (c Config) LogStoreDir() string {
+	return filepath.Join(c.LogStoreRoot(), "daemon")
+}
+
+// UserLogsDir is home's ~/Library/Logs, where LogDir lives and launchd
+// writes its jobs' output.
+func UserLogsDir(home string) string {
+	return filepath.Join(home, "Library", "Logs")
+}
+
+// LaunchdLogs are the files in logsDir that launchd writes label's
+// stdout and stderr to.
+func LaunchdLogs(logsDir, label string) (stdout, stderr string) {
+	return filepath.Join(logsDir, label+".out.log"), filepath.Join(logsDir, label+".err.log")
+}
+
+// DaemonLaunchdLogs are the main daemon's launchd stdout and stderr
+// logs under home. Pass "~" for the paths as shown to a user.
+func (c Config) DaemonLaunchdLogs(home string) (stdout, stderr string) {
+	return LaunchdLogs(UserLogsDir(home), c.LaunchdLabelDaemon())
 }
 
 // GroupName is the Unix group that gates access to the helper UDS.
@@ -151,11 +238,18 @@ func (c Config) GroupName() string {
 	return "_" + c.Name
 }
 
-// CACommonName is the x509 Subject CN of the daemon's local CA cert.
-// The `security` command differentiates prod vs. e2e trust chains
-// by this CN in the shared system keychain.
-func (c Config) CACommonName() string {
-	return c.Name + " Local CA"
+// BrowserCACommonName is the x509 Subject CN of the browser CA root —
+// the one the Mac's System keychain trusts. The `security` command
+// tells prod and e2e trust chains apart by this CN in the shared
+// keychain.
+func (c Config) BrowserCACommonName() string {
+	return c.Name + " Browser CA"
+}
+
+// GuestCACommonName is the x509 Subject CN of the guest CA root, which
+// only project VMs trust.
+func (c Config) GuestCACommonName() string {
+	return c.Name + " Guest CA"
 }
 
 // BaseImageName is the tart VM image name the daemon clones project

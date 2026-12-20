@@ -13,12 +13,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestServeMain_BindsAndAcceptsShutdown pins that gdevm serve binds
+// TestServeMain_BindsAndAcceptsShutdown pins that devm serve binds
 // its port, accepts a shutdown signal, and returns exit 0.
 func TestServeMain_BindsAndAcceptsShutdown(t *testing.T) {
 	// Bind an ephemeral port via a test-only env var override, so the
-	// test doesn't collide with a real gdevm serve on 8940.
-	t.Setenv("DEVM_GDEVM_SERVE_ADDR", "127.0.0.1:0")
+	// test doesn't collide with a real devm serve on 8940.
+	t.Setenv("DEVM_SERVE_ADDR", "127.0.0.1:0")
 	// serveMain installs its own SIGTERM/SIGINT handler; reset it on
 	// cleanup so later tests in this package aren't signal-sensitive.
 	t.Cleanup(func() { signal.Reset(syscall.SIGTERM, syscall.SIGINT) })
@@ -50,7 +50,7 @@ func TestServeMain_BindsAndAcceptsShutdown(t *testing.T) {
 	}
 }
 
-// TestServeMain_RejectsArgs pins that gdevm serve takes no arguments
+// TestServeMain_RejectsArgs pins that devm serve takes no arguments
 // in v1 and exits 2 rather than silently ignoring them.
 func TestServeMain_RejectsArgs(t *testing.T) {
 	stderr := captureStderr(t, func() {
@@ -76,7 +76,7 @@ func TestServeMain_RejectsArgs(t *testing.T) {
 // *then* Notify), this signal would hit OS-default disposition and
 // crash the test binary outright, not just fail an assertion.
 func TestServeMain_SignalRegisteredBeforeListenerBinds(t *testing.T) {
-	t.Setenv("DEVM_GDEVM_SERVE_ADDR", "127.0.0.1:0")
+	t.Setenv("DEVM_SERVE_ADDR", "127.0.0.1:0")
 	t.Cleanup(func() { signal.Reset(syscall.SIGTERM, syscall.SIGINT) })
 
 	hookRan := make(chan struct{})

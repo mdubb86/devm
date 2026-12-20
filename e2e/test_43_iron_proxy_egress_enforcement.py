@@ -6,7 +6,7 @@ VM with network.allow + one !secret entry, then verifies:
 - non-allow-listed host (google.com) is blocked (nftables drops the
   rewritten connection because iron-proxy returns 502 for unknown
   hosts in the allow-list)
-- /vm/start completes without the missing-secret check tripping
+- the start completes without the missing-secret check tripping
 
 The transparent-proxy model (Tasks 8c + 9b) means no HTTPS_PROXY
 inside the VM — the workload just calls curl https://X/ and iron-
@@ -45,6 +45,7 @@ def test_egress_enforcement(devm, workspace):
 
     try:
         # Cold-start.
+        devm.approve()
         r = subprocess.run(
             [devm.path, "start"],
             cwd=str(workspace.path),
@@ -80,10 +81,7 @@ def test_egress_enforcement(devm, workspace):
             "non-allow-listed host should have been blocked but curl returned 0"
     finally:
         # Cleanup.
-        subprocess.run([devm.path, "teardown", "--yes"], cwd=str(workspace.path),
-                       capture_output=True, timeout=60)
-        subprocess.run([devm.path, "secret", "delete", "TEST_TOKEN"], cwd=str(workspace.path),
-                       capture_output=True, timeout=10)
+        devm.secret_delete("TEST_TOKEN")
 
 
 @pytest.mark.devm
@@ -101,19 +99,16 @@ def test_open_mode_reaches_any_host(devm, workspace):
         "  true\n"
         "}\n"
     )
-    try:
-        r = subprocess.run([devm.path, "start"],
-                           cwd=str(workspace.path), capture_output=True, timeout=300)
-        assert r.returncode == 0, f"cold-start failed:\n{r.stderr.decode()}"
+    devm.approve()
+    r = subprocess.run([devm.path, "start"],
+                       cwd=str(workspace.path), capture_output=True, timeout=300)
+    assert r.returncode == 0, f"cold-start failed:\n{r.stderr.decode()}"
 
-        # google.com is BLOCKED in the restrictive test; under '*' it must reach.
-        r = subprocess.run(
-            [devm.path, "shell", "--", "curl", "-sf", "-o", "/dev/null",
-             "-w", "%{http_code}", "--max-time", "15", "https://google.com"],
-            cwd=str(workspace.path), capture_output=True, timeout=30,
-        )
-        assert r.returncode == 0 and r.stdout.strip() in (b"200", b"301", b"302"), \
-            f"open mode failed to reach google.com: {r.stdout!r} (stderr: {r.stderr.decode()})"
-    finally:
-        subprocess.run([devm.path, "teardown", "--yes"], cwd=str(workspace.path),
-                       capture_output=True, timeout=60)
+    # google.com is BLOCKED in the restrictive test; under '*' it must reach.
+    r = subprocess.run(
+        [devm.path, "shell", "--", "curl", "-sf", "-o", "/dev/null",
+         "-w", "%{http_code}", "--max-time", "15", "https://google.com"],
+        cwd=str(workspace.path), capture_output=True, timeout=30,
+    )
+    assert r.returncode == 0 and r.stdout.strip() in (b"200", b"301", b"302"), \
+        f"open mode failed to reach google.com: {r.stdout!r} (stderr: {r.stderr.decode()})"

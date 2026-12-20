@@ -11,13 +11,14 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/mdubb86/devm/internal/config"
-	"github.com/mdubb86/devm/internal/serviceapi"
-	"github.com/mdubb86/devm/internal/snapshot"
+	"github.com/mdubb86/devm/internal/client"
+	"github.com/mdubb86/devm/internal/hostapi/hostv1"
+	"github.com/mdubb86/devm/internal/termsafe"
+	"github.com/mdubb86/devm/internal/wire"
 )
 
 var (
-	snapshotPruneKeep    int
+	snapshotPruneKeep    int32
 	snapshotRestoreForce bool
 )
 
@@ -36,11 +37,11 @@ var snapshotCreateCmd = &cobra.Command{
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cmd.SilenceUsage = true
-		client, project, err := snapshotProjectClient(cmd.Context())
+		c, project, err := snapshotProjectClient(cmd.Context())
 		if err != nil {
 			return err
 		}
-		return runSnapshotCreate(cmd.Context(), client, project, args[0], os.Stdout)
+		return runSnapshotCreate(cmd.Context(), c, project, args[0], os.Stdout)
 	},
 }
 
@@ -50,7 +51,7 @@ var snapshotRestoreCmd = &cobra.Command{
 	Args:  cobra.RangeArgs(1, 2),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cmd.SilenceUsage = true
-		client, project, err := snapshotProjectClient(cmd.Context())
+		c, project, err := snapshotProjectClient(cmd.Context())
 		if err != nil {
 			return err
 		}
@@ -58,7 +59,7 @@ var snapshotRestoreCmd = &cobra.Command{
 		if len(args) == 2 {
 			ts = args[1]
 		}
-		return runSnapshotRestore(cmd.Context(), client, project, args[0], ts, snapshotRestoreForce, os.Stdout)
+		return runSnapshotRestore(cmd.Context(), c, project, args[0], ts, snapshotRestoreForce, os.Stdout)
 	},
 }
 
@@ -68,7 +69,7 @@ var snapshotListCmd = &cobra.Command{
 	Args:  cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cmd.SilenceUsage = true
-		client, project, err := snapshotProjectClient(cmd.Context())
+		c, project, err := snapshotProjectClient(cmd.Context())
 		if err != nil {
 			return err
 		}
@@ -76,7 +77,7 @@ var snapshotListCmd = &cobra.Command{
 		if len(args) == 1 {
 			entry = args[0]
 		}
-		return runSnapshotList(cmd.Context(), client, project, entry, os.Stdout)
+		return runSnapshotList(cmd.Context(), c, project, entry, os.Stdout)
 	},
 }
 
@@ -86,11 +87,11 @@ var snapshotPruneCmd = &cobra.Command{
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cmd.SilenceUsage = true
-		client, project, err := snapshotProjectClient(cmd.Context())
+		c, project, err := snapshotProjectClient(cmd.Context())
 		if err != nil {
 			return err
 		}
-		return runSnapshotPrune(cmd.Context(), client, project, args[0], snapshotPruneKeep, os.Stdout)
+		return runSnapshotPrune(cmd.Context(), c, project, args[0], snapshotPruneKeep, os.Stdout)
 	},
 }
 
@@ -100,11 +101,11 @@ var snapshotClearCmd = &cobra.Command{
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cmd.SilenceUsage = true
-		client, project, err := snapshotProjectClient(cmd.Context())
+		c, project, err := snapshotProjectClient(cmd.Context())
 		if err != nil {
 			return err
 		}
-		return runSnapshotClear(cmd.Context(), client, project, args[0], os.Stdout)
+		return runSnapshotClear(cmd.Context(), c, project, args[0], os.Stdout)
 	},
 }
 
@@ -114,7 +115,7 @@ var snapshotShowCmd = &cobra.Command{
 	Args:  cobra.RangeArgs(1, 2),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cmd.SilenceUsage = true
-		client, project, err := snapshotProjectClient(cmd.Context())
+		c, project, err := snapshotProjectClient(cmd.Context())
 		if err != nil {
 			return err
 		}
@@ -122,45 +123,39 @@ var snapshotShowCmd = &cobra.Command{
 		if len(args) == 2 {
 			ts = args[1]
 		}
-		return runSnapshotShow(cmd.Context(), client, project, args[0], ts, os.Stdout)
+		return runSnapshotShow(cmd.Context(), c, project, args[0], ts, os.Stdout)
 	},
 }
 
 // snapshotProjectClient runs the discover+load+handshake pattern every
-// snapshot subcommand shares and returns the serviceapi client plus
+// snapshot subcommand shares and returns the daemon client plus
 // the resolved project name to send on the wire.
-func snapshotProjectClient(ctx context.Context) (*serviceapi.Client, string, error) {
+func snapshotProjectClient(ctx context.Context) (*client.Client, string, error) {
 	ident := cfg
-	resolved, err := discoverProjectFn()
+	project, err := handshakeProject(ctx, ident)
 	if err != nil {
 		return nil, "", err
 	}
-	loaded, err := config.Load(resolved.MacCwd)
-	if err != nil {
-		return nil, "", err
-	}
-	if _, err := daemonHandshake(ctx, ident, loaded); err != nil {
-		return nil, "", err
-	}
-	return serviceapi.NewClient(ident), loaded.Project.Name, nil
+	return client.New(ident), project.Name, nil
 }
 
-func runSnapshotCreate(ctx context.Context, c *serviceapi.Client, project, entry string, out io.Writer) error {
-	meta, err := c.SnapshotCreate(ctx, project, entry, snapshot.SourceCLI)
+func runSnapshotCreate(ctx context.Context, c *client.Client, project, entry string, out io.Writer) error {
+	resp, err := c.SnapshotCreate(ctx, project, entry, string(wire.SnapshotSourceCLI))
 	if err != nil {
 		return fmt.Errorf("devm snapshot create: %s", err.Error())
 	}
+	meta := resp.GetMeta()
 	fmt.Fprintf(out, "snapshot %s saved at %s (%s, %s)\n",
-		entry, meta.TS, formatDuration(meta.DurationMs), formatSize(meta.SizeBytes))
+		entry, meta.GetTs(), formatDuration(meta.GetDurationMs()), formatSize(meta.GetSizeBytes()))
 	return nil
 }
 
-func runSnapshotRestore(ctx context.Context, c *serviceapi.Client, project, entry, ts string, force bool, out io.Writer) error {
-	restored, err := c.SnapshotRestore(ctx, project, entry, ts, force)
+func runSnapshotRestore(ctx context.Context, c *client.Client, project, entry, ts string, force bool, out io.Writer) error {
+	resp, err := c.SnapshotRestore(ctx, project, entry, ts, force)
 	if err != nil {
 		return fmt.Errorf("devm snapshot restore: %s", err.Error())
 	}
-	if !restored {
+	if !resp.GetRestored() {
 		fmt.Fprintf(os.Stderr, "no snapshot to restore for %s\n", entry)
 		return nil
 	}
@@ -172,23 +167,26 @@ func runSnapshotRestore(ctx context.Context, c *serviceapi.Client, project, entr
 	return nil
 }
 
-func runSnapshotClear(ctx context.Context, c *serviceapi.Client, project, entry string, out io.Writer) error {
-	removed, err := c.SnapshotClear(ctx, project, entry)
+func runSnapshotClear(ctx context.Context, c *client.Client, project, entry string, out io.Writer) error {
+	resp, err := c.SnapshotClear(ctx, project, entry)
 	if err != nil {
 		return fmt.Errorf("devm snapshot clear: %s", err.Error())
 	}
-	fmt.Fprintf(out, "cleared %d archive(s) for %s\n", removed, entry)
+	fmt.Fprintf(out, "cleared %d archive(s) for %s\n", resp.GetRemoved(), entry)
 	return nil
 }
 
-func runSnapshotList(ctx context.Context, c *serviceapi.Client, project, entry string, out io.Writer) error {
-	metas, err := c.SnapshotList(ctx, project, entry)
+func runSnapshotList(ctx context.Context, c *client.Client, project, entry string, out io.Writer) error {
+	// Snapshot metadata names paths and archives the guest wrote.
+	out = termsafe.ASCIIWriter(out)
+	resp, err := c.SnapshotList(ctx, project, entry)
 	if err != nil {
 		return fmt.Errorf("devm snapshot list: %s", err.Error())
 	}
+	metas := resp.GetMetas()
 	if entry != "" {
 		for _, m := range metas {
-			fmt.Fprintf(out, "%s  %s  %s\n", m.TS, formatSize(m.SizeBytes), sourceLabel(m.Source))
+			fmt.Fprintf(out, "%s  %s  %s\n", m.GetTs(), formatSize(m.GetSizeBytes()), sourceLabel(m.GetSource()))
 		}
 		return nil
 	}
@@ -198,7 +196,7 @@ func runSnapshotList(ctx context.Context, c *serviceapi.Client, project, entry s
 	// one row needs it.
 	hasOrphan := false
 	for _, m := range metas {
-		if m.Orphan {
+		if m.GetOrphan() {
 			hasOrphan = true
 			break
 		}
@@ -212,15 +210,17 @@ func runSnapshotList(ctx context.Context, c *serviceapi.Client, project, entry s
 	for _, m := range metas {
 		row := fmt.Sprintf("%s\t%s\t%s\t%s\t%s\t%s",
 			listName(m),
-			string(m.EffectiveMode()),
+			listMode(m),
 			listStatus(m),
-			formatTSHuman(m.TS),
-			formatSize(m.SizeBytes),
-			sourceLabel(m.Source),
+			formatTSHuman(m.GetTs()),
+			formatSize(m.GetSizeBytes()),
+			sourceLabel(m.GetSource()),
 		)
 		if hasOrphan {
 			cell := ""
-			if m.Orphan {
+			if m.GetInvalidName() {
+				cell = "orphan (invalid name; remove by hand)"
+			} else if m.GetOrphan() {
 				cell = "orphan"
 			}
 			row += "\t" + cell
@@ -234,29 +234,41 @@ func runSnapshotList(ctx context.Context, c *serviceapi.Client, project, entry s
 // entry name on fresh captures (and on the synthetic orphan rows the
 // handler builds), but older sidecars stored the hook name — strip a
 // "backup_" prefix so the column stays readable either way.
-func listName(m snapshot.Meta) string {
-	name := m.ArchiveName
+func listName(m *hostv1.SnapshotMeta) string {
+	name := m.GetArchiveName()
 	if name == "" {
-		name = m.HookName
+		name = m.GetHookName()
 	}
 	return strings.TrimPrefix(name, "backup_")
 }
 
-// listStatus returns the STATUS column value. Meta.Status is empty on
-// v0.31 sidecars — surface it as "ok" rather than a blank cell so the
-// column always reads as a decision.
-func listStatus(m snapshot.Meta) string {
-	if m.Status == "" {
-		return string(snapshot.StatusOk)
+// listMode returns the MODE column value. An archive recorded before
+// modes has none: it is a stream archive.
+func listMode(m *hostv1.SnapshotMeta) string {
+	if m.Mode == nil {
+		return string(wire.SnapshotModeStream)
 	}
-	return string(m.Status)
+	return m.GetMode()
 }
 
-func runSnapshotPrune(ctx context.Context, c *serviceapi.Client, project, entry string, keep int, out io.Writer) error {
-	removed, err := c.SnapshotPrune(ctx, project, entry, keep)
+// listStatus returns the STATUS column value. A meta whose run's record
+// is lost has no status — surface it as "ok" rather than a blank cell
+// so the column always reads as a decision.
+func listStatus(m *hostv1.SnapshotMeta) string {
+	if m.Status == nil {
+		return string(wire.SnapshotStatusOk)
+	}
+	return m.GetStatus()
+}
+
+func runSnapshotPrune(ctx context.Context, c *client.Client, project, entry string, keep int32, out io.Writer) error {
+	// Snapshot metadata names paths and archives the guest wrote.
+	out = termsafe.ASCIIWriter(out)
+	resp, err := c.SnapshotPrune(ctx, project, entry, keep)
 	if err != nil {
 		return fmt.Errorf("devm snapshot prune: %s", err.Error())
 	}
+	removed := resp.GetRemoved()
 	fmt.Fprintf(out, "pruned %d snapshot(s) for %s\n", len(removed), entry)
 	for _, ts := range removed {
 		fmt.Fprintf(out, "  %s\n", ts)
@@ -264,27 +276,30 @@ func runSnapshotPrune(ctx context.Context, c *serviceapi.Client, project, entry 
 	return nil
 }
 
-func runSnapshotShow(ctx context.Context, c *serviceapi.Client, project, entry, ts string, out io.Writer) error {
-	meta, err := c.SnapshotShow(ctx, project, entry, ts)
+func runSnapshotShow(ctx context.Context, c *client.Client, project, entry, ts string, out io.Writer) error {
+	// Snapshot metadata names paths and archives the guest wrote.
+	out = termsafe.ASCIIWriter(out)
+	resp, err := c.SnapshotShow(ctx, project, entry, ts)
 	if err != nil {
 		return fmt.Errorf("devm snapshot show: %s", err.Error())
 	}
-	fmt.Fprintf(out, "ts:            %s\n", meta.TS)
-	fmt.Fprintf(out, "hook_name:     %s\n", meta.HookName)
-	fmt.Fprintf(out, "archive_name:  %s\n", meta.ArchiveName)
-	fmt.Fprintf(out, "source:        %s\n", sourceLabel(meta.Source))
-	fmt.Fprintf(out, "mode:          %s\n", meta.EffectiveMode())
+	meta := resp.GetMeta()
+	fmt.Fprintf(out, "ts:            %s\n", meta.GetTs())
+	fmt.Fprintf(out, "hook_name:     %s\n", meta.GetHookName())
+	fmt.Fprintf(out, "archive_name:  %s\n", meta.GetArchiveName())
+	fmt.Fprintf(out, "source:        %s\n", sourceLabel(meta.GetSource()))
+	fmt.Fprintf(out, "mode:          %s\n", listMode(meta))
 	fmt.Fprintf(out, "status:        %s\n", listStatus(meta))
-	if meta.CapturedPath != "" {
-		fmt.Fprintf(out, "captured_path: %s\n", meta.CapturedPath)
-		fmt.Fprintf(out, "is_dir:        %t\n", meta.IsDir)
+	if meta.CapturedPath != nil {
+		fmt.Fprintf(out, "captured_path: %s\n", meta.GetCapturedPath())
+		fmt.Fprintf(out, "is_dir:        %t\n", meta.GetIsDir())
 	}
-	if meta.Orphan {
+	if meta.GetOrphan() {
 		fmt.Fprintf(out, "orphan:        true\n")
 	}
-	fmt.Fprintf(out, "exit_code:     %d\n", meta.ExitCode)
-	fmt.Fprintf(out, "duration:      %s\n", formatDuration(meta.DurationMs))
-	fmt.Fprintf(out, "size:          %s (%d bytes)\n", formatSize(meta.SizeBytes), meta.SizeBytes)
+	fmt.Fprintf(out, "exit_code:     %d\n", meta.GetExitCode())
+	fmt.Fprintf(out, "duration:      %s\n", formatDuration(meta.GetDurationMs()))
+	fmt.Fprintf(out, "size:          %s (%d bytes)\n", formatSize(meta.GetSizeBytes()), meta.GetSizeBytes())
 	return nil
 }
 
@@ -327,18 +342,19 @@ func formatTSHuman(ts string) string {
 	return t.Format("2006-01-02 15:04")
 }
 
-// sourceLabel returns a non-empty label for a Meta.Source. An archive
-// that lost its sidecar comes back from the daemon as SourceUnknown;
-// surface that explicitly rather than printing an empty column.
-func sourceLabel(s snapshot.Source) string {
+// sourceLabel returns a non-empty label for a meta's source. An
+// archive that lost its sidecar comes back from the daemon as
+// SourceUnknown; surface that explicitly rather than printing an empty
+// column.
+func sourceLabel(s string) string {
 	if s == "" {
-		return string(snapshot.SourceUnknown)
+		return string(wire.SnapshotSourceUnknown)
 	}
-	return strings.TrimSpace(string(s))
+	return strings.TrimSpace(s)
 }
 
 func init() {
-	snapshotPruneCmd.Flags().IntVar(&snapshotPruneKeep, "keep", 0,
+	snapshotPruneCmd.Flags().Int32Var(&snapshotPruneKeep, "keep", 0,
 		"How many newest archives to retain (required)")
 	snapshotRestoreCmd.Flags().BoolVar(&snapshotRestoreForce, "force", false,
 		"Bypass mode/path drift refusals when archive and yaml disagree")

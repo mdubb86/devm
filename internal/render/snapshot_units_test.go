@@ -12,7 +12,7 @@ func TestRenderSnapshotService_HappyPath(t *testing.T) {
 	body := RenderSnapshotService("pg")
 	s := string(body)
 	assert.Contains(t, s, "Type=oneshot")
-	assert.Contains(t, s, "ExecStart=/usr/local/bin/gdevm snapshot create pg --source cron")
+	assert.Contains(t, s, "ExecStart=/usr/local/bin/devm snapshot create pg --source cron")
 	assert.Contains(t, s, "devm snapshot capture for pg")
 	// Oneshot services activated by a timer must not carry an [Install]
 	// section — enabling the .service directly would race with the

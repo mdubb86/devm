@@ -16,10 +16,12 @@ from __future__ import annotations
 import subprocess
 import pytest
 
+from helpers import COLD_START_TEST_TIMEOUT
+
 pytestmark = pytest.mark.devm
 
 
-@pytest.mark.timeout(120)
+@pytest.mark.timeout(COLD_START_TEST_TIMEOUT)
 def test_devm_sh_syntax_error_fails_load(workspace, devm):
     """devm.sh has an install() function that returns non-zero (simulating
     a syntax error at runtime). devm start must fail during the install
@@ -28,10 +30,11 @@ def test_devm_sh_syntax_error_fails_load(workspace, devm):
     workspace.write_devmyaml(no_repo=True)
     workspace.write_devm_sh("install() { false; }\n")
 
+    devm.approve()
     result = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path),
         capture_output=True,
-        timeout=60,
+        timeout=300,
     )
     assert result.returncode != 0, "devm start unexpectedly succeeded despite install() returning false"

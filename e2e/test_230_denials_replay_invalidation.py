@@ -4,7 +4,7 @@ no VM cycle, no iron-proxy respawn.
 `devm denials` (test_87) pins the recording side: a blocked host shows up
 with a count. This test pins the OTHER half of the contract —
 PolicyAuthority.SetAllowlist's replay invalidation (see
-internal/serviceapi/policyauthority.go, internal/serviceapi/denials.go's
+internal/host/policyauthority.go, internal/host/denials.go's
 invalidateResolved): when a live `devm reconcile --yes` widens
 network.allow to cover a host that was previously denied, that host's
 denial rows disappear from `devm denials --json`, while an unrelated
@@ -49,6 +49,7 @@ def _curl_status(sandbox, url: str) -> int:
 
 def _cold_start(devm, workspace, sandbox_name):
     from helpers.tart import TartSandbox
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=300,
@@ -104,12 +105,7 @@ def test_denials_replay_invalidation_on_allowlist_edit(workspace, devm, sandbox_
     )
     net_count_before = before["example.net"]["count"]
 
-    # ---- Unlock + widen the allowlist to resolve example.org only. ----
-    # Cold-start uchg-locked devm.yaml; unlock before rewriting it.
-    subprocess.run(
-        [devm.path, "unlock"],
-        cwd=str(workspace.path), capture_output=True, timeout=30,
-    )
+    # ---- Widen the allowlist to resolve example.org only. ----
     workspace.write_devmyaml(
         no_repo=True,
         network={"allow": ["example.com", "example.org"]},

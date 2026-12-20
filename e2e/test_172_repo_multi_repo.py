@@ -18,7 +18,7 @@ import subprocess
 
 import pytest
 
-from helpers.mutagen_e2e import mirror_path, session_prefix, sync_flush, sync_list
+from helpers.mutagen_e2e import flush_all, mirror_path
 
 pytestmark = pytest.mark.devm
 
@@ -45,40 +45,34 @@ def test_multi_repo_both_mount(devm, workspace):
         },
     )
 
-    try:
-        r = subprocess.run(
-            [devm.path, "start"], cwd=str(workspace.path),
-            capture_output=True, timeout=300,
-        )
-        assert r.returncode == 0, f"cold-start failed:\n{r.stderr.decode()}"
+    devm.approve()
+    r = subprocess.run(
+        [devm.path, "start"], cwd=str(workspace.path),
+        capture_output=True, timeout=300,
+    )
+    assert r.returncode == 0, f"cold-start failed:\n{r.stderr.decode()}"
 
-        # Both repos land at /home/devm/<label> with their distinctive
-        # top-level file names.
-        r = subprocess.run(
-            [devm.path, "shell", "--", "ls", f"/home/devm/{primary_label}"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
-        assert r.returncode == 0, r.stderr.decode()
-        assert "README" in r.stdout.decode(), (
-            f"primary Hello-World tree missing README; got:\n{r.stdout.decode()}"
-        )
+    # Both repos land at /home/devm/<label> with their distinctive
+    # top-level file names.
+    r = subprocess.run(
+        [devm.path, "shell", "--", "ls", f"/home/devm/{primary_label}"],
+        cwd=str(workspace.path), capture_output=True, timeout=60,
+    )
+    assert r.returncode == 0, r.stderr.decode()
+    assert "README" in r.stdout.decode(), (
+        f"primary Hello-World tree missing README; got:\n{r.stdout.decode()}"
+    )
 
-        r = subprocess.run(
-            [devm.path, "shell", "--", "ls", f"/home/devm/{secondary_label}"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
-        assert r.returncode == 0, r.stderr.decode()
-        assert "index.html" in r.stdout.decode(), (
-            f"secondary Spoon-Knife tree missing index.html; got:\n{r.stdout.decode()}"
-        )
+    r = subprocess.run(
+        [devm.path, "shell", "--", "ls", f"/home/devm/{secondary_label}"],
+        cwd=str(workspace.path), capture_output=True, timeout=60,
+    )
+    assert r.returncode == 0, r.stderr.decode()
+    assert "index.html" in r.stdout.decode(), (
+        f"secondary Spoon-Knife tree missing index.html; got:\n{r.stdout.decode()}"
+    )
 
-        for s in sync_list(session_prefix(workspace.vm_name)):
-            sync_flush(s["identifier"])
+    flush_all(workspace.vm_name)
 
-        assert (mirror_path(workspace.vm_name, primary_label) / "README").exists()
-        assert (mirror_path(workspace.vm_name, secondary_label) / "index.html").exists()
-    finally:
-        subprocess.run(
-            [devm.path, "teardown", "--yes"],
-            cwd=str(workspace.path), capture_output=True, timeout=60,
-        )
+    assert (mirror_path(workspace.vm_name, primary_label) / "README").exists()
+    assert (mirror_path(workspace.vm_name, secondary_label) / "index.html").exists()

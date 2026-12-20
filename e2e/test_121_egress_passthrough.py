@@ -41,6 +41,7 @@ def _curl_status(sandbox, url: str) -> int:
 
 def _cold_start(devm, workspace, sandbox_name):
     from helpers.tart import TartSandbox
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=300,
@@ -206,17 +207,13 @@ def test_passthrough_survives_reconcile(workspace, devm, sandbox_name):
     # Trigger a reconcile with a trivial env change so it has work to do
     # (a no-op reconcile bails early before touching softnet anyway, but
     # this guarantees the full apply path runs).
-    # Cold-start uchg-locked devm.yaml; unlock before rewriting it.
-    subprocess.run(
-        [devm.path, "unlock"],
-        cwd=str(workspace.path), capture_output=True, timeout=30,
-    )
     workspace.write_devmyaml(
         no_repo=True,
         network={"allow": ["example.com"]},
         packages=["curl"],
         env={"PASSTHROUGH_RECONCILE_MARKER": "1"},
     )
+    devm.approve()
     r = subprocess.run(
         [devm.path, "reconcile", "--yes"],
         cwd=str(workspace.path), capture_output=True, timeout=60,

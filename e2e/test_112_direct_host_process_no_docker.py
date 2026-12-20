@@ -25,7 +25,7 @@ What this pins:
     `direct && docker`, not `direct` alone).
 
 What it doesn't cover (tested elsewhere):
-  - Cold-start-time correctness (routes/nft/Caddyfile/split-horizon)
+  - Cold-start-time correctness (routes/nft/split-horizon)
     and persistence across `devm stop`/`devm shell` for a
     direct+docker service — test_110.
   - Live add/withdraw via reconcile without a shell — test_111.
@@ -82,6 +82,7 @@ def test_direct_host_process_no_docker_no_svc_ingress_rule(workspace, devm, sand
         },
     )
 
+    devm.approve()
     shell = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=300,

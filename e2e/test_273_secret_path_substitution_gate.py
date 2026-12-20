@@ -41,6 +41,7 @@ network:
       secrets: [{secret_name}]
 """
     )
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"], cwd=str(workspace.path),
         capture_output=True, timeout=300,
@@ -50,6 +51,7 @@ network:
 
 def _guest_curl(devm, workspace, url: str) -> str:
     """Response headers + body of a GET issued from inside the guest."""
+    devm.approve()
     r = subprocess.run(
         [devm.path, "exec", "bash", "-c", f"curl -sS -i --max-time 30 '{url}'"],
         cwd=str(workspace.path), capture_output=True, timeout=90,
@@ -58,19 +60,8 @@ def _guest_curl(devm, workspace, url: str) -> str:
     return r.stdout.decode()
 
 
-def _teardown(devm, workspace, secret_name: str) -> None:
-    subprocess.run(
-        [devm.path, "teardown", "--yes"],
-        cwd=str(workspace.path), capture_output=True, timeout=60,
-    )
-    subprocess.run(
-        [devm.path, "secret", "delete", secret_name],
-        cwd=str(workspace.path), capture_output=True, timeout=15,
-    )
-
-
 @pytest.mark.timeout(420)
-def test_unsafe_secret_in_path_is_rejected(devm, workspace, sandbox_name, devm_installed):
+def test_unsafe_secret_in_path_is_rejected(devm, workspace, sandbox_name):
     secret_name = f"e2e_secret_{sandbox_name.replace('-', '_')}"
     value = "ab/cd-unsafe"
     try:
@@ -85,11 +76,11 @@ def test_unsafe_secret_in_path_is_rejected(devm, workspace, sandbox_name, devm_i
         assert "misroute the request to a" in out, out
         assert value not in out, "secret value leaked into reject response"
     finally:
-        _teardown(devm, workspace, secret_name)
+        devm.secret_delete(secret_name)
 
 
 @pytest.mark.timeout(420)
-def test_safe_secret_in_path_is_substituted(devm, workspace, sandbox_name, devm_installed):
+def test_safe_secret_in_path_is_substituted(devm, workspace, sandbox_name):
     secret_name = f"e2e_secret_{sandbox_name.replace('-', '_')}"
     value = "safevaluenoslash"
     try:
@@ -102,11 +93,11 @@ def test_safe_secret_in_path_is_substituted(devm, workspace, sandbox_name, devm_
         assert "x-devm-secret-reject" not in out.lower(), out
         assert f"/anything/{value}/x" in out, out
     finally:
-        _teardown(devm, workspace, secret_name)
+        devm.secret_delete(secret_name)
 
 
 @pytest.mark.timeout(420)
-def test_unsafe_secret_in_query_is_substituted(devm, workspace, sandbox_name, devm_installed):
+def test_unsafe_secret_in_query_is_substituted(devm, workspace, sandbox_name):
     secret_name = f"e2e_secret_{sandbox_name.replace('-', '_')}"
     value = "ab/cd-unsafe"
     try:
@@ -119,4 +110,4 @@ def test_unsafe_secret_in_query_is_substituted(devm, workspace, sandbox_name, de
         assert "x-devm-secret-reject" not in out.lower(), out
         assert f"__DEVM_SECRET_{secret_name}__" not in out, out
     finally:
-        _teardown(devm, workspace, secret_name)
+        devm.secret_delete(secret_name)

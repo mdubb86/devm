@@ -1,0 +1,2 @@
+-- error
+service "web": hostname "files.p.test" is reserved for devm's bundled filestash service — remove this entry from devm.yaml; the file browser is auto-served at https://files.p.test

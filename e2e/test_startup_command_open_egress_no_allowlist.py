@@ -31,6 +31,7 @@ def test_startup_open_manual_enforced(devm, workspace):
         f"  (cd /home/devm/{workspace.bare_repo_label()} && fetch)\n"
         "}\n"
     )
+    devm.approve()
     r = subprocess.run([devm.path, "start"], cwd=str(workspace.path),
                        capture_output=True, timeout=180)
     assert r.returncode == 0, \

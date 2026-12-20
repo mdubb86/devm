@@ -21,7 +21,7 @@ var versionCmd = &cobra.Command{
 
 		var latest string
 		if check {
-			latest = fetchLatestForCheck(cmd.Context())
+			latest = release.LatestVersion(cmd.Context())
 			if !release.IsNewer(latest, Version) {
 				latest = ""
 			}

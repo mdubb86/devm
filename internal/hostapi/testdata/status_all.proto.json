@@ -1,0 +1,69 @@
+{
+  "projects": [
+    {
+      "name": "alpha",
+      "vmRunning": true,
+      "proxy": {
+        "status": "ok",
+        "rebind": {
+          "state": "failed",
+          "attempts": 3,
+          "lastError": "bind 10.0.0.2:443: address already in use"
+        }
+      },
+      "macCwd": "/Users/dev/alpha",
+      "approveDiverged": true,
+      "proxyListenerHealth": true,
+      "mutagenHealth": {
+        "state": "degraded",
+        "sessions": {
+          "code": {
+            "state": "degraded",
+            "reason": "conflicts",
+            "conflicts": 2
+          },
+          "config-sync": {
+            "state": "ok"
+          }
+        },
+        "hint": "run `mutagen sync list devm-alpha-code` to review"
+      },
+      "lastStart": {
+        "state": "failed",
+        "stage": "provision",
+        "error": "apt-get exited 100",
+        "startedAt": "2026-12-03T10:00:00Z",
+        "finishedAt": "2026-12-03T10:01:30Z"
+      }
+    },
+    {
+      "name": "bravo",
+      "proxy": {
+        "status": "missing",
+        "needsSecrets": true,
+        "portClash": {
+          "listener": "HTTPS",
+          "proto": "tcp",
+          "addr": "10.0.0.3:443",
+          "seenAt": "2026-12-03T11:00:00.123456789Z"
+        }
+      },
+      "approveDiverged": false
+    },
+    {
+      "name": "delta",
+      "proxy": {},
+      "lastStart": {
+        "state": "running",
+        "stage": "boot",
+        "startedAt": "2026-12-03T10:00:00Z"
+      }
+    },
+    {
+      "name": "a-lost",
+      "vmRunning": true,
+      "proxy": {},
+      "orphaned": true
+    }
+  ]
+}

@@ -3,30 +3,27 @@ package main
 import (
 	"bufio"
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
-	"net/http"
-	"net/url"
 	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
 
-	"github.com/mdubb86/devm/internal/config"
+	"github.com/mdubb86/devm/internal/client"
+	"github.com/mdubb86/devm/internal/hostapi/hostv1"
+	"github.com/mdubb86/devm/internal/termsafe"
+	"github.com/mdubb86/devm/internal/wire"
 )
 
 type approveOpts struct {
-	daemonURL  string
-	httpClient *http.Client
-	projectID  string
-	cwd        string
-	stdin      io.Reader
-	stdout     io.Writer
-	stderr     io.Writer
+	client    *client.Client
+	projectID string
+	cwd       string
+	stdin     io.Reader
+	stdout    io.Writer
+	stderr    io.Writer
 	// isTTY reports whether approval input is coming from an
 	// interactive terminal. nil means "query os.Stdin" (production).
 	// Tests set this explicitly so the TTY refusal can be exercised
@@ -40,91 +37,54 @@ var approveCmd = &cobra.Command{
 	Short: "Review and approve pending devm.yaml changes",
 	Long: `Compares the project's devm.yaml (and devm.me.yaml) against the
 last-approved snapshot, prints a colored unified diff of the differences,
-and prompts to approve. No changes are applied by this command; approving
+and prompts to approve. A project with nothing approved yet (a fresh
+clone, or a folder never started) shows the whole of each file; no
+` + "`devm start`" + ` or ` + "`devm reconcile`" + ` runs until it is approved. No changes are applied by this command; approving
 only advances the daemon's "what the user OK'd" snapshot so that
 subsequent ` + "`devm reconcile`" + ` / ` + "`devm start`" + ` proceed.
 
 This command NEVER accepts a --yes flag: the human must be present at
 the terminal to answer. Scripts cannot approve.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
+		// The daemon renders the review: one from another build could
+		// leave out what this CLI needs to show it.
+		if err := requireDaemonInSync(cmd.Context()); err != nil {
+			return err
+		}
 		resolved, err := discoverProjectFn()
 		if err != nil {
 			return err
 		}
-		loaded, err := config.Load(resolved.MacCwd)
-		if err != nil {
-			return fmt.Errorf("locate devm.yaml: %w", err)
-		}
-		socketPath := cfg.SocketPath()
-		httpc := &http.Client{
-			Transport: &http.Transport{
-				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-					return (&net.Dialer{}).DialContext(ctx, "unix", socketPath)
-				},
-			},
-		}
-		return runApprove(approveOpts{
-			daemonURL:  "http://localhost",
-			httpClient: httpc,
-			projectID:  loaded.Project.Name,
-			cwd:        resolved.MacCwd,
-			stdin:      os.Stdin,
-			stdout:     os.Stdout,
-			stderr:     os.Stderr,
-			isTTY:      func() bool { return isTerminal(os.Stdin) },
+		return runApprove(cmd.Context(), approveOpts{
+			client:    client.New(cfg),
+			projectID: resolved.Name,
+			cwd:       resolved.MacCwd,
+			stdin:     os.Stdin,
+			stdout:    os.Stdout,
+			stderr:    os.Stderr,
+			isTTY:     func() bool { return isTerminal(os.Stdin) },
 		})
 	},
 }
 
-func runApprove(o approveOpts) error {
-	client := o.httpClient
-	if client == nil {
-		client = http.DefaultClient
-	}
-	u, err := url.Parse(o.daemonURL + "/vm/approve-state")
+func runApprove(ctx context.Context, o approveOpts) error {
+	state, err := o.client.ApproveReview(ctx, o.projectID, o.cwd)
 	if err != nil {
-		return fmt.Errorf("build approve-state URL: %w", err)
+		return err
 	}
-	q := u.Query()
-	q.Set("project", o.projectID)
-	if o.cwd != "" {
-		q.Set("cwd", o.cwd)
-	}
-	u.RawQuery = q.Encode()
-	resp, err := client.Get(u.String())
-	if err != nil {
-		return fmt.Errorf("GET %s: %w", u, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
-		return errors.New("daemon does not support approve gate — reinstall daemon with `devm install`")
-	}
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("approve-state returned %s: %s", resp.Status, body)
-	}
-	var state struct {
-		Diverged              bool    `json:"diverged"`
-		CurrentDevmBytes      string  `json:"current_devm_bytes"`
-		ApprovedDevmBytes     *string `json:"approved_devm_bytes"`
-		CurrentMeBytes        *string `json:"current_me_bytes"`
-		ApprovedMeBytes       *string `json:"approved_me_bytes"`
-		CurrentScriptBytes    *string `json:"current_script_bytes"`
-		ApprovedScriptBytes   *string `json:"approved_script_bytes"`
-		CurrentMeScriptBytes  *string `json:"current_me_script_bytes"`
-		ApprovedMeScriptBytes *string `json:"approved_me_script_bytes"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&state); err != nil {
-		return fmt.Errorf("decode approve-state: %w", err)
-	}
-	if !state.Diverged {
+	if !state.GetDiverged() {
 		fmt.Fprintln(o.stdout, "devm.yaml is already approved (no changes).")
 		return nil
 	}
-	printDiffSection(o.stdout, "devm.yaml", decodeOrNil(state.ApprovedDevmBytes), decodeOrNil(&state.CurrentDevmBytes))
-	printDiffSection(o.stdout, "devm.me.yaml", decodeOrNil(state.ApprovedMeBytes), decodeOrNil(state.CurrentMeBytes))
-	printDiffSection(o.stdout, "devm.sh", decodeOrNil(state.ApprovedScriptBytes), decodeOrNil(state.CurrentScriptBytes))
-	printDiffSection(o.stdout, "devm.me.sh", decodeOrNil(state.ApprovedMeScriptBytes), decodeOrNil(state.CurrentMeScriptBytes))
+	// devm.yaml exists whenever there is a review, so a review with no
+	// file in it would have the user approve changes they were not
+	// shown.
+	if len(state.GetSections()) == 0 {
+		return errors.New("approve-state: the daemon reported changes but sent no review of them")
+	}
+	if err := printReview(o.stdout, state.GetSections(), state.GetSummary()); err != nil {
+		return err
+	}
 	// The approve gate exists to require a human-in-the-loop review
 	// of agent-authored config changes. The --help text promises
 	// "scripts cannot approve"; enforce it here. Diff above was
@@ -143,77 +103,74 @@ func runApprove(o approveOpts) error {
 	if ans != "y" && ans != "yes" {
 		return errors.New("not approved")
 	}
-	u2, _ := url.Parse(o.daemonURL + "/vm/approve")
-	q2 := u2.Query()
-	q2.Set("project", o.projectID)
-	if o.cwd != "" {
-		q2.Set("cwd", o.cwd)
-	}
-	u2.RawQuery = q2.Encode()
-	rsp, err := client.Post(u2.String(), "application/json", nil)
+	// The daemon approves exactly the files shown above: it refuses if
+	// any of them changed while the prompt waited.
+	approved, err := o.client.Approve(ctx, &hostv1.ApproveRequest{
+		Project:     o.projectID,
+		MacCwd:      o.cwd,
+		DevmSha:     state.GetCurrentDevmSha(),
+		MeSha:       state.GetCurrentMeSha(),
+		ScriptSha:   state.GetCurrentScriptSha(),
+		MeScriptSha: state.GetCurrentMeScriptSha(),
+		Origin:      state.CurrentOrigin,
+	})
 	if err != nil {
-		return fmt.Errorf("POST %s: %w", u2, err)
-	}
-	defer rsp.Body.Close()
-	if rsp.StatusCode != http.StatusNoContent {
-		body, _ := io.ReadAll(rsp.Body)
-		return fmt.Errorf("approve returned %s: %s", rsp.Status, body)
+		return err
 	}
 	fmt.Fprintln(o.stdout, "approved.")
+	if approved.ApprovedConfigError != nil {
+		// The parse error can quote the guest-written file.
+		fmt.Fprintf(o.stdout, warningLabel+" the approved devm.yaml does not parse, so `devm start` and `devm reconcile` "+
+			"will refuse it until a fixed version is approved:\n  %s\n", termsafe.ASCII(approved.GetApprovedConfigError()))
+	}
 	return nil
 }
 
-func decodeOrNil(b64 *string) []byte {
-	if b64 == nil || *b64 == "" {
-		return nil
-	}
-	raw, err := base64.StdEncoding.DecodeString(*b64)
-	if err != nil {
-		return nil
-	}
-	return raw
-}
+// warningLabel starts each warning approve prints.
+const warningLabel = "\x1b[1;33mwarning:\x1b[0m"
 
-// printDiffSection emits a colored unified diff for one file. Uses
-// the standard "+"/"−"/space prefix + ANSI color codes; deliberately
-// unified format so the CLI diff mirrors what the daemon has, not
-// what YAML would canonicalize to.
-func printDiffSection(w io.Writer, name string, old, new []byte) {
-	if old == nil && new == nil {
-		return
-	}
-	fmt.Fprintf(w, "\n--- %s (approved)\n+++ %s (current)\n", name, name)
-	oldLines := splitLines(old)
-	newLines := splitLines(new)
-	// Simple line-by-line diff — for tiny files this is fine. If it
-	// gets noisy in practice, upgrade to Myers via
-	// github.com/pmezard/go-difflib in a follow-up.
-	i, j := 0, 0
-	for i < len(oldLines) || j < len(newLines) {
-		switch {
-		case i < len(oldLines) && j < len(newLines) && oldLines[i] == newLines[j]:
-			fmt.Fprintf(w, " %s\n", oldLines[i])
-			i++
-			j++
-		case i < len(oldLines) && (j >= len(newLines) || oldLines[i] != newLines[j]):
-			fmt.Fprintf(w, "\x1b[31m-%s\x1b[0m\n", oldLines[i])
-			i++
-		default:
-			fmt.Fprintf(w, "\x1b[32m+%s\x1b[0m\n", newLines[j])
-			j++
+// printReview prints the daemon's review of the changes: the warnings
+// first, then each file's colored unified diff, then the warnings again,
+// one line each, right before the prompt, so a long diff cannot have
+// scrolled them out of sight. The daemon has marked every character in
+// the files that a terminal could act on or hide.
+func printReview(w io.Writer, sections []*hostv1.DiffSection, summary []string) error {
+	for _, s := range sections {
+		for _, warning := range s.GetWarnings() {
+			fmt.Fprintf(w, "%s %s\n", warningLabel, warning)
 		}
 	}
+	for _, s := range sections {
+		if err := printDiffSection(w, s); err != nil {
+			return err
+		}
+	}
+	for _, warning := range summary {
+		fmt.Fprintf(w, "\n%s %s\n", warningLabel, warning)
+	}
+	return nil
 }
 
-func splitLines(b []byte) []string {
-	if len(b) == 0 {
-		return nil
+// printDiffSection prints one file's diff: the standard "+"/"-"/space
+// prefix with ANSI colors, deliberately unified so the diff mirrors the
+// bytes the daemon has, not what YAML would canonicalize them to.
+func printDiffSection(w io.Writer, s *hostv1.DiffSection) error {
+	fmt.Fprintf(w, "\n--- %s (approved)\n+++ %s (current)\n", s.GetTitle(), s.GetTitle())
+	for _, l := range s.GetLines() {
+		switch l.GetKind() {
+		case wire.DiffCtx:
+			fmt.Fprintf(w, " %s\n", l.GetText())
+		case wire.DiffDel:
+			fmt.Fprintf(w, "\x1b[31m-%s\x1b[0m\n", l.GetText())
+		case wire.DiffAdd:
+			fmt.Fprintf(w, "\x1b[32m+%s\x1b[0m\n", l.GetText())
+		case wire.DiffNote:
+			fmt.Fprintf(w, "\x1b[7m%s\x1b[27m\n", l.GetText())
+		default:
+			return fmt.Errorf("approve-state: %s: a diff line of unknown kind %q", s.GetTitle(), l.GetKind())
+		}
 	}
-	s := string(b)
-	if strings.HasSuffix(s, "\n") {
-		s = s[:len(s)-1]
-	}
-	return strings.Split(s, "\n")
+	return nil
 }
 
 func init() {

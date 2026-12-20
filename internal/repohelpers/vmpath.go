@@ -9,9 +9,9 @@ import (
 // WorkspacePathEntry is the minimal shape TranslateGuestPath needs
 // from a workspace registry entry: where the project's clone lives
 // inside the guest, and where its Mac-side volume storage lives.
-// Callers holding a richer type (e.g. serviceapi.WorkspaceEntry)
+// Callers holding a richer type (e.g. host.WorkspaceEntry)
 // convert field-for-field before calling — repohelpers is a
-// dependency of serviceapi, so it cannot import that type directly.
+// dependency of host, so it cannot import that type directly.
 type WorkspacePathEntry struct {
 	GuestPath   string
 	StoragePath string
@@ -27,6 +27,9 @@ type WorkspacePathEntry struct {
 // like "/Users/x/projX/foo" does NOT match a workspace with GuestPath
 // "/Users/x/proj".
 func TranslateGuestPath(guestPath string, registry []WorkspacePathEntry) (string, error) {
+	// Clean first so ".." is resolved before the prefix match; otherwise
+	// a path that starts inside a mirror could climb out of it.
+	guestPath = filepath.Clean(guestPath)
 	for _, w := range registry {
 		if guestPath == w.GuestPath || strings.HasPrefix(guestPath, w.GuestPath+string(filepath.Separator)) {
 			rel, err := filepath.Rel(w.GuestPath, guestPath)

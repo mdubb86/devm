@@ -38,6 +38,7 @@ def test_blocked_curl_sees_devm_reject(devm, workspace, sandbox_name):
         network={"allow": ["example.com"]},
         packages=["curl"],
     )
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=300,
@@ -45,7 +46,7 @@ def test_blocked_curl_sees_devm_reject(devm, workspace, sandbox_name):
     assert r.returncode == 0, f"cold-start failed:\n{r.stderr.decode()}"
     sandbox = TartSandbox(name=sandbox_name)
 
-    # Blocked host over HTTPS: guest trusts the devm CA, so the MITM'd
+    # Blocked host over HTTPS: guest trusts the guest CA, so the MITM'd
     # reject arrives as clean HTTP with devm's marker header and body.
     r = sandbox.exec_shell(
         "curl -s -D /tmp/hdrs --max-time 10 -o /tmp/body "

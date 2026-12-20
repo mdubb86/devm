@@ -55,6 +55,7 @@ def test_cold_start_with_curl_install(workspace, devm, sandbox_name):
         "}\n"
     )
 
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=180,

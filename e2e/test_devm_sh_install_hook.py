@@ -18,6 +18,7 @@ def test_install_hook_runs_and_env_is_present(workspace, devm):
         '  echo "HELLO=${HELLO:-<unset>}" > /home/devm/install-marker\n'
         "}\n"
     )
+    devm.approve()
     r = subprocess.run(
         [devm.path, "start"], cwd=str(workspace.path),
         capture_output=True, timeout=180,

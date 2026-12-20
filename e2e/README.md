@@ -22,10 +22,29 @@ One or more tests by name (OR-joined `-k` filter):
 just e2e test_01_cold_start
 ```
 
-`install`-marker tests (mutate the shared daemon's install state — run separately):
+`install`-marker tests (mutate the shared daemon's install state — run separately; prompts once for sudo):
 
 ```
 just e2e-install
+```
+
+`recipe`-marker tests (prove a `recipes/**/*.md` recipe end to end; slow, needs the network):
+
+```
+just e2e-recipe
+```
+
+Upstream contract pins (`contract` marker: tart, iron-proxy, mutagen, macOS, OpenSSH, the Debian image; no devm daemon), and the ones that change macOS system state and need sudo (`contract_system`):
+
+```
+just e2e-contract
+just e2e-contract-system
+```
+
+Offline tests of the harness itself (`selftest` marker; no VM, no daemon, no sudo):
+
+```
+just e2e-selftest
 ```
 
 List discovered tests:
@@ -47,8 +66,8 @@ just e2e-clean
 - `helpers/` — Python modules wrapping devm / tart / iron-proxy / pexpect.
 - `scripts/run.sh` — bash wrapper that owns the registry file + signal escalation + pytest invocation.
 - `test_NN_*.py` — devm-driver scenarios (one file per scenario).
-- `test_tart_contract_*.py`, `test_iron_contract_*.py` — pure upstream contract pins (no devm).
-- `tests/` — offline unit tests for the helpers (no tart, no devm).
+- `test_*contract*.py` — upstream contract pins (no devm): tart, iron-proxy, mutagen, macOS, OpenSSH, loopback, the Debian image.
+- `tests/` — offline selftests of the harness (no tart, no devm).
 
 ## Conventions
 

@@ -1,28 +1,27 @@
-"""73: /vm/status returns Running:true after daemon restart for a VM
-that's still up in tart.
+"""73: /project/vm-status reports running after daemon restart for a
+VM that's still up in tart.
 
 Pin: the daemon's supervisor key is (project_id, role) and the
 adoption map is in-memory only; after a restart it has zero entries.
-/vm/status with vm_name in the query must fall through to tart's list
+/project/vm-status for the project must fall through to tart's list
 and report the VM's actual state. Pinned by `664157c`.
 """
 import http.client
 import json
 import socket
 import subprocess
-import time
-from pathlib import Path
 
 import pytest
 
+from helpers import COLD_START_TEST_TIMEOUT
+from helpers.slot import DAEMON_SOCKET
 pytestmark = pytest.mark.devm
 
 
 def _unix_vm_status(name: str) -> dict:
-    """Hit /vm/status on the daemon's Unix socket and return the parsed body."""
-    sock_path = str(
-        Path.home() / "Library" / "Application Support" / "devm-e2e" / "devm.sock"
-    )
+    """POST /project/vm-status on the daemon's Unix socket and return the
+    parsed body."""
+    sock_path = str(DAEMON_SOCKET)
 
     class UnixHTTPConnection(http.client.HTTPConnection):
         def __init__(self, path: str):
@@ -35,17 +34,23 @@ def _unix_vm_status(name: str) -> dict:
 
     conn = UnixHTTPConnection(sock_path)
     conn.request(
-        "GET",
-        f"/vm/status?name={name}",
+        "POST",
+        "/project/vm-status",
+        body=json.dumps({"project": name}),
+        headers={"Content-Type": "application/json"},
     )
     resp = conn.getresponse()
-    assert resp.status == 200, f"/vm/status returned HTTP {resp.status}"
-    return json.loads(resp.read())
+    body = resp.read()
+    assert resp.status == 200, (
+        f"/project/vm-status returned HTTP {resp.status}: {body!r}"
+    )
+    return json.loads(body)
 
 
-@pytest.mark.timeout(180)
+# Cold start, plus up to 60 s for the daemon restart.
+@pytest.mark.timeout(COLD_START_TEST_TIMEOUT + 60)
 def test_vm_status_discovers_from_tart_after_daemon_restart(
-    workspace, devm, tart_sandbox, sandbox_name, devm_installed
+    workspace, devm, tart_sandbox, sandbox_name
 ):
     # tart_sandbox already cold-started the VM. Confirm it's running
     # via tart's view directly.
@@ -62,17 +67,16 @@ def test_vm_status_discovers_from_tart_after_daemon_restart(
         f"service restart failed: {r.stderr.decode()!r}"
     )
 
-    # Give the new daemon a moment to come back up (it waits for /health
-    # internally, so by the time restart returns it's already serving).
-    time.sleep(2)
+    # `service restart` returns once the new daemon answers /health,
+    # which it does only after its adoption pass.
 
-    # Hit /vm/status via the daemon's Unix socket. The supervisor's
+    # Ask /project/vm-status via the daemon's Unix socket. The supervisor's
     # adoption map is empty post-restart, so the handler must fall
     # through to `tart list` to determine the VM's actual state.
     body = _unix_vm_status(sandbox_name)
-    assert body["running"] is True, (
+    assert body.get("running") is True, (
         f"vm_status reported not running after daemon restart; body={body}"
     )
-    assert body["present"] is True, (
+    assert body.get("present") is True, (
         f"vm_status reported not present after daemon restart; body={body}"
     )

@@ -51,6 +51,7 @@ step of the cycle breaks — no more speculation.
 """
 from __future__ import annotations
 
+import contextlib
 import secrets
 import subprocess
 import tempfile
@@ -61,7 +62,10 @@ from pathlib import Path
 import pytest
 
 from helpers import registry
-from helpers.tart import TartSandbox
+from helpers.softnet import contract_softnet_env
+from helpers.tart import (
+    TartSandbox, read_run_log, start_softnet_run, stop_if_running, wait_exec_ready,
+)
 
 
 TEMPLATE = "ghcr.io/cirruslabs/debian:latest"
@@ -230,8 +234,10 @@ LOG=/mnt/debug/998-late-boot.log
 @pytest.fixture
 def rename_reboot_lab():
     """Set up a raw cirruslabs VM with the detective mount + rename one-shot
-    installed. Yields (name, host_debug_dir, tart_run_proc). Caller drives
-    the reboot cycle.
+    installed, booted on softnet as devm runs every VM. Yields
+    (vm, host_debug_dir, first_tart_run_proc, softnet_env, run_log_path);
+    the caller drives the reboot cycle and boots the second run with
+    softnet_env, which stays valid until the test returns.
     """
     name = f"contract13-{secrets.token_hex(2)}"
     registry.append("sandbox", name)
@@ -240,26 +246,23 @@ def rename_reboot_lab():
     host_debug = Path(debug_ctx.name)
     (host_debug / ".seq").write_text("1")
 
+    log_path = host_debug.parent / f"{host_debug.name}-tart-run.log"
+    # Closed only after every tart run has exited: softnet_env's PATH dir
+    # must outlive them.
+    softnet_stack = contextlib.ExitStack()
     first_proc = None
     try:
+        softnet_env = softnet_stack.enter_context(contract_softnet_env())
         subprocess.run(["tart", "pull", TEMPLATE], check=True, timeout=300)
         subprocess.run(["tart", "clone", TEMPLATE, name], check=True, timeout=60)
 
         dir_arg = f"--dir={host_debug}:tag=debug"
-        first_proc = subprocess.Popen(
-            ["tart", "run", "--no-graphics", dir_arg, name],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        first_proc = start_softnet_run(
+            name, env=softnet_env, log_path=log_path, extra_args=(dir_arg,),
         )
 
         vm = TartSandbox(name=name)
-        assert vm.wait_running(timeout=120), f"{name} never running"
-        deadline = time.monotonic() + 90
-        while time.monotonic() < deadline:
-            if vm.exec("true").ok:
-                break
-            time.sleep(1)
-        else:
-            raise RuntimeError(f"{name} never exec-ready on first boot")
+        wait_exec_ready(name, proc=first_proc, timeout=120, log_path=log_path)
 
         # Mount the debug share, install detective + rename script + unit,
         # enable the unit. Skip chmod — virtiofs rejects perm changes on
@@ -319,17 +322,17 @@ LATEUNIT
             f"stderr={install.stderr.decode()!r}"
         )
 
-        yield vm, host_debug, first_proc
+        yield vm, host_debug, first_proc, softnet_env, log_path
     finally:
-        subprocess.run(["tart", "stop", name], capture_output=True, timeout=30)
-        if first_proc:
-            try:
-                first_proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                first_proc.kill()
-        subprocess.run(["tart", "delete", name], capture_output=True, timeout=10)
-        registry.remove("sandbox", name)
-        debug_ctx.cleanup()
+        try:
+            if first_proc:
+                stop_if_running(name, first_proc)
+        finally:
+            softnet_stack.close()
+            subprocess.run(["tart", "delete", name], capture_output=True, timeout=10)
+            registry.remove("sandbox", name)
+            debug_ctx.cleanup()
+            log_path.unlink(missing_ok=True)
 
 
 def _read_debug_logs(debug_dir: Path) -> str:
@@ -351,7 +354,7 @@ def test_reboot_cycle_after_user_rename(rename_reboot_lab):
     in-tree. Passing runs pin that the mechanism IS safe against the raw
     cirruslabs template.
     """
-    vm, host_debug, first_proc = rename_reboot_lab
+    vm, host_debug, first_proc, softnet_env, log_path = rename_reboot_lab
 
     # Step 1: guest poweroff.
     poweroff = vm.exec("sudo", "systemctl", "poweroff", timeout=30)
@@ -368,15 +371,15 @@ def test_reboot_cycle_after_user_rename(rename_reboot_lab):
             "first tart-run did not exit within 60s of guest poweroff. "
             "This is a distinct failure mode from the guest-agent handshake — "
             "poweroff itself didn't propagate cleanly.\n\n"
-            f"debug logs so far:\n{_read_debug_logs(host_debug)}"
+            f"debug logs so far:\n{_read_debug_logs(host_debug)}\n\n"
+            f"=== tart run output ===\n{read_run_log(log_path)}"
         )
 
     # Step 3: second tart run, from a fresh cold boot. This is where the
     # one-shot fires and tart-guest-agent restarts as `devm`.
     dir_arg = f"--dir={host_debug}:tag=debug"
-    second_proc = subprocess.Popen(
-        ["tart", "run", "--no-graphics", dir_arg, vm.name],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    second_proc = start_softnet_run(
+        vm.name, env=softnet_env, log_path=log_path, extra_args=(dir_arg,),
     )
 
     try:
@@ -432,7 +435,10 @@ def test_reboot_cycle_after_user_rename(rename_reboot_lab):
         # whole point of the harness. Also grab the current tart list
         # entry for the VM so we can distinguish "VM crashed" from
         # "guest-agent socket unreachable".
-        debug_transcript = _read_debug_logs(host_debug)
+        debug_transcript = (
+            f"{_read_debug_logs(host_debug)}\n"
+            f"=== tart run output (both boots) ===\n{read_run_log(log_path)}"
+        )
         tart_state = subprocess.run(
             ["tart", "list", "--format=json"],
             capture_output=True, timeout=5,
@@ -447,7 +453,7 @@ def test_reboot_cycle_after_user_rename(rename_reboot_lab):
         )
 
         assert got_ip, (
-            f"second tart-run's VM never got a vmnet IP within 60s.\n\n"
+            f"second tart-run's VM never got an IP within 60s.\n\n"
             f"=== preamble ===\n{preamble}\n\n"
             f"=== tart list ===\n{tart_state}\n\n"
             f"=== debug transcript ===\n{debug_transcript}"
@@ -465,8 +471,4 @@ def test_reboot_cycle_after_user_rename(rename_reboot_lab):
             f"=== debug transcript ===\n{debug_transcript}"
         )
     finally:
-        subprocess.run(["tart", "stop", vm.name], capture_output=True, timeout=30)
-        try:
-            second_proc.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            second_proc.kill()
+        stop_if_running(vm.name, second_proc)

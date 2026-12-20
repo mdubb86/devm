@@ -94,19 +94,47 @@ func TestVolumes_RejectsInvalidName(t *testing.T) {
 	assert.Contains(t, err.Error(), `volumes: name "Bad Name!" must match [a-z0-9][a-z0-9._-]*`)
 }
 
-func TestVolumes_RejectsOverlapWithWorkspace(t *testing.T) {
-	// The workspace is virtiofs-mounted at the SAME absolute path in
-	// the guest as it lives on the Mac (mirrored). A volume declared
-	// at that path (or any subpath) would collide.
-	c := Config{
-		Project: Project{Name: "p"},
-		Volumes: map[string]Volume{
-			"clash": {Path: "/Users/michael/workspace/p/data"},
-		},
+func TestVolumes_RejectsOverlapWithRepoClones(t *testing.T) {
+	// Repos are cloned at /home/devm/<label>: "app" is the primary,
+	// labelled by the project folder's name, "lib" a secondary
+	// labelled by its URL.
+	repos := map[string]RepoConfig{
+		"app": {},
+		"lib": {URL: strPtr("git@github.com:me/lib.git")},
 	}
-	err := c.ValidateWithRoot("/Users/michael/workspace/p")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), `volumes.clash: guest path "/Users/michael/workspace/p/data" overlaps the workspace mount root "/Users/michael/workspace/p"`)
+	cases := []struct {
+		name   string
+		path   string
+		macCwd string
+		want   string // "" = accepted
+	}{
+		{"home dir", "/home/devm", "/Users/me/app", `volumes.v: guest path "/home/devm" contains /home/devm, where repos are cloned`},
+		{"above home dir", "/home", "/Users/me/app", `volumes.v: guest path "/home" contains /home/devm, where repos are cloned`},
+		{"root", "/", "/Users/me/app", `volumes.v: guest path "/" contains /home/devm, where repos are cloned`},
+		{"primary clone", "/home/devm/app", "/Users/me/app", `volumes.v: guest path "/home/devm/app" is inside repos.app's clone at "/home/devm/app"`},
+		{"inside primary clone", "/home/devm/app/node_modules/", "/Users/me/app", `volumes.v: guest path "/home/devm/app/node_modules/" is inside repos.app's clone at "/home/devm/app"`},
+		{"inside secondary clone", "/home/devm/lib/data", "", `volumes.v: guest path "/home/devm/lib/data" is inside repos.lib's clone at "/home/devm/lib"`},
+		{"dotfile beside the clones", "/home/devm/.codex", "/Users/me/app", ""},
+		{"name sharing a clone's prefix", "/home/devm/appdata", "/Users/me/app", ""},
+		{"outside the home dir", "/var/lib/pg", "/Users/me/app", ""},
+		{"primary clone, folder unknown", "/home/devm/app", "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Config{
+				Project: Project{Name: "p"},
+				Repos:   repos,
+				Volumes: map[string]Volume{"v": {Path: tc.path}},
+			}
+			err := c.validateVolumes(tc.macCwd)
+			if tc.want == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Equal(t, tc.want, err.Error())
+		})
+	}
 }
 
 func TestVolumes_YAMLRoundTrip(t *testing.T) {

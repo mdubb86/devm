@@ -1,20 +1,23 @@
 package repohelpers
 
 import (
-	"os/exec"
+	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/mdubb86/devm/internal/gittest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func makeRepoWithOrigin(t *testing.T, origin string) string {
 	t.Helper()
+	gittest.Isolate(t)
 	dir := t.TempDir()
-	require.NoError(t, exec.Command("git", "-C", dir, "init", "-q").Run())
-	require.NoError(t, exec.Command("git", "-C", dir, "remote", "add", "origin", origin).Run())
+	gittest.Run(t, dir, "init", "-q")
+	gittest.Run(t, dir, "remote", "add", "origin", origin)
 	return dir
 }
 
@@ -26,6 +29,7 @@ func TestDeriveRepoURL_OK(t *testing.T) {
 }
 
 func TestDeriveRepoURL_NotAGitRepo(t *testing.T) {
+	gittest.Isolate(t)
 	dir := t.TempDir()
 	_, err := DeriveRepoURL(dir)
 	require.Error(t, err)
@@ -33,8 +37,9 @@ func TestDeriveRepoURL_NotAGitRepo(t *testing.T) {
 }
 
 func TestDeriveRepoURL_NoOriginRemote(t *testing.T) {
+	gittest.Isolate(t)
 	dir := t.TempDir()
-	require.NoError(t, exec.Command("git", "-C", dir, "init", "-q").Run())
+	gittest.Run(t, dir, "init", "-q")
 	_, err := DeriveRepoURL(dir)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no `origin` remote")
@@ -66,4 +71,28 @@ func TestPrimaryVolumeName_UsesFilepathBase(t *testing.T) {
 	// Sanity: our helper is just filepath.Base semantics.
 	got := PrimaryVolumeName(filepath.Join("/x", "y", "z"))
 	assert.Equal(t, "z", got)
+}
+
+// A .git that exists but cannot be checked (here: permission denied) is
+// an I/O failure, not the user's missing checkout, so it is not a
+// NoOriginError.
+func TestDeriveRepoURL_UnreadableCheckoutIsNotNoOrigin(t *testing.T) {
+	gittest.Isolate(t)
+	parent := t.TempDir()
+	repo := filepath.Join(parent, "repo")
+	require.NoError(t, os.Mkdir(repo, 0o755))
+	require.NoError(t, os.Chmod(parent, 0o000))
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o755) })
+
+	_, err := DeriveRepoURL(repo)
+	require.Error(t, err)
+	var noOrigin *NoOriginError
+	assert.False(t, errors.As(err, &noOrigin), "got %v", err)
+}
+
+func TestDeriveRepoURL_MissingCheckoutIsNoOrigin(t *testing.T) {
+	gittest.Isolate(t)
+	_, err := DeriveRepoURL(t.TempDir())
+	var noOrigin *NoOriginError
+	assert.True(t, errors.As(err, &noOrigin), "got %v", err)
 }

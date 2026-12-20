@@ -3,134 +3,88 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"io"
-	"net"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 
-	"github.com/mdubb86/devm/internal/serviceapi"
+	"github.com/mdubb86/devm/internal/client"
+	"github.com/mdubb86/devm/internal/hostapi/hostv1"
 	"github.com/mdubb86/devm/internal/snapshot"
 )
 
-// startFakeSnapshotDaemon stands up an http.Server on a unix socket and
-// returns the socket path. The caller registers handlers on mux; the
-// socket cleans itself up at test end.
-//
-// The directory is created under the default TMPDIR with a short prefix
-// — darwin caps unix socket path length at ~104 bytes, so the longer
-// t.TempDir() path (which embeds the test name) overflows for any test
-// whose name is more than a handful of characters.
-func startFakeSnapshotDaemon(t *testing.T, mux *http.ServeMux) string {
+// snapshotDaemon serves a fake daemon whose route answers with answer,
+// and returns its client.
+func snapshotDaemon(t *testing.T, route string, answer http.HandlerFunc) *client.Client {
 	t.Helper()
-	dir, err := os.MkdirTemp("", "ds")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	sock := filepath.Join(dir, "d.sock")
-	ln, err := net.Listen("unix", sock)
-	require.NoError(t, err)
-	srv := &http.Server{Handler: mux}
-	done := make(chan struct{})
-	go func() {
-		_ = srv.Serve(ln)
-		close(done)
-	}()
-	t.Cleanup(func() {
-		_ = srv.Close()
-		<-done
-	})
-	// Wait for the socket to appear so the client doesn't race the listener.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := net.Dial("unix", sock); err == nil {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	return sock
+	mux := http.NewServeMux()
+	mux.HandleFunc(route, answer)
+	srv := unixTestServer(mux)
+	t.Cleanup(srv.Close)
+	return client.NewWithSocket(srv.Listener.Addr().String())
 }
 
-func newClient(t *testing.T, mux *http.ServeMux) *serviceapi.Client {
+// readRequest decodes the host request r carries into req.
+func readRequest(t *testing.T, r *http.Request, req proto.Message) {
 	t.Helper()
-	sock := startFakeSnapshotDaemon(t, mux)
-	return serviceapi.NewClientWithSocket(sock)
+	assert.Equal(t, http.MethodPost, r.Method)
+	body, err := io.ReadAll(r.Body)
+	require.NoError(t, err)
+	require.NoError(t, protojson.Unmarshal(body, req))
 }
 
 func TestSnapshotCreate_Dispatches(t *testing.T) {
-	var gotBody struct {
-		Project string `json:"project"`
-		Entry   string `json:"entry"`
-		Source  string `json:"source"`
-	}
-	var gotMethod, gotPath string
-	mux := http.NewServeMux()
-	mux.HandleFunc("/snapshot/create", func(w http.ResponseWriter, r *http.Request) {
-		gotMethod = r.Method
-		gotPath = r.URL.Path
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&gotBody))
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(snapshot.Meta{
-			TS:          "2026-11-16T0300-00",
+	got := &hostv1.SnapshotCreateRequest{}
+	c := snapshotDaemon(t, "/project/snapshot/create", func(w http.ResponseWriter, r *http.Request) {
+		readRequest(t, r, got)
+		writeProto(t, w, &hostv1.SnapshotCreateResponse{Meta: &hostv1.SnapshotMeta{
+			Ts:          "2026-11-16T0300-00",
 			HookName:    "backup_pg",
 			ArchiveName: "2026-11-16T0300-00.zst",
-			Source:      snapshot.SourceCLI,
+			Source:      "cli",
 			DurationMs:  2400,
 			SizeBytes:   1258291, // ~1.2 MiB
-		})
+		}})
 	})
-	c := newClient(t, mux)
 
 	var out bytes.Buffer
-	err := runSnapshotCreate(context.Background(), c, "p", "pg", &out)
-	require.NoError(t, err)
-
-	assert.Equal(t, http.MethodPost, gotMethod)
-	assert.Equal(t, "/snapshot/create", gotPath)
-	assert.Equal(t, "p", gotBody.Project)
-	assert.Equal(t, "pg", gotBody.Entry)
-	assert.Equal(t, "cli", gotBody.Source)
-	assert.Contains(t, out.String(), "pg")
-	assert.Contains(t, out.String(), "2026-11-16T0300-00")
+	require.NoError(t, runSnapshotCreate(context.Background(), c, "p", "pg", &out))
+	assert.Equal(t, "p", got.GetProject())
+	assert.Equal(t, "pg", got.GetEntry())
+	assert.Equal(t, "cli", got.GetSource())
+	assert.Equal(t, "snapshot pg saved at 2026-11-16T0300-00 (2.4s, 1.2 MiB)\n", out.String())
 }
 
-func TestSnapshotCreate_SurfacesDaemonError(t *testing.T) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/snapshot/create", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": "unknown snapshot entry pg"})
+func TestSnapshotCreate_SurfacesTheRefusal(t *testing.T) {
+	c := snapshotDaemon(t, "/project/snapshot/create", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = io.WriteString(w, `entry "pg" is not declared in devm.yaml snapshots:`)
 	})
-	c := newClient(t, mux)
 
 	err := runSnapshotCreate(context.Background(), c, "p", "pg", io.Discard)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "unknown snapshot entry pg")
+	assert.Equal(t, `devm snapshot create: entry "pg" is not declared in devm.yaml snapshots:`, err.Error())
 }
 
 func TestSnapshotList_NoArg_TabulatesColumns(t *testing.T) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/snapshot/list", func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, http.MethodGet, r.Method)
-		require.Equal(t, "p", r.URL.Query().Get("project"))
-		require.Equal(t, "", r.URL.Query().Get("entry"))
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode([]snapshot.Meta{
-			{TS: "2026-11-16T0300-00", HookName: "backup_pg", ArchiveName: "pg", Source: snapshot.SourceCron, DurationMs: 2400, SizeBytes: 1258291, Status: snapshot.StatusOk},
-			{TS: "2026-11-15T0300-00", HookName: "backup_mysql", ArchiveName: "mysql", Source: snapshot.SourceCLI, DurationMs: 1800, SizeBytes: 524288, Status: snapshot.StatusOk},
-		})
+	got := &hostv1.SnapshotListRequest{}
+	c := snapshotDaemon(t, "/project/snapshot/list", func(w http.ResponseWriter, r *http.Request) {
+		readRequest(t, r, got)
+		writeProto(t, w, &hostv1.SnapshotListResponse{Metas: []*hostv1.SnapshotMeta{
+			{Ts: "2026-11-16T0300-00", HookName: "backup_pg", ArchiveName: "pg", Source: "cron", DurationMs: 2400, SizeBytes: 1258291, Status: proto.String("ok")},
+			{Ts: "2026-11-15T0300-00", HookName: "backup_mysql", ArchiveName: "mysql", Source: "cli", DurationMs: 1800, SizeBytes: 524288, Status: proto.String("ok")},
+		}})
 	})
-	c := newClient(t, mux)
 
 	var out bytes.Buffer
-	err := runSnapshotList(context.Background(), c, "p", "", &out)
-	require.NoError(t, err)
+	require.NoError(t, runSnapshotList(context.Background(), c, "p", "", &out))
+	assert.Equal(t, "p", got.GetProject())
+	assert.Nil(t, got.Entry, "no entry is sent as none")
 
 	lines := nonEmptyLines(out.String())
 	require.Len(t, lines, 3, "one header + one line per declared entry")
@@ -141,43 +95,40 @@ func TestSnapshotList_NoArg_TabulatesColumns(t *testing.T) {
 }
 
 func TestDevmSnapshotList_ShowsModeStatusOrphan(t *testing.T) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/snapshot/list", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode([]snapshot.Meta{
-			{TS: "2026-11-17T1000-00", ArchiveName: "claude", Mode: snapshot.ModePath, Status: snapshot.StatusOk, SizeBytes: 1024, Source: snapshot.SourceCLI},
-			{TS: "2026-11-17T0900-00", ArchiveName: "pg", Mode: snapshot.ModeStream, Status: snapshot.StatusPostFailed, SizeBytes: 2048, Source: snapshot.SourceCron},
-			{TS: "2026-11-15T0000-00", ArchiveName: "stale", Orphan: true},
-		})
+	c := snapshotDaemon(t, "/project/snapshot/list", func(w http.ResponseWriter, r *http.Request) {
+		writeProto(t, w, &hostv1.SnapshotListResponse{Metas: []*hostv1.SnapshotMeta{
+			{Ts: "2026-11-17T1000-00", ArchiveName: "claude", Mode: proto.String("path"), Status: proto.String("ok"), SizeBytes: 1024, Source: "cli"},
+			{Ts: "2026-11-17T0900-00", ArchiveName: "pg", Mode: proto.String("stream"), Status: proto.String("post_failed"), SizeBytes: 2048, Source: "cron"},
+			{Ts: "2026-11-15T0000-00", ArchiveName: "stale", Orphan: true},
+			{ArchiveName: "_planted", Orphan: true, InvalidName: true},
+		}})
 	})
-	c := newClient(t, mux)
 
 	var out bytes.Buffer
 	require.NoError(t, runSnapshotList(context.Background(), c, "p", "", &out))
 	s := out.String()
 	assert.Regexp(t, `claude\s+path\s+ok\s+2026-11-17 10:00`, s)
 	assert.Regexp(t, `pg\s+stream\s+post_failed\s+2026-11-17 09:00`, s)
-	assert.Regexp(t, `stale\s+.*orphan`, s)
+	assert.Regexp(t, `stale\s+stream\s+ok\s+2026-11-15 00:00\s+0 B\s+unknown\s+orphan`, s)
+	assert.Regexp(t, `_planted\s+.*orphan \(invalid name; remove by hand\)`, s)
 	assert.Regexp(t, `^NAME\s+MODE\s+STATUS\s+LATEST\s+SIZE\s+SOURCE\s+ORPHAN\s*$`, nonEmptyLines(s)[0])
 }
 
 func TestSnapshotList_WithArg_ListsArchives(t *testing.T) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/snapshot/list", func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, "p", r.URL.Query().Get("project"))
-		require.Equal(t, "pg", r.URL.Query().Get("entry"))
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode([]snapshot.Meta{
-			{TS: "2026-11-16T0300-00", ArchiveName: "a.zst", Source: snapshot.SourceCron, SizeBytes: 3000},
-			{TS: "2026-11-15T0300-00", ArchiveName: "b.zst", Source: snapshot.SourceCLI, SizeBytes: 2000},
-			{TS: "2026-11-14T0300-00", ArchiveName: "c.zst", Source: snapshot.SourceCLI, SizeBytes: 1000},
-		})
+	got := &hostv1.SnapshotListRequest{}
+	c := snapshotDaemon(t, "/project/snapshot/list", func(w http.ResponseWriter, r *http.Request) {
+		readRequest(t, r, got)
+		writeProto(t, w, &hostv1.SnapshotListResponse{Metas: []*hostv1.SnapshotMeta{
+			{Ts: "2026-11-16T0300-00", ArchiveName: "a.zst", Source: "cron", SizeBytes: 3000},
+			{Ts: "2026-11-15T0300-00", ArchiveName: "b.zst", Source: "cli", SizeBytes: 2000},
+			{Ts: "2026-11-14T0300-00", ArchiveName: "c.zst", Source: "cli", SizeBytes: 1000},
+		}})
 	})
-	c := newClient(t, mux)
 
 	var out bytes.Buffer
-	err := runSnapshotList(context.Background(), c, "p", "pg", &out)
-	require.NoError(t, err)
+	require.NoError(t, runSnapshotList(context.Background(), c, "p", "pg", &out))
+	assert.Equal(t, "p", got.GetProject())
+	assert.Equal(t, "pg", got.GetEntry())
 
 	lines := nonEmptyLines(out.String())
 	require.Len(t, lines, 3, "one line per archive, newest first")
@@ -190,87 +141,72 @@ func TestSnapshotList_WithArg_ListsArchives(t *testing.T) {
 }
 
 func TestSnapshotRestore_DefaultsLatest(t *testing.T) {
-	var gotBody struct {
-		Project string `json:"project"`
-		Entry   string `json:"entry"`
-		TS      string `json:"ts"`
-	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/snapshot/restore", func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, http.MethodPost, r.Method)
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&gotBody))
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"restored":true}`))
+	got := &hostv1.SnapshotRestoreRequest{}
+	c := snapshotDaemon(t, "/project/snapshot/restore", func(w http.ResponseWriter, r *http.Request) {
+		readRequest(t, r, got)
+		writeProto(t, w, &hostv1.SnapshotRestoreResponse{Restored: true})
 	})
-	c := newClient(t, mux)
 
 	var out bytes.Buffer
-	err := runSnapshotRestore(context.Background(), c, "p", "pg", "", false, &out)
-	require.NoError(t, err)
-	assert.Equal(t, "p", gotBody.Project)
-	assert.Equal(t, "pg", gotBody.Entry)
-	assert.Equal(t, "", gotBody.TS, "unspecified ts means latest — server-side resolution")
-	assert.Contains(t, out.String(), "restored")
+	require.NoError(t, runSnapshotRestore(context.Background(), c, "p", "pg", "", false, &out))
+	assert.Equal(t, "p", got.GetProject())
+	assert.Equal(t, "pg", got.GetEntry())
+	assert.Nil(t, got.Ts, "unspecified ts means latest — server-side resolution")
+	assert.False(t, got.GetForce())
+	assert.Equal(t, "restored snapshot pg from latest\n", out.String())
+}
+
+// A drift refusal is shown as the host words it.
+func TestSnapshotRestore_ShowsTheDriftRefusal(t *testing.T) {
+	const text = "snapshot restore pg: archive is path-mode; yaml now declares stream. Run 'devm snapshot clear pg' to start fresh, or use --force."
+	c := snapshotDaemon(t, "/project/snapshot/restore", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = io.WriteString(w, text)
+	})
+
+	err := runSnapshotRestore(context.Background(), c, "p", "pg", "", false, io.Discard)
+	require.Error(t, err)
+	assert.Equal(t, "devm snapshot restore: "+text, err.Error())
 }
 
 // TestSnapshotRestore_NothingToRestore pins the install-hook case: the
 // daemon reports the archive did not exist. The CLI must print nothing
 // to stdout and return without error.
 func TestSnapshotRestore_NothingToRestore(t *testing.T) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/snapshot/restore", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"restored":false}`))
+	c := snapshotDaemon(t, "/project/snapshot/restore", func(w http.ResponseWriter, r *http.Request) {
+		writeProto(t, w, &hostv1.SnapshotRestoreResponse{Restored: false})
 	})
-	c := newClient(t, mux)
 
 	var out bytes.Buffer
-	err := runSnapshotRestore(context.Background(), c, "p", "pg", "", false, &out)
-	require.NoError(t, err)
+	require.NoError(t, runSnapshotRestore(context.Background(), c, "p", "pg", "", false, &out))
 	assert.Empty(t, out.String(), "stdout stays empty — the diagnostic goes to stderr")
 }
 
-func TestSnapshotRestore_ExplicitTS(t *testing.T) {
-	var gotBody struct {
-		Project string `json:"project"`
-		Entry   string `json:"entry"`
-		TS      string `json:"ts"`
-	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/snapshot/restore", func(w http.ResponseWriter, r *http.Request) {
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&gotBody))
-		_, _ = w.Write([]byte(`{"restored":true}`))
+func TestSnapshotRestore_ExplicitTSAndForceReachTheWire(t *testing.T) {
+	got := &hostv1.SnapshotRestoreRequest{}
+	c := snapshotDaemon(t, "/project/snapshot/restore", func(w http.ResponseWriter, r *http.Request) {
+		readRequest(t, r, got)
+		writeProto(t, w, &hostv1.SnapshotRestoreResponse{Restored: true})
 	})
-	c := newClient(t, mux)
 
-	err := runSnapshotRestore(context.Background(), c, "p", "pg", "2026-01-02T0100-00", false, io.Discard)
-	require.NoError(t, err)
-	assert.Equal(t, "2026-01-02T0100-00", gotBody.TS)
+	require.NoError(t, runSnapshotRestore(context.Background(), c, "p", "pg", "2026-01-02T0100-00", true, io.Discard))
+	assert.Equal(t, "2026-01-02T0100-00", got.GetTs())
+	assert.True(t, got.GetForce(), "--force must reach the daemon as force=true")
 }
 
 func TestSnapshotPrune_WithKeep(t *testing.T) {
-	var gotBody struct {
-		Project string `json:"project"`
-		Entry   string `json:"entry"`
-		Keep    int    `json:"keep"`
-	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/snapshot/prune", func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, http.MethodPost, r.Method)
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&gotBody))
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"removed": []string{"2026-10-01T0300-00"}})
+	got := &hostv1.SnapshotPruneRequest{}
+	c := snapshotDaemon(t, "/project/snapshot/prune", func(w http.ResponseWriter, r *http.Request) {
+		readRequest(t, r, got)
+		writeProto(t, w, &hostv1.SnapshotPruneResponse{Removed: []string{"2026-10-01T0300-00"}})
 	})
-	c := newClient(t, mux)
 
 	var out bytes.Buffer
-	err := runSnapshotPrune(context.Background(), c, "p", "pg", 3, &out)
-	require.NoError(t, err)
-	assert.Equal(t, "p", gotBody.Project)
-	assert.Equal(t, "pg", gotBody.Entry)
-	assert.Equal(t, 3, gotBody.Keep)
-	assert.Contains(t, out.String(), "pruned 1")
-	assert.Contains(t, out.String(), "2026-10-01T0300-00")
+	require.NoError(t, runSnapshotPrune(context.Background(), c, "p", "pg", 3, &out))
+	assert.Equal(t, "p", got.GetProject())
+	assert.Equal(t, "pg", got.GetEntry())
+	assert.Equal(t, int32(3), got.GetKeep())
+	assert.Equal(t, "pruned 1 snapshot(s) for pg\n  2026-10-01T0300-00\n", out.String())
 }
 
 // TestSnapshotPrune_RequiresName pins the cobra arg validation: a bare
@@ -297,94 +233,73 @@ func TestSnapshotPrune_RequiresName(t *testing.T) {
 }
 
 func TestSnapshotShow_PrintsMeta(t *testing.T) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/snapshot/show", func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, http.MethodGet, r.Method)
-		require.Equal(t, "p", r.URL.Query().Get("project"))
-		require.Equal(t, "pg", r.URL.Query().Get("entry"))
-		require.Equal(t, "", r.URL.Query().Get("ts"), "empty ts means latest — server-side resolution")
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(snapshot.Meta{
-			TS:          "2026-11-16T0300-00",
-			HookName:    "backup_pg",
-			ArchiveName: "2026-11-16T0300-00.zst",
-			Source:      snapshot.SourceCLI,
-			ExitCode:    0,
-			DurationMs:  2400,
-			SizeBytes:   1258291,
-		})
+	got := &hostv1.SnapshotShowRequest{}
+	c := snapshotDaemon(t, "/project/snapshot/show", func(w http.ResponseWriter, r *http.Request) {
+		readRequest(t, r, got)
+		writeProto(t, w, &hostv1.SnapshotShowResponse{Meta: &hostv1.SnapshotMeta{
+			Ts:           "2026-11-16T0300-00",
+			HookName:     "backup_pg",
+			ArchiveName:  "pg",
+			Source:       "cli",
+			Mode:         proto.String("path"),
+			Status:       proto.String("ok"),
+			CapturedPath: proto.String("/var/lib/pg"),
+			IsDir:        proto.Bool(true),
+			DurationMs:   2400,
+			SizeBytes:    1258291,
+		}})
 	})
-	c := newClient(t, mux)
 
 	var out bytes.Buffer
-	err := runSnapshotShow(context.Background(), c, "p", "pg", "", &out)
-	require.NoError(t, err)
-	s := out.String()
-	for _, needle := range []string{
-		"ts:",
-		"2026-11-16T0300-00",
-		"hook_name:",
-		"backup_pg",
-		"archive_name:",
-		"2026-11-16T0300-00.zst",
-		"source:",
-		"cli",
-		"exit_code:",
-		"duration:",
-		"size:",
-	} {
-		assert.Contains(t, s, needle, "show output should include %q", needle)
-	}
+	require.NoError(t, runSnapshotShow(context.Background(), c, "p", "pg", "", &out))
+	assert.Equal(t, "p", got.GetProject())
+	assert.Equal(t, "pg", got.GetEntry())
+	assert.Nil(t, got.Ts, "empty ts means latest — server-side resolution")
+	assert.Equal(t, `ts:            2026-11-16T0300-00
+hook_name:     backup_pg
+archive_name:  pg
+source:        cli
+mode:          path
+status:        ok
+captured_path: /var/lib/pg
+is_dir:        true
+exit_code:     0
+duration:      2.4s
+size:          1.2 MiB (1258291 bytes)
+`, out.String())
 }
 
-func TestSnapshotRestore_ForceFlagReachesWire(t *testing.T) {
-	var gotBody struct {
-		Project string `json:"project"`
-		Entry   string `json:"entry"`
-		TS      string `json:"ts"`
-		Force   bool   `json:"force"`
-	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/snapshot/restore", func(w http.ResponseWriter, r *http.Request) {
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&gotBody))
-		_, _ = w.Write([]byte("{}"))
+// A meta whose run's record is lost shows its archive as a stream one
+// of unknown source, ok.
+func TestSnapshotShow_LostRecord(t *testing.T) {
+	c := snapshotDaemon(t, "/project/snapshot/show", func(w http.ResponseWriter, r *http.Request) {
+		writeProto(t, w, &hostv1.SnapshotShowResponse{Meta: &hostv1.SnapshotMeta{Ts: "2026-11-16T0300-00"}})
 	})
-	c := newClient(t, mux)
 
-	err := runSnapshotRestore(context.Background(), c, "p", "pg", "", true, io.Discard)
-	require.NoError(t, err)
-	assert.True(t, gotBody.Force, "--force must reach the daemon as force=true")
+	var out bytes.Buffer
+	require.NoError(t, runSnapshotShow(context.Background(), c, "p", "pg", "", &out))
+	assert.Contains(t, out.String(), "source:        unknown\nmode:          stream\nstatus:        ok\n")
+	assert.NotContains(t, out.String(), "captured_path")
 }
 
 func TestDevmSnapshotClearCmd_PrintsCount(t *testing.T) {
-	var gotBody struct {
-		Project string `json:"project"`
-		Entry   string `json:"entry"`
-	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/snapshot/clear", func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, http.MethodPost, r.Method)
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&gotBody))
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"removed":1}`)
+	got := &hostv1.SnapshotClearRequest{}
+	c := snapshotDaemon(t, "/project/snapshot/clear", func(w http.ResponseWriter, r *http.Request) {
+		readRequest(t, r, got)
+		writeProto(t, w, &hostv1.SnapshotClearResponse{Removed: 1})
 	})
-	c := newClient(t, mux)
 
 	var out bytes.Buffer
 	require.NoError(t, runSnapshotClear(context.Background(), c, "p", "pg", &out))
-	assert.Equal(t, "p", gotBody.Project)
-	assert.Equal(t, "pg", gotBody.Entry)
+	assert.Equal(t, "p", got.GetProject())
+	assert.Equal(t, "pg", got.GetEntry())
 	assert.Equal(t, "cleared 1 archive(s) for pg\n", out.String())
 }
 
 func TestSnapshotClear_SurfacesDaemonError(t *testing.T) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/snapshot/clear", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": "boom"})
+	c := snapshotDaemon(t, "/project/snapshot/clear", func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
 	})
-	c := newClient(t, mux)
 
 	err := runSnapshotClear(context.Background(), c, "p", "pg", io.Discard)
 	require.Error(t, err)
@@ -399,4 +314,32 @@ func nonEmptyLines(s string) []string {
 		}
 	}
 	return out
+}
+
+// Snapshot metadata names paths and archives the guest wrote; their
+// escape sequences are shown, not acted on.
+func TestSnapshotShow_MetaIsShownNotActedOn(t *testing.T) {
+	c := snapshotDaemon(t, "/project/snapshot/show", func(w http.ResponseWriter, r *http.Request) {
+		writeProto(t, w, &hostv1.SnapshotShowResponse{Meta: &hostv1.SnapshotMeta{
+			Ts:           "2026-11-16T0300-00",
+			HookName:     "backup\x1b[2K️",
+			ArchiveName:  "a.zst",
+			CapturedPath: proto.String("/home/devm/x\r/etc"),
+			IsDir:        proto.Bool(true),
+		}})
+	})
+
+	var out bytes.Buffer
+	require.NoError(t, runSnapshotShow(context.Background(), c, "p", "pg", "", &out))
+	assert.Contains(t, out.String(), `backup<U+001B>[2K<U+FE0F>`)
+	assert.Contains(t, out.String(), `/home/devm/x<U+000D>/etc`)
+	assert.NotContains(t, out.String(), "\x1b")
+	assert.NotContains(t, out.String(), "\r")
+}
+
+// A meta with no mode on the wire shows the mode the host resolves a
+// sidecar with no mode to.
+func TestListMode_AbsentModeIsTheHostsEffectiveMode(t *testing.T) {
+	assert.Equal(t, string(snapshot.Meta{}.EffectiveMode()), listMode(&hostv1.SnapshotMeta{}))
+	assert.Equal(t, "path", listMode(&hostv1.SnapshotMeta{Mode: proto.String("path")}))
 }
