@@ -198,7 +198,7 @@ func (b *guestBundleRefresh) pipe(ctx context.Context, cfg identity.Config, cach
 
 // handleRefreshBundleForProject returns the per-project
 // POST /refresh-bundle handler serving the guest side (softnet:81,
-// shared listener with /propose and /passthrough — see
+// shared listener with /pop and /passthrough — see
 // serveGuestAPIListener). Body is ignored (no metadata needed —
 // the refresh is not a request, it's a maintenance ping).
 //

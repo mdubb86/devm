@@ -15,8 +15,8 @@ import (
 // popEndpoint is one route on the Mac-side daemon's per-project
 // guest-API HTTP listener. Softnet forwards guest TCP 192.168.127.1:81
 // to the per-project listener on the Mac (ForwardTargets.GuestAPI),
-// which serves /pop alongside /propose, /passthrough, /refresh-bundle,
-// and /recipes/* under one mux.
+// which serves /pop alongside /passthrough, /refresh-bundle,
+// /recipes/* and /snapshot/* under one mux.
 const popEndpoint = "http://192.168.127.1:81/pop"
 
 // popBody is the on-wire shape POST /pop expects. Mirrors

@@ -126,6 +126,18 @@ func TestRunEmitsNetSoftnet(t *testing.T) {
 	}
 }
 
+func TestRun_DisksBeforeName(t *testing.T) {
+	tr := New()
+	cmd, err := tr.Run(context.Background(), "vm", RunOpts{
+		NoGraphics: true,
+		NetSoftnet: true,
+		Disks:      []string{"/a.img:caching=cached", "/b.img:caching=cached"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"run", "--no-graphics", "--net-softnet",
+		"--disk", "/a.img:caching=cached", "--disk", "/b.img:caching=cached", "vm"}, cmd.Args[1:])
+}
+
 func TestExecBinary_StreamsRawBytesAndExit(t *testing.T) {
 	// A payload that would be mangled by any line-based scanner:
 	// embedded NUL and no trailing newline. The raw byte stream must

@@ -2,7 +2,7 @@
 name: tool/lang/uv
 category: lang
 display_name: uv (Python)
-description: "Run uv-based Python tooling inside a devm VM behind iron-proxy: pre-seed managed CPython from `startup()` (open egress, workspace hydrated) so no GitHub host lands in the runtime allowlist, and keep .venv VM-local."
+description: "Run uv-based Python tooling inside a devm VM behind iron-proxy: pre-seed managed CPython from `startup()` (open egress, workspace cloned) so no GitHub host lands in the runtime allowlist, and keep .venv VM-local."
 keywords: uv python rustls cpython venv datamodel-code-generator pip iron-proxy tls
 since: recipes-vNEXT
 ---
@@ -23,8 +23,8 @@ and whose redirect carries a signed URL that can't be predicted.
 ## devm.yaml additions (recommended: pre-seed in `startup()`)
 
 Pre-seed via a `repos.<repo>.commands` entry called from `startup()`: both
-`install()` and `startup()` run after mutagen has hydrated the workspace,
-still under open egress, so `.python-version` is readable from the repo's
+`install()` and `startup()` run after the repos are cloned, still under
+open egress, so `.python-version` is readable from the repo's
 guest path with no runtime allowlist host needed.
 
 ```yaml

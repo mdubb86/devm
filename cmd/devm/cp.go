@@ -8,7 +8,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"strings"
@@ -170,19 +169,10 @@ func runCp(ctx context.Context, ident identity.Config, dir direction, src, dst c
 	if err != nil {
 		return err
 	}
-	sshPath, err := exec.LookPath("ssh")
+	ssh, err := dialGuest(ctx, ident, project)
 	if err != nil {
-		return fmt.Errorf("find ssh, which devm cp runs: %w", err)
-	}
-	target, err := attachProject(ident, project)
-	if err != nil {
-		// A refusal is the host's text alone.
 		return err
 	}
-	ssh := cpSSH(func(script string) *exec.Cmd {
-		argv := sshArgv(target.SSHConfigPath, target.HostAlias, stdinPipe, nil, script)
-		return exec.CommandContext(ctx, sshPath, argv[1:]...)
-	})
 	if dir == directionUpload {
 		return cpUpload(ssh, src.Path, path.Clean(dst.Path))
 	}
@@ -208,24 +198,8 @@ func cpProject(ctx context.Context, ident identity.Config, explicit string) (str
 	return project.Name, nil
 }
 
-// cpSSH is ssh to the attached project, running a guest script.
-type cpSSH func(script string) *exec.Cmd
-
-// run runs script with stdin and stdout, keeping its stderr for the
-// error.
-func (ssh cpSSH) run(script string, stdin io.Reader, stdout io.Writer) error {
-	cmd := ssh(script)
-	cmd.Stdin, cmd.Stdout = stdin, stdout
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return sshFailure(err, stderr.String())
-	}
-	return nil
-}
-
 // cpUpload copies hostPath ("-": stdin, as raw bytes) to guestPath.
-func cpUpload(ssh cpSSH, hostPath, guestPath string) error {
+func cpUpload(ssh guestSSH, hostPath, guestPath string) error {
 	if hostPath == "-" {
 		return ssh.run(cpUploadScript(guestPath, true), os.Stdin, nil)
 	}
@@ -235,34 +209,13 @@ func cpUpload(ssh cpSSH, hostPath, guestPath string) error {
 	if err != nil {
 		return err
 	}
-	cmd := ssh(cpUploadScript(guestPath, false))
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return err
-	}
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("run ssh: %w", err)
-	}
-	writeErr := writeCpTar(stdin, entries)
-	if err := stdin.Close(); writeErr == nil {
-		writeErr = err
-	}
-	waitErr := cmd.Wait()
-	// A guest that stops reading (its tar failed) breaks the pipe; its
-	// stderr says why. Any other write failure is the Mac side's.
-	if writeErr != nil && !errors.Is(writeErr, syscall.EPIPE) {
-		return writeErr
-	}
-	if waitErr != nil {
-		return sshFailure(waitErr, stderr.String())
-	}
-	return writeErr
+	return ssh.send(cpUploadScript(guestPath, false), func(w io.Writer) error {
+		return writeCpTar(w, entries)
+	})
 }
 
 // cpDownload copies guestPath to hostPath ("-": stdout, as raw bytes).
-func cpDownload(ssh cpSSH, guestPath, hostPath string) error {
+func cpDownload(ssh guestSSH, guestPath, hostPath string) error {
 	if hostPath == "-" {
 		return ssh.run(cpDownloadScript(guestPath, true), nil, os.Stdout)
 	}
@@ -296,15 +249,6 @@ func cpDownload(ssh cpSSH, guestPath, hostPath string) error {
 		return sshFailure(waitErr, stderr.String())
 	}
 	return nil
-}
-
-// sshFailure is the error for an ssh that failed: what it (or the
-// guest script) wrote to stderr, else how it exited.
-func sshFailure(err error, stderr string) error {
-	if msg := strings.TrimSpace(stderr); msg != "" {
-		return errors.New(msg)
-	}
-	return fmt.Errorf("ssh: %w", err)
 }
 
 // cpUploadScript is the guest side of an upload to dst: it extracts a

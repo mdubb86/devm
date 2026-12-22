@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"strings"
 	"time"
 )
@@ -27,7 +28,7 @@ type passthroughRequestBody struct {
 //
 // Reaches the daemon over softnet: guest TCP 192.168.127.1:81 is
 // forwarded (softnet ForwardTargets.GuestAPI, per project) to the
-// daemon's per-project guest API listener (shared with propose).
+// daemon's per-project guest API listener.
 func passthroughMain(args []string) int {
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -141,4 +142,12 @@ func doPassthroughPost(endpoint, cwd, branch, reason string, durationSeconds int
 		fmt.Fprintf(os.Stderr, "devm passthrough: daemon returned %d: %s\n", resp.StatusCode, strings.TrimSpace(string(respBody)))
 		return 1
 	}
+}
+
+func gitBranch(cwd string) string {
+	out, err := exec.Command("git", "-C", cwd, "symbolic-ref", "--short", "HEAD").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }

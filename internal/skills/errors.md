@@ -55,14 +55,18 @@ Other pre-VM errors from `devm start`:
 
 ---
 
-## Repo hydration failures
+## Volume and repo failures
 
-Repo hydration (`git clone` inside the guest, for `repos:` entries) runs at the `repo-clone` stage, right after `volume-sync` establishes the mutagen sessions and before `install()`/`startup()` run — it's neither a daemon-startup nor an in-guest provisioner-stage failure, but a cold-start failure here still tears down the VM like any other.
+Before the VM boots, devm creates or grows each repo and volume image to its `size`; the first two failures below stop the start there. Each disk is then mounted at the `volumes` stage (errors start `volumes:`), and each repo is cloned into its empty volume at the `repo-clone` stage (errors start `repo clone:`), both before `install()`/`startup()` run. Neither is an in-guest provisioner-stage failure, but a cold-start failure here still tears down the VM like any other.
 
+- **Size lowered.** `volume <name>: size <N>G is below the image's <M>G; volumes can't shrink` — a `size` was set below the image's; `devm reconcile` refuses it before stopping anything, a start before the VM boots. Fix: set it back to at least `<M>G`. To start smaller, `devm volume export` the data, remove the entry, restart, `devm volume rm` the orphan, then add it back and `devm volume import`.
+- **Too many disks.** `volumes: <N> repos and volumes declared; a VM attaches at most 24`. Fix: merge or drop entries.
+- **Disks changed since the VM started.** `volumes: the VM was started with <list>; devm.yaml now declares <list>; restart the project (devm stop, devm start) to apply the change` — repos or volumes were added, removed or resized and approved while the VM ran, and a start then adopted the running VM in place. It still has the disks it booted with, so devm mounts nothing. A VM started outside devm (`tart run`) has no record of its disks and is refused the same way. Fix: `devm stop`, then `devm start`.
 - **Missing secret.** `repos.<name>.secret` names a secret not in the store — cold-start aborts before the clone runs; the error names the missing secret. Fix: `devm secret set <name>`.
 - **Clone auth failure (401).** Usually a missing iron-proxy substitution rule or an expired token. Cold-start aborts and the VM is torn down; the error names the repo URL. Fix: confirm `repos.<name>.secret` holds a token with clone access to that repo.
 - **Wrong URL / network failure.** Same abort-and-teardown shape; the error surfaces git's raw stderr. Fix: check the URL, or `devm denials` if it looks like a network block.
-- **In-sync guard rejection.** When a sync session is first created over existing content, a path present on both sides that differs would be overwritten in the guest by the Mac copy, so the guard refuses with `in-sync guard failed for <label>: N paths would be overwritten in the guest by the Mac copy: <path> (<why>), …`. Paths on one side only, and ignored paths, never trigger it. Fix: decide per named path which copy to keep. To keep the guest's, delete that path from the Mac mirror (its location is in `devm volume ls`); it syncs back from the guest. Then re-run `devm start`.
+- **Not a checkout.** `repo clone: repo <label>: <path> holds files but no .git …` or `… holds a .git with no commit checked out …` — the repo's volume is not a git checkout, as a first clone killed mid-way leaves it. devm never clones over files and deletes nothing. Fix, as the error says: remove `repos.<name>` from `devm.yaml`, `devm approve`, `devm volume rm <name>`, then put the entry back, `devm approve` and `devm start`.
+- **git cannot read the checkout.** `repo clone: repo <label>: git cannot read the checkout in <path>: <git's error>` — git, run as the devm user, refused the checkout (for example dubious ownership). The checkout may be intact; fix what git reports. devm changed nothing.
 
 ---
 
@@ -164,7 +168,7 @@ The human must approve at the terminal — there is no `--yes` flag, and scripts
 
 | Log | Path | Notes |
 |---|---|---|
-| Daemon | `devm logs` | Start here for daemon errors. Merges every source by time: `daemon`, `vm`, `softnet`, `iron-proxy`, `mutagen`, `helper`; `--source` and `--project` narrow it. `--since 30m` for a time window, `-f` to follow |
+| Daemon | `devm logs` | Start here for daemon errors. Merges every source by time: `daemon`, `vm`, `softnet`, `iron-proxy`, `helper`; `--source` and `--project` narrow it. `--since 30m` for a time window, `-f` to follow |
 | Daemon crashes | `~/Library/Logs/com.devm.service.err.log` | Crashes and panics, failures from before the daemon's log opens, and lines the log failed to take. Start here when the daemon won't stay up |
 | Iron-proxy | `devm logs --source iron-proxy --project <name>` | Per-project; logs every proxied request. `<name>` = `project.name` in `devm.yaml` |
 | In-VM systemd | `tart exec <vm> journalctl -u <unit>` | Use `-xe` for recent system errors; use `-u <unit>` for a specific service |

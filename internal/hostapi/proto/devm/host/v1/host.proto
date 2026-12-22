@@ -27,6 +27,9 @@ service HostService {
   // VolumeList and RunFunction wait for the project's lock, saying so
   // first when another command holds it, and end with their result.
   rpc VolumeList(VolumeListRequest) returns (stream VolumeListEvent);
+  // VolumeRemove deletes an orphaned volume image: one no longer
+  // declared in the approved config and not attached to a running VM.
+  rpc VolumeRemove(VolumeRemoveRequest) returns (VolumeRemoveResponse);
   rpc PurgePlan(PurgePlanRequest) returns (PurgePlanResponse);
   rpc Purge(PurgeRequest) returns (PurgeResponse);
   // The host's recipes cache. List, search, get and the asset calls
@@ -411,8 +414,8 @@ message SecretDeleteRequest {
 
 message SecretDeleteResponse {}
 
-// The approved config at mac_cwd names the volumes; mac_cwd also names
-// a primary repo that declares no URL.
+// The approved config at mac_cwd names the declared volumes; mac_cwd
+// also names a primary repo that declares no URL.
 message VolumeListRequest {
   string project = 1;
   string mac_cwd = 2;
@@ -442,17 +445,40 @@ enum VolumeKind {
   VOLUME_KIND_VOLUME = 2;
 }
 
-// One of a project's repos or volumes, repos first.
+// One of a project's repos and volumes, or an orphaned image: the
+// declared ones first, repos then volumes, each by name, then the
+// orphans by name.
 message Volume {
+  reserved 2, 5, 6, 7;
+  reserved "label", "mac_path", "bytes", "size_error";
   string name = 1;
-  string label = 2;
+  // Unspecified for an orphan: no config declares it.
   VolumeKind kind = 3;
-  string guest_path = 4;
-  // The host's mirror of it, unset for a repo that is not mirrored, and
-  // the mirror's size, or why its size is unknown.
-  optional string mac_path = 5;
-  optional int64 bytes = 6;
-  optional string size_error = 7;
+  // Unset for an orphan.
+  optional string guest_path = 4;
+  // The image's length, or the declared size when there is no image yet.
+  int64 cap_bytes = 8;
+  // The disk space the image takes on the host; unset when there is no
+  // image yet.
+  optional int64 allocated_bytes = 9;
+  // An image no entry of the approved config declares.
+  bool orphaned = 10;
+  // The VM devm last started has this image attached: its boot record
+  // names it, until a stop clears the record. An orphan stays attached
+  // until then; a declared entry approved since the VM started is not.
+  bool attached = 11;
+}
+
+// The approved config at mac_cwd is what declares the volumes.
+message VolumeRemoveRequest {
+  string project = 1;
+  string mac_cwd = 2;
+  string name = 3;
+}
+
+message VolumeRemoveResponse {
+  // The disk space the removed image took on the host.
+  int64 freed_bytes = 1;
 }
 
 message PurgePlanRequest {}
@@ -469,6 +495,17 @@ message PurgeItem {
   optional int64 bytes = 2;
   optional string reason = 3;
   optional string size_error = 4;
+  // A candidate's repo and volume images, which the purge deletes, by
+  // name; empty with images_error when they could not be listed.
+  repeated PurgeImage images = 5;
+  optional string images_error = 6;
+}
+
+// One repo or volume image a purge deletes.
+message PurgeImage {
+  string name = 1;
+  // The disk space the image takes on the host.
+  int64 allocated_bytes = 2;
 }
 
 message PurgeRequest {
@@ -752,7 +789,8 @@ message ProposalMetadata {
   optional string branch = 2;
   optional string reason = 3;
   google.protobuf.Timestamp timestamp = 4; // when the daemon recorded it
-  string source = 5;
+  reserved 5;
+  reserved "source";
   repeated string kinds = 6;
 }
 
@@ -889,7 +927,8 @@ message ProjectSummary {
   optional string mac_cwd = 4;
   optional bool approve_diverged = 5; // unset: the approve gate is not tracked yet
   bool proxy_listener_health = 6; // the host's probe reaches the project's devm serve through softnet
-  optional MutagenStatus mutagen_health = 7; // unset: no sync session observed
+  reserved 7;
+  reserved "mutagen_health";
   bool orphaned = 8; // a running devm VM the host has no baseline for
   optional LastStart last_start = 9; // unset: none recorded, or unreadable
 }
@@ -916,18 +955,6 @@ message PortClash {
   string proto = 2; // "tcp" or "udp"
   string addr = 3;
   google.protobuf.Timestamp seen_at = 4;
-}
-
-message MutagenStatus {
-  string state = 1; // the worst session's: "ok", "degraded" or "dead"
-  map<string, MutagenSessionHealth> sessions = 2; // by entity label
-  optional string hint = 3; // set when state is not "ok"
-}
-
-message MutagenSessionHealth {
-  string state = 1; // "ok", "degraded" or "dead"
-  optional string reason = 2;
-  int32 conflicts = 3;
 }
 
 // LastStart is the project's most recent start; "running" while it is

@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -15,13 +14,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/mdubb86/devm/internal/guesthost"
 	"github.com/mdubb86/devm/internal/identity"
-	"github.com/mdubb86/devm/internal/mutagen"
-	"github.com/mdubb86/devm/internal/mutagen/mutagentest"
 	"github.com/mdubb86/devm/internal/route"
 	"github.com/mdubb86/devm/internal/sandbox/tart"
 	"github.com/mdubb86/devm/internal/supervisor"
+	"github.com/mdubb86/devm/internal/volimage"
 )
 
 // fakeStopper is a vmStopper that records the poweroff exec and reports the
@@ -192,9 +189,6 @@ func TestVMStop_DropsTheRoutesThatDialTheReleasedIP(t *testing.T) {
 	require.NoError(t, os.WriteFile(binPath, []byte("#!/bin/sh\ncase \"$1\" in\n  list) echo '[]' ;;\nesac\nexit 0\n"), 0o755))
 	tr := tart.New()
 	tr.Path = binPath
-	origStopPhase := mutagenStopPhaseFn
-	t.Cleanup(func() { mutagenStopPhaseFn = origStopPhase })
-	mutagenStopPhaseFn = func(context.Context, identity.Config, string, bool) error { return nil }
 	ops := NewProjectOps(identity.Prod, supervisor.New(), tr, 0, NewProjectLocks(), nil, routes, NewStateCache(), nil)
 
 	require.NoError(t, ops.stopVM(t.Context(), project, false))
@@ -233,9 +227,6 @@ func TestVMStop_ClosesEveryListener(t *testing.T) {
 	require.NoError(t, os.WriteFile(binPath, []byte("#!/bin/sh\ncase \"$1\" in\n  list) echo '[]' ;;\nesac\nexit 0\n"), 0o755))
 	tr := tart.New()
 	tr.Path = binPath
-	origStopPhase := mutagenStopPhaseFn
-	t.Cleanup(func() { mutagenStopPhaseFn = origStopPhase })
-	mutagenStopPhaseFn = func(context.Context, identity.Config, string, bool) error { return nil }
 	ops := NewProjectOps(cfg, supervisor.New(), tr, 0, NewProjectLocks(), proxy, routes, NewStateCache(), nil)
 
 	require.NoError(t, ops.stopVM(t.Context(), project, false))
@@ -271,9 +262,6 @@ func TestVMStop_DropsRoutesBeforeReleasingTheIP(t *testing.T) {
 	require.NoError(t, os.WriteFile(binPath, []byte("#!/bin/sh\ncase \"$1\" in\n  list) echo '[]' ;;\nesac\nexit 0\n"), 0o755))
 	tr := tart.New()
 	tr.Path = binPath
-	origStopPhase := mutagenStopPhaseFn
-	t.Cleanup(func() { mutagenStopPhaseFn = origStopPhase })
-	mutagenStopPhaseFn = func(context.Context, identity.Config, string, bool) error { return nil }
 	ops := NewProjectOps(identity.Prod, supervisor.New(), tr, 0, NewProjectLocks(), nil, routes, NewStateCache(), nil)
 
 	require.NoError(t, ops.stopVM(t.Context(), project, false))
@@ -282,98 +270,6 @@ func TestVMStop_DropsRoutesBeforeReleasingTheIP(t *testing.T) {
 	assert.True(t, ipHeld, "the routes go before the IP is released")
 	info, _ := ironProxyState.get(project)
 	assert.Empty(t, info.ProjectIP)
-}
-
-// TestVMStop_HungFlushDoesNotHoldTheLock is N6's stalled guest agent
-// meeting `devm stop`: the stop's flush ends when the session stops
-// making progress, the stop goes on, and the project lock is free once
-// it returns.
-func TestVMStop_HungFlushDoesNotHoldTheLock(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	const project = "stop-hung-flush"
-	sc := &scriptedCLI{
-		listSessions: []mutagen.SyncSession{mutagentest.Labelled(project, "app", mutagen.SyncSession{ID: "s1", Name: mutagen.SessionName(project, "app"), Status: "watching", BetaHost: guesthost.For(project)})},
-		flushBlocks:  true,
-		flush:        mutagen.FlushLimits{Stall: 100 * time.Millisecond, Total: time.Minute, Poll: 10 * time.Millisecond},
-	}
-	origStopPhase := mutagenStopPhaseFn
-	t.Cleanup(func() { mutagenStopPhaseFn = origStopPhase })
-	mutagenStopPhaseFn = func(ctx context.Context, _ identity.Config, projectID string, vmRunning bool) error {
-		return StopPhase(ctx, sc.build(), projectID, vmRunning)
-	}
-
-	tr := runningThenGoneTart(t, project)
-	locks := NewProjectLocks()
-	ops := NewProjectOps(identity.Prod, supervisor.New(), tr, 0, locks, nil, route.New(identity.Prod.TLD), NewStateCache(), nil)
-
-	require.NoError(t, runWithin(t, 10*time.Second, func() error {
-		return ops.stopVM(t.Context(), project, false)
-	}))
-	assert.Equal(t, []string{"s1"}, sc.flushCalls)
-	assert.Equal(t, []string{"s1"}, sc.pauseCalls, "the stop goes on past the stalled flush")
-	unlock, ok := locks.TryLock(project)
-	require.True(t, ok, "the project lock is free once the stop returns")
-	unlock()
-}
-
-// The stop's flush ends with its request: a client that gives up does
-// not leave the daemon flushing under the project lock.
-func TestVMStop_FlushEndsWithTheRequest(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	const project = "stop-cancelled"
-	sc := &scriptedCLI{
-		listSessions: []mutagen.SyncSession{mutagentest.Labelled(project, "app", mutagen.SyncSession{ID: "s1", Name: mutagen.SessionName(project, "app"), Status: "watching", BetaHost: guesthost.For(project)})},
-		flushBlocks:  true,
-		flush:        mutagen.FlushLimits{Stall: time.Minute, Total: time.Minute, Poll: time.Minute},
-	}
-	origStopPhase := mutagenStopPhaseFn
-	t.Cleanup(func() { mutagenStopPhaseFn = origStopPhase })
-	mutagenStopPhaseFn = func(ctx context.Context, _ identity.Config, projectID string, vmRunning bool) error {
-		return StopPhase(ctx, sc.build(), projectID, vmRunning)
-	}
-	tr := runningThenGoneTart(t, project)
-	locks := NewProjectLocks()
-	ops := NewProjectOps(identity.Prod, supervisor.New(), tr, 0, locks, nil, route.New(identity.Prod.TLD), NewStateCache(), nil)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
-	require.NoError(t, runWithin(t, 10*time.Second, func() error {
-		_ = ops.stopVM(ctx, project, false)
-		return nil
-	}))
-	unlock, ok := locks.TryLock(project)
-	require.True(t, ok, "the project lock is free once the stop returns")
-	unlock()
-}
-
-// TestVMStop_HungPauseDoesNotHoldTheLock: a pause whose guest agent
-// never answers (behind a hung resume, mutagen's session lock is held)
-// ends at the host's deadline, and the project lock is free once the
-// stop returns.
-func TestVMStop_HungPauseDoesNotHoldTheLock(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	const project = "stop-hung-pause"
-	sc := &scriptedCLI{
-		listSessions:  []mutagen.SyncSession{mutagentest.Labelled(project, "app", mutagen.SyncSession{ID: "s1", Name: mutagen.SessionName(project, "app"), Paused: true, BetaHost: guesthost.For(project)})},
-		controlBlocks: true,
-		control:       100 * time.Millisecond,
-	}
-	origStopPhase := mutagenStopPhaseFn
-	t.Cleanup(func() { mutagenStopPhaseFn = origStopPhase })
-	mutagenStopPhaseFn = func(ctx context.Context, _ identity.Config, projectID string, vmRunning bool) error {
-		return StopPhase(ctx, sc.build(), projectID, vmRunning)
-	}
-	tr := runningThenGoneTart(t, project)
-	locks := NewProjectLocks()
-	ops := NewProjectOps(identity.Prod, supervisor.New(), tr, 0, locks, nil, route.New(identity.Prod.TLD), NewStateCache(), nil)
-
-	require.NoError(t, runWithin(t, 10*time.Second, func() error {
-		return ops.stopVM(t.Context(), project, false)
-	}))
-	assert.Equal(t, []string{"s1"}, sc.pauseCalls)
-	unlock, ok := locks.TryLock(project)
-	require.True(t, ok, "the project lock is free once the stop returns")
-	unlock()
 }
 
 // A stop whose client has gone (Ctrl-C, or the CLI's own timeout) still
@@ -386,9 +282,6 @@ func TestVMStop_FinishesGracefullyAfterTheClientIsGone(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "tart-log")
 	tr := tart.New()
 	tr.Path = useFakeExec(t, fakeExecSpec{Stdout: map[string]string{"list": "[]\n"}, LogPath: logPath})
-	origStopPhase := mutagenStopPhaseFn
-	t.Cleanup(func() { mutagenStopPhaseFn = origStopPhase })
-	mutagenStopPhaseFn = func(ctx context.Context, _ identity.Config, _ string, _ bool) error { return ctx.Err() }
 	var routesCtxErr error
 	origDrop := dropUserRoutesFn
 	t.Cleanup(func() { dropUserRoutesFn = origDrop })
@@ -408,95 +301,10 @@ func TestVMStop_FinishesGracefullyAfterTheClientIsGone(t *testing.T) {
 	assert.NoError(t, routesCtxErr, "the routes are dropped with a live context")
 }
 
-// runningThenGoneTart is a fake tart whose first `list` reports project
-// running, as stopVM's check before its flush sees it, and every later
-// one reports it gone, so gracefulStopVM's poll returns at once.
-func runningThenGoneTart(t *testing.T, project string) *tart.Tart {
-	t.Helper()
-	dir := t.TempDir()
-	seen := filepath.Join(dir, "listed")
-	script := fmt.Sprintf(`#!/bin/sh
-case "$1" in
-  list)
-    if [ -e %[1]q ]; then echo '[]'; else touch %[1]q; echo '[{"Name":%[2]q,"State":"running"}]'; fi ;;
-esac
-exit 0
-`, seen, project)
-	bin := filepath.Join(dir, "tart-fake")
-	require.NoError(t, os.WriteFile(bin, []byte(script), 0o755))
-	tr := tart.New()
-	tr.Path = bin
-	return tr
-}
-
-// A stop whose VM tart already reports not running (stopped or crashed
-// outside devm) pauses its sessions without a flush, and logs that as
-// the expected case, not as an error.
-func TestVMStop_VMNotRunningPausesWithoutAFlush(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	const project = "stop-vm-gone"
-	errs := captureDaemonErrors(t)
-	sc := &scriptedCLI{
-		listSessions: []mutagen.SyncSession{mutagentest.Labelled(project, "app", mutagen.SyncSession{ID: "s1", Name: mutagen.SessionName(project, "app"), Status: "disconnected", BetaHost: guesthost.For(project)})},
-	}
-	origStopPhase := mutagenStopPhaseFn
-	t.Cleanup(func() { mutagenStopPhaseFn = origStopPhase })
-	mutagenStopPhaseFn = func(ctx context.Context, _ identity.Config, projectID string, vmRunning bool) error {
-		return StopPhase(ctx, sc.build(), projectID, vmRunning)
-	}
-	bin := filepath.Join(t.TempDir(), "tart-fake")
-	require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\ncase \"$1\" in\n  list) echo '[]' ;;\nesac\nexit 0\n"), 0o755))
-	tr := tart.New()
-	tr.Path = bin
-	ops := NewProjectOps(identity.Prod, supervisor.New(), tr, 0, NewProjectLocks(), nil, route.New(identity.Prod.TLD), NewStateCache(), nil)
-
-	require.NoError(t, ops.stopVM(t.Context(), project, false))
-	assert.Empty(t, sc.resumeCalls)
-	assert.Empty(t, sc.flushCalls)
-	assert.Equal(t, []string{"s1"}, sc.pauseCalls)
-	assert.NotContains(t, errs.String(), "mutagen stop", "the VM being gone is not an error")
-}
-
-// When tart cannot be asked whether the VM runs, the stop's flush is
-// tried anyway, and tart's failure is logged.
-func TestVMStop_FlushesWhenTartFails(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	const project = "stop-tart-fails"
-	errs := captureDaemonErrors(t)
-	sc := &scriptedCLI{
-		listSessions: []mutagen.SyncSession{mutagentest.Labelled(project, "app", mutagen.SyncSession{ID: "s1", Name: mutagen.SessionName(project, "app"), Status: "watching", BetaHost: guesthost.For(project)})},
-	}
-	origStopPhase := mutagenStopPhaseFn
-	t.Cleanup(func() { mutagenStopPhaseFn = origStopPhase })
-	mutagenStopPhaseFn = func(ctx context.Context, _ identity.Config, projectID string, vmRunning bool) error {
-		return StopPhase(ctx, sc.build(), projectID, vmRunning)
-	}
-	dir := t.TempDir()
-	seen := filepath.Join(dir, "listed")
-	bin := filepath.Join(dir, "tart-fake")
-	require.NoError(t, os.WriteFile(bin, []byte(fmt.Sprintf(`#!/bin/sh
-case "$1" in
-  list)
-    if [ -e %[1]q ]; then echo '[]'; else touch %[1]q; echo boom >&2; exit 1; fi ;;
-esac
-exit 0
-`, seen)), 0o755))
-	tr := tart.New()
-	tr.Path = bin
-	ops := NewProjectOps(identity.Prod, supervisor.New(), tr, 0, NewProjectLocks(), nil, route.New(identity.Prod.TLD), NewStateCache(), nil)
-
-	require.NoError(t, ops.stopVM(t.Context(), project, false))
-	assert.Equal(t, []string{"s1"}, sc.flushCalls)
-	assert.Contains(t, errs.String(), "stop "+project+": tart list")
-}
-
-// stopVMTestOps returns project operations over sup and tr whose
-// mutagen stop phase does nothing, for a test of the VM stop itself.
+// stopVMTestOps returns project operations over sup and tr, for a test
+// of the VM stop itself.
 func stopVMTestOps(t *testing.T, sup *supervisor.Supervisor, tr *tart.Tart) *ProjectOps {
 	t.Helper()
-	orig := mutagenStopPhaseFn
-	t.Cleanup(func() { mutagenStopPhaseFn = orig })
-	mutagenStopPhaseFn = func(context.Context, identity.Config, string, bool) error { return nil }
 	return NewProjectOps(identity.Prod, sup, tr, 0, NewProjectLocks(), nil, nil, NewStateCache(), nil)
 }
 
@@ -567,4 +375,42 @@ func TestVMStop_FailureCarriesTheReason(t *testing.T) {
 	err := ops.stopVM(t.Context(), "proj-stuck", false)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "kill: operation not permitted")
+}
+
+// A stopped VM has no disks attached: the stop forgets the ones it was
+// started with, so a VM started next outside devm is not taken to have
+// them.
+func TestVMStop_ForgetsTheBootDisks(t *testing.T) {
+	imgs := newFakeVolumeImages()
+	useFakeVolumeImages(t, imgs)
+	require.NoError(t, imgs.RecordBoot([]volimage.BootDisk{{Name: "data", Path: "/imgs/data.img", UUID: "uuid-data", CapBytes: gib}}))
+	tr := tart.New()
+	tr.Path = useFakeExec(t, fakeExecSpec{Stdout: map[string]string{"list": "[]\n"}})
+	ops := stopVMTestOps(t, supervisor.New(), tr)
+
+	require.NoError(t, ops.stopVM(t.Context(), "proj-boot", false))
+
+	_, recorded, err := imgs.Boot()
+	require.NoError(t, err)
+	assert.False(t, recorded)
+}
+
+// A stop that could not end the VM keeps the record: the VM may still
+// have the disks.
+func TestVMStop_FailureKeepsTheBootDisks(t *testing.T) {
+	origStop := stopVMProcessFn
+	t.Cleanup(func() { stopVMProcessFn = origStop })
+	stopVMProcessFn = func(context.Context, *supervisor.Supervisor, vmStopper, string) error {
+		return errors.New("kill: operation not permitted")
+	}
+	t.Setenv("HOME", t.TempDir())
+	imgs := newFakeVolumeImages()
+	useFakeVolumeImages(t, imgs)
+	require.NoError(t, imgs.RecordBoot([]volimage.BootDisk{{Name: "data", Path: "/imgs/data.img", UUID: "uuid-data", CapBytes: gib}}))
+	ops := stopVMTestOps(t, supervisor.New(), tart.New())
+
+	require.Error(t, ops.stopVM(t.Context(), "proj-stuck", false))
+	_, recorded, err := imgs.Boot()
+	require.NoError(t, err)
+	assert.True(t, recorded)
 }

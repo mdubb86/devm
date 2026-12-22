@@ -835,3 +835,19 @@ func TestIdentifyIronProxies(t *testing.T) {
 	assert.Equal(t, "listed", got[0].ProjectID)
 	assert.Equal(t, live, got[0].Process)
 }
+
+// heldProcess is the process holding pid, which the test knows is held.
+func heldProcess(t *testing.T, pid int) procid.Process {
+	t.Helper()
+	p, err := procid.Lookup(pid)
+	require.NoError(t, err)
+	return p
+}
+
+// exitedPID is the PID of a process that has exited and been reaped.
+func exitedPID(t *testing.T) int {
+	t.Helper()
+	cmd := exec.Command("true")
+	require.NoError(t, cmd.Run())
+	return cmd.Process.Pid
+}

@@ -89,6 +89,7 @@ func NewServer(socketPath string, build wire.Build, proxy *operatorProxy) *Serve
 		{"/project/secret/list", s.handleSecretList},
 		{"/project/secret/delete", s.handleSecretDelete},
 		{"/project/volumes", s.handleVolumeList},
+		{"/project/volumes/rm", s.handleVolumeRemove},
 		{"/project/validate", s.handleValidateProject},
 		{"/project/run", s.handleRunFunction},
 		{"/project/passthrough/open", s.handlePassthroughOpen},

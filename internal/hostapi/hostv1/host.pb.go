@@ -2752,8 +2752,8 @@ func (*SecretDeleteResponse) Descriptor() ([]byte, []int) {
 	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{39}
 }
 
-// The approved config at mac_cwd names the volumes; mac_cwd also names
-// a primary repo that declares no URL.
+// The approved config at mac_cwd names the declared volumes; mac_cwd
+// also names a primary repo that declares no URL.
 type VolumeListRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Project       string                 `protobuf:"bytes,1,opt,name=project,proto3" json:"project,omitempty"`
@@ -2994,18 +2994,27 @@ func (x *Waiting) GetText() string {
 	return ""
 }
 
-// One of a project's repos or volumes, repos first.
+// One of a project's repos and volumes, or an orphaned image: the
+// declared ones first, repos then volumes, each by name, then the
+// orphans by name.
 type Volume struct {
-	state     protoimpl.MessageState `protogen:"open.v1"`
-	Name      string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	Label     string                 `protobuf:"bytes,2,opt,name=label,proto3" json:"label,omitempty"`
-	Kind      VolumeKind             `protobuf:"varint,3,opt,name=kind,proto3,enum=devm.host.v1.VolumeKind" json:"kind,omitempty"`
-	GuestPath string                 `protobuf:"bytes,4,opt,name=guest_path,json=guestPath,proto3" json:"guest_path,omitempty"`
-	// The host's mirror of it, unset for a repo that is not mirrored, and
-	// the mirror's size, or why its size is unknown.
-	MacPath       *string `protobuf:"bytes,5,opt,name=mac_path,json=macPath,proto3,oneof" json:"mac_path,omitempty"`
-	Bytes         *int64  `protobuf:"varint,6,opt,name=bytes,proto3,oneof" json:"bytes,omitempty"`
-	SizeError     *string `protobuf:"bytes,7,opt,name=size_error,json=sizeError,proto3,oneof" json:"size_error,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Name  string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	// Unspecified for an orphan: no config declares it.
+	Kind VolumeKind `protobuf:"varint,3,opt,name=kind,proto3,enum=devm.host.v1.VolumeKind" json:"kind,omitempty"`
+	// Unset for an orphan.
+	GuestPath *string `protobuf:"bytes,4,opt,name=guest_path,json=guestPath,proto3,oneof" json:"guest_path,omitempty"`
+	// The image's length, or the declared size when there is no image yet.
+	CapBytes int64 `protobuf:"varint,8,opt,name=cap_bytes,json=capBytes,proto3" json:"cap_bytes,omitempty"`
+	// The disk space the image takes on the host; unset when there is no
+	// image yet.
+	AllocatedBytes *int64 `protobuf:"varint,9,opt,name=allocated_bytes,json=allocatedBytes,proto3,oneof" json:"allocated_bytes,omitempty"`
+	// An image no entry of the approved config declares.
+	Orphaned bool `protobuf:"varint,10,opt,name=orphaned,proto3" json:"orphaned,omitempty"`
+	// The VM devm last started has this image attached: its boot record
+	// names it, until a stop clears the record. An orphan stays attached
+	// until then; a declared entry approved since the VM started is not.
+	Attached      bool `protobuf:"varint,11,opt,name=attached,proto3" json:"attached,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3047,13 +3056,6 @@ func (x *Volume) GetName() string {
 	return ""
 }
 
-func (x *Volume) GetLabel() string {
-	if x != nil {
-		return x.Label
-	}
-	return ""
-}
-
 func (x *Volume) GetKind() VolumeKind {
 	if x != nil {
 		return x.Kind
@@ -3062,31 +3064,144 @@ func (x *Volume) GetKind() VolumeKind {
 }
 
 func (x *Volume) GetGuestPath() string {
+	if x != nil && x.GuestPath != nil {
+		return *x.GuestPath
+	}
+	return ""
+}
+
+func (x *Volume) GetCapBytes() int64 {
 	if x != nil {
-		return x.GuestPath
-	}
-	return ""
-}
-
-func (x *Volume) GetMacPath() string {
-	if x != nil && x.MacPath != nil {
-		return *x.MacPath
-	}
-	return ""
-}
-
-func (x *Volume) GetBytes() int64 {
-	if x != nil && x.Bytes != nil {
-		return *x.Bytes
+		return x.CapBytes
 	}
 	return 0
 }
 
-func (x *Volume) GetSizeError() string {
-	if x != nil && x.SizeError != nil {
-		return *x.SizeError
+func (x *Volume) GetAllocatedBytes() int64 {
+	if x != nil && x.AllocatedBytes != nil {
+		return *x.AllocatedBytes
+	}
+	return 0
+}
+
+func (x *Volume) GetOrphaned() bool {
+	if x != nil {
+		return x.Orphaned
+	}
+	return false
+}
+
+func (x *Volume) GetAttached() bool {
+	if x != nil {
+		return x.Attached
+	}
+	return false
+}
+
+// The approved config at mac_cwd is what declares the volumes.
+type VolumeRemoveRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Project       string                 `protobuf:"bytes,1,opt,name=project,proto3" json:"project,omitempty"`
+	MacCwd        string                 `protobuf:"bytes,2,opt,name=mac_cwd,json=macCwd,proto3" json:"mac_cwd,omitempty"`
+	Name          string                 `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *VolumeRemoveRequest) Reset() {
+	*x = VolumeRemoveRequest{}
+	mi := &file_devm_host_v1_host_proto_msgTypes[45]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VolumeRemoveRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VolumeRemoveRequest) ProtoMessage() {}
+
+func (x *VolumeRemoveRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_devm_host_v1_host_proto_msgTypes[45]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VolumeRemoveRequest.ProtoReflect.Descriptor instead.
+func (*VolumeRemoveRequest) Descriptor() ([]byte, []int) {
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{45}
+}
+
+func (x *VolumeRemoveRequest) GetProject() string {
+	if x != nil {
+		return x.Project
 	}
 	return ""
+}
+
+func (x *VolumeRemoveRequest) GetMacCwd() string {
+	if x != nil {
+		return x.MacCwd
+	}
+	return ""
+}
+
+func (x *VolumeRemoveRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+type VolumeRemoveResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The disk space the removed image took on the host.
+	FreedBytes    int64 `protobuf:"varint,1,opt,name=freed_bytes,json=freedBytes,proto3" json:"freed_bytes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *VolumeRemoveResponse) Reset() {
+	*x = VolumeRemoveResponse{}
+	mi := &file_devm_host_v1_host_proto_msgTypes[46]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VolumeRemoveResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VolumeRemoveResponse) ProtoMessage() {}
+
+func (x *VolumeRemoveResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_devm_host_v1_host_proto_msgTypes[46]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VolumeRemoveResponse.ProtoReflect.Descriptor instead.
+func (*VolumeRemoveResponse) Descriptor() ([]byte, []int) {
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{46}
+}
+
+func (x *VolumeRemoveResponse) GetFreedBytes() int64 {
+	if x != nil {
+		return x.FreedBytes
+	}
+	return 0
 }
 
 type PurgePlanRequest struct {
@@ -3097,7 +3212,7 @@ type PurgePlanRequest struct {
 
 func (x *PurgePlanRequest) Reset() {
 	*x = PurgePlanRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[45]
+	mi := &file_devm_host_v1_host_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3109,7 +3224,7 @@ func (x *PurgePlanRequest) String() string {
 func (*PurgePlanRequest) ProtoMessage() {}
 
 func (x *PurgePlanRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[45]
+	mi := &file_devm_host_v1_host_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3122,7 +3237,7 @@ func (x *PurgePlanRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PurgePlanRequest.ProtoReflect.Descriptor instead.
 func (*PurgePlanRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{45}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{47}
 }
 
 // Every project directory on the host, sorted by project.
@@ -3135,7 +3250,7 @@ type PurgePlanResponse struct {
 
 func (x *PurgePlanResponse) Reset() {
 	*x = PurgePlanResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[46]
+	mi := &file_devm_host_v1_host_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3147,7 +3262,7 @@ func (x *PurgePlanResponse) String() string {
 func (*PurgePlanResponse) ProtoMessage() {}
 
 func (x *PurgePlanResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[46]
+	mi := &file_devm_host_v1_host_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3160,7 +3275,7 @@ func (x *PurgePlanResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PurgePlanResponse.ProtoReflect.Descriptor instead.
 func (*PurgePlanResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{46}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *PurgePlanResponse) GetItems() []*PurgeItem {
@@ -3173,18 +3288,22 @@ func (x *PurgePlanResponse) GetItems() []*PurgeItem {
 // A project directory: one to purge (reason unset, with its size or
 // why its size is unknown) or one kept (reason says why, no size).
 type PurgeItem struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Project       string                 `protobuf:"bytes,1,opt,name=project,proto3" json:"project,omitempty"`
-	Bytes         *int64                 `protobuf:"varint,2,opt,name=bytes,proto3,oneof" json:"bytes,omitempty"`
-	Reason        *string                `protobuf:"bytes,3,opt,name=reason,proto3,oneof" json:"reason,omitempty"`
-	SizeError     *string                `protobuf:"bytes,4,opt,name=size_error,json=sizeError,proto3,oneof" json:"size_error,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Project   string                 `protobuf:"bytes,1,opt,name=project,proto3" json:"project,omitempty"`
+	Bytes     *int64                 `protobuf:"varint,2,opt,name=bytes,proto3,oneof" json:"bytes,omitempty"`
+	Reason    *string                `protobuf:"bytes,3,opt,name=reason,proto3,oneof" json:"reason,omitempty"`
+	SizeError *string                `protobuf:"bytes,4,opt,name=size_error,json=sizeError,proto3,oneof" json:"size_error,omitempty"`
+	// A candidate's repo and volume images, which the purge deletes, by
+	// name; empty with images_error when they could not be listed.
+	Images        []*PurgeImage `protobuf:"bytes,5,rep,name=images,proto3" json:"images,omitempty"`
+	ImagesError   *string       `protobuf:"bytes,6,opt,name=images_error,json=imagesError,proto3,oneof" json:"images_error,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *PurgeItem) Reset() {
 	*x = PurgeItem{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[47]
+	mi := &file_devm_host_v1_host_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3196,7 +3315,7 @@ func (x *PurgeItem) String() string {
 func (*PurgeItem) ProtoMessage() {}
 
 func (x *PurgeItem) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[47]
+	mi := &file_devm_host_v1_host_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3209,7 +3328,7 @@ func (x *PurgeItem) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PurgeItem.ProtoReflect.Descriptor instead.
 func (*PurgeItem) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{47}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *PurgeItem) GetProject() string {
@@ -3240,6 +3359,74 @@ func (x *PurgeItem) GetSizeError() string {
 	return ""
 }
 
+func (x *PurgeItem) GetImages() []*PurgeImage {
+	if x != nil {
+		return x.Images
+	}
+	return nil
+}
+
+func (x *PurgeItem) GetImagesError() string {
+	if x != nil && x.ImagesError != nil {
+		return *x.ImagesError
+	}
+	return ""
+}
+
+// One repo or volume image a purge deletes.
+type PurgeImage struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Name  string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	// The disk space the image takes on the host.
+	AllocatedBytes int64 `protobuf:"varint,2,opt,name=allocated_bytes,json=allocatedBytes,proto3" json:"allocated_bytes,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *PurgeImage) Reset() {
+	*x = PurgeImage{}
+	mi := &file_devm_host_v1_host_proto_msgTypes[50]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PurgeImage) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PurgeImage) ProtoMessage() {}
+
+func (x *PurgeImage) ProtoReflect() protoreflect.Message {
+	mi := &file_devm_host_v1_host_proto_msgTypes[50]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PurgeImage.ProtoReflect.Descriptor instead.
+func (*PurgeImage) Descriptor() ([]byte, []int) {
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{50}
+}
+
+func (x *PurgeImage) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *PurgeImage) GetAllocatedBytes() int64 {
+	if x != nil {
+		return x.AllocatedBytes
+	}
+	return 0
+}
+
 type PurgeRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Projects      []string               `protobuf:"bytes,1,rep,name=projects,proto3" json:"projects,omitempty"`
@@ -3249,7 +3436,7 @@ type PurgeRequest struct {
 
 func (x *PurgeRequest) Reset() {
 	*x = PurgeRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[48]
+	mi := &file_devm_host_v1_host_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3261,7 +3448,7 @@ func (x *PurgeRequest) String() string {
 func (*PurgeRequest) ProtoMessage() {}
 
 func (x *PurgeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[48]
+	mi := &file_devm_host_v1_host_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3274,7 +3461,7 @@ func (x *PurgeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PurgeRequest.ProtoReflect.Descriptor instead.
 func (*PurgeRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{48}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{51}
 }
 
 func (x *PurgeRequest) GetProjects() []string {
@@ -3293,7 +3480,7 @@ type PurgeResponse struct {
 
 func (x *PurgeResponse) Reset() {
 	*x = PurgeResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[49]
+	mi := &file_devm_host_v1_host_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3305,7 +3492,7 @@ func (x *PurgeResponse) String() string {
 func (*PurgeResponse) ProtoMessage() {}
 
 func (x *PurgeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[49]
+	mi := &file_devm_host_v1_host_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3318,7 +3505,7 @@ func (x *PurgeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PurgeResponse.ProtoReflect.Descriptor instead.
 func (*PurgeResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{49}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *PurgeResponse) GetPurged() []string {
@@ -3337,7 +3524,7 @@ type RecipesListRequest struct {
 
 func (x *RecipesListRequest) Reset() {
 	*x = RecipesListRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[50]
+	mi := &file_devm_host_v1_host_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3349,7 +3536,7 @@ func (x *RecipesListRequest) String() string {
 func (*RecipesListRequest) ProtoMessage() {}
 
 func (x *RecipesListRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[50]
+	mi := &file_devm_host_v1_host_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3362,7 +3549,7 @@ func (x *RecipesListRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecipesListRequest.ProtoReflect.Descriptor instead.
 func (*RecipesListRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{50}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *RecipesListRequest) GetCategory() string {
@@ -3381,7 +3568,7 @@ type RecipesListResponse struct {
 
 func (x *RecipesListResponse) Reset() {
 	*x = RecipesListResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[51]
+	mi := &file_devm_host_v1_host_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3393,7 +3580,7 @@ func (x *RecipesListResponse) String() string {
 func (*RecipesListResponse) ProtoMessage() {}
 
 func (x *RecipesListResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[51]
+	mi := &file_devm_host_v1_host_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3406,7 +3593,7 @@ func (x *RecipesListResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecipesListResponse.ProtoReflect.Descriptor instead.
 func (*RecipesListResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{51}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *RecipesListResponse) GetRecipes() []*Recipe {
@@ -3431,7 +3618,7 @@ type Recipe struct {
 
 func (x *Recipe) Reset() {
 	*x = Recipe{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[52]
+	mi := &file_devm_host_v1_host_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3443,7 +3630,7 @@ func (x *Recipe) String() string {
 func (*Recipe) ProtoMessage() {}
 
 func (x *Recipe) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[52]
+	mi := &file_devm_host_v1_host_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3456,7 +3643,7 @@ func (x *Recipe) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Recipe.ProtoReflect.Descriptor instead.
 func (*Recipe) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{52}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{55}
 }
 
 func (x *Recipe) GetName() string {
@@ -3511,7 +3698,7 @@ type RecipesSearchRequest struct {
 
 func (x *RecipesSearchRequest) Reset() {
 	*x = RecipesSearchRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[53]
+	mi := &file_devm_host_v1_host_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3523,7 +3710,7 @@ func (x *RecipesSearchRequest) String() string {
 func (*RecipesSearchRequest) ProtoMessage() {}
 
 func (x *RecipesSearchRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[53]
+	mi := &file_devm_host_v1_host_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3536,7 +3723,7 @@ func (x *RecipesSearchRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecipesSearchRequest.ProtoReflect.Descriptor instead.
 func (*RecipesSearchRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{53}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *RecipesSearchRequest) GetTerm() string {
@@ -3562,7 +3749,7 @@ type RecipesSearchResponse struct {
 
 func (x *RecipesSearchResponse) Reset() {
 	*x = RecipesSearchResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[54]
+	mi := &file_devm_host_v1_host_proto_msgTypes[57]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3574,7 +3761,7 @@ func (x *RecipesSearchResponse) String() string {
 func (*RecipesSearchResponse) ProtoMessage() {}
 
 func (x *RecipesSearchResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[54]
+	mi := &file_devm_host_v1_host_proto_msgTypes[57]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3587,7 +3774,7 @@ func (x *RecipesSearchResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecipesSearchResponse.ProtoReflect.Descriptor instead.
 func (*RecipesSearchResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{54}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{57}
 }
 
 func (x *RecipesSearchResponse) GetRecipes() []*Recipe {
@@ -3606,7 +3793,7 @@ type RecipesGetRequest struct {
 
 func (x *RecipesGetRequest) Reset() {
 	*x = RecipesGetRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[55]
+	mi := &file_devm_host_v1_host_proto_msgTypes[58]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3618,7 +3805,7 @@ func (x *RecipesGetRequest) String() string {
 func (*RecipesGetRequest) ProtoMessage() {}
 
 func (x *RecipesGetRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[55]
+	mi := &file_devm_host_v1_host_proto_msgTypes[58]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3631,7 +3818,7 @@ func (x *RecipesGetRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecipesGetRequest.ProtoReflect.Descriptor instead.
 func (*RecipesGetRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{55}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{58}
 }
 
 func (x *RecipesGetRequest) GetName() string {
@@ -3650,7 +3837,7 @@ type RecipesGetResponse struct {
 
 func (x *RecipesGetResponse) Reset() {
 	*x = RecipesGetResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[56]
+	mi := &file_devm_host_v1_host_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3662,7 +3849,7 @@ func (x *RecipesGetResponse) String() string {
 func (*RecipesGetResponse) ProtoMessage() {}
 
 func (x *RecipesGetResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[56]
+	mi := &file_devm_host_v1_host_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3675,7 +3862,7 @@ func (x *RecipesGetResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecipesGetResponse.ProtoReflect.Descriptor instead.
 func (*RecipesGetResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{56}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *RecipesGetResponse) GetContent() string {
@@ -3694,7 +3881,7 @@ type RecipesAssetListRequest struct {
 
 func (x *RecipesAssetListRequest) Reset() {
 	*x = RecipesAssetListRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[57]
+	mi := &file_devm_host_v1_host_proto_msgTypes[60]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3706,7 +3893,7 @@ func (x *RecipesAssetListRequest) String() string {
 func (*RecipesAssetListRequest) ProtoMessage() {}
 
 func (x *RecipesAssetListRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[57]
+	mi := &file_devm_host_v1_host_proto_msgTypes[60]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3719,7 +3906,7 @@ func (x *RecipesAssetListRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecipesAssetListRequest.ProtoReflect.Descriptor instead.
 func (*RecipesAssetListRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{57}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{60}
 }
 
 func (x *RecipesAssetListRequest) GetName() string {
@@ -3738,7 +3925,7 @@ type RecipesAssetListResponse struct {
 
 func (x *RecipesAssetListResponse) Reset() {
 	*x = RecipesAssetListResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[58]
+	mi := &file_devm_host_v1_host_proto_msgTypes[61]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3750,7 +3937,7 @@ func (x *RecipesAssetListResponse) String() string {
 func (*RecipesAssetListResponse) ProtoMessage() {}
 
 func (x *RecipesAssetListResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[58]
+	mi := &file_devm_host_v1_host_proto_msgTypes[61]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3763,7 +3950,7 @@ func (x *RecipesAssetListResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecipesAssetListResponse.ProtoReflect.Descriptor instead.
 func (*RecipesAssetListResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{58}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{61}
 }
 
 func (x *RecipesAssetListResponse) GetAssets() []*RecipeAsset {
@@ -3784,7 +3971,7 @@ type RecipeAsset struct {
 
 func (x *RecipeAsset) Reset() {
 	*x = RecipeAsset{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[59]
+	mi := &file_devm_host_v1_host_proto_msgTypes[62]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3796,7 +3983,7 @@ func (x *RecipeAsset) String() string {
 func (*RecipeAsset) ProtoMessage() {}
 
 func (x *RecipeAsset) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[59]
+	mi := &file_devm_host_v1_host_proto_msgTypes[62]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3809,7 +3996,7 @@ func (x *RecipeAsset) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecipeAsset.ProtoReflect.Descriptor instead.
 func (*RecipeAsset) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{59}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{62}
 }
 
 func (x *RecipeAsset) GetPath() string {
@@ -3843,7 +4030,7 @@ type RecipesAssetGetRequest struct {
 
 func (x *RecipesAssetGetRequest) Reset() {
 	*x = RecipesAssetGetRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[60]
+	mi := &file_devm_host_v1_host_proto_msgTypes[63]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3855,7 +4042,7 @@ func (x *RecipesAssetGetRequest) String() string {
 func (*RecipesAssetGetRequest) ProtoMessage() {}
 
 func (x *RecipesAssetGetRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[60]
+	mi := &file_devm_host_v1_host_proto_msgTypes[63]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3868,7 +4055,7 @@ func (x *RecipesAssetGetRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecipesAssetGetRequest.ProtoReflect.Descriptor instead.
 func (*RecipesAssetGetRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{60}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{63}
 }
 
 func (x *RecipesAssetGetRequest) GetName() string {
@@ -3894,7 +4081,7 @@ type RecipesAssetGetResponse struct {
 
 func (x *RecipesAssetGetResponse) Reset() {
 	*x = RecipesAssetGetResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[61]
+	mi := &file_devm_host_v1_host_proto_msgTypes[64]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3906,7 +4093,7 @@ func (x *RecipesAssetGetResponse) String() string {
 func (*RecipesAssetGetResponse) ProtoMessage() {}
 
 func (x *RecipesAssetGetResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[61]
+	mi := &file_devm_host_v1_host_proto_msgTypes[64]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3919,7 +4106,7 @@ func (x *RecipesAssetGetResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecipesAssetGetResponse.ProtoReflect.Descriptor instead.
 func (*RecipesAssetGetResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{61}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{64}
 }
 
 func (x *RecipesAssetGetResponse) GetContent() []byte {
@@ -3937,7 +4124,7 @@ type RecipesSyncRequest struct {
 
 func (x *RecipesSyncRequest) Reset() {
 	*x = RecipesSyncRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[62]
+	mi := &file_devm_host_v1_host_proto_msgTypes[65]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3949,7 +4136,7 @@ func (x *RecipesSyncRequest) String() string {
 func (*RecipesSyncRequest) ProtoMessage() {}
 
 func (x *RecipesSyncRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[62]
+	mi := &file_devm_host_v1_host_proto_msgTypes[65]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3962,7 +4149,7 @@ func (x *RecipesSyncRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecipesSyncRequest.ProtoReflect.Descriptor instead.
 func (*RecipesSyncRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{62}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{65}
 }
 
 // The latest release's version, and whether it was downloaded (false
@@ -3977,7 +4164,7 @@ type RecipesSyncResponse struct {
 
 func (x *RecipesSyncResponse) Reset() {
 	*x = RecipesSyncResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[63]
+	mi := &file_devm_host_v1_host_proto_msgTypes[66]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3989,7 +4176,7 @@ func (x *RecipesSyncResponse) String() string {
 func (*RecipesSyncResponse) ProtoMessage() {}
 
 func (x *RecipesSyncResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[63]
+	mi := &file_devm_host_v1_host_proto_msgTypes[66]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4002,7 +4189,7 @@ func (x *RecipesSyncResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecipesSyncResponse.ProtoReflect.Descriptor instead.
 func (*RecipesSyncResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{63}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{66}
 }
 
 func (x *RecipesSyncResponse) GetVersion() string {
@@ -4027,7 +4214,7 @@ type RecipesStatusRequest struct {
 
 func (x *RecipesStatusRequest) Reset() {
 	*x = RecipesStatusRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[64]
+	mi := &file_devm_host_v1_host_proto_msgTypes[67]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4039,7 +4226,7 @@ func (x *RecipesStatusRequest) String() string {
 func (*RecipesStatusRequest) ProtoMessage() {}
 
 func (x *RecipesStatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[64]
+	mi := &file_devm_host_v1_host_proto_msgTypes[67]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4052,7 +4239,7 @@ func (x *RecipesStatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecipesStatusRequest.ProtoReflect.Descriptor instead.
 func (*RecipesStatusRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{64}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{67}
 }
 
 // Where the cache lives, whether it holds a recipes database, and that
@@ -4069,7 +4256,7 @@ type RecipesStatusResponse struct {
 
 func (x *RecipesStatusResponse) Reset() {
 	*x = RecipesStatusResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[65]
+	mi := &file_devm_host_v1_host_proto_msgTypes[68]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4081,7 +4268,7 @@ func (x *RecipesStatusResponse) String() string {
 func (*RecipesStatusResponse) ProtoMessage() {}
 
 func (x *RecipesStatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[65]
+	mi := &file_devm_host_v1_host_proto_msgTypes[68]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4094,7 +4281,7 @@ func (x *RecipesStatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecipesStatusResponse.ProtoReflect.Descriptor instead.
 func (*RecipesStatusResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{65}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{68}
 }
 
 func (x *RecipesStatusResponse) GetCacheDir() string {
@@ -4136,7 +4323,7 @@ type ValidateProjectRequest struct {
 
 func (x *ValidateProjectRequest) Reset() {
 	*x = ValidateProjectRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[66]
+	mi := &file_devm_host_v1_host_proto_msgTypes[69]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4148,7 +4335,7 @@ func (x *ValidateProjectRequest) String() string {
 func (*ValidateProjectRequest) ProtoMessage() {}
 
 func (x *ValidateProjectRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[66]
+	mi := &file_devm_host_v1_host_proto_msgTypes[69]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4161,7 +4348,7 @@ func (x *ValidateProjectRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ValidateProjectRequest.ProtoReflect.Descriptor instead.
 func (*ValidateProjectRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{66}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{69}
 }
 
 func (x *ValidateProjectRequest) GetMacCwd() string {
@@ -4183,7 +4370,7 @@ type ValidateProjectResponse struct {
 
 func (x *ValidateProjectResponse) Reset() {
 	*x = ValidateProjectResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[67]
+	mi := &file_devm_host_v1_host_proto_msgTypes[70]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4195,7 +4382,7 @@ func (x *ValidateProjectResponse) String() string {
 func (*ValidateProjectResponse) ProtoMessage() {}
 
 func (x *ValidateProjectResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[67]
+	mi := &file_devm_host_v1_host_proto_msgTypes[70]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4208,7 +4395,7 @@ func (x *ValidateProjectResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ValidateProjectResponse.ProtoReflect.Descriptor instead.
 func (*ValidateProjectResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{67}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{70}
 }
 
 func (x *ValidateProjectResponse) GetErrors() []string {
@@ -4238,7 +4425,7 @@ type RunFunctionRequest struct {
 
 func (x *RunFunctionRequest) Reset() {
 	*x = RunFunctionRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[68]
+	mi := &file_devm_host_v1_host_proto_msgTypes[71]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4250,7 +4437,7 @@ func (x *RunFunctionRequest) String() string {
 func (*RunFunctionRequest) ProtoMessage() {}
 
 func (x *RunFunctionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[68]
+	mi := &file_devm_host_v1_host_proto_msgTypes[71]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4263,7 +4450,7 @@ func (x *RunFunctionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RunFunctionRequest.ProtoReflect.Descriptor instead.
 func (*RunFunctionRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{68}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{71}
 }
 
 func (x *RunFunctionRequest) GetProject() string {
@@ -4300,7 +4487,7 @@ type RunFunctionResponse struct {
 
 func (x *RunFunctionResponse) Reset() {
 	*x = RunFunctionResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[69]
+	mi := &file_devm_host_v1_host_proto_msgTypes[72]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4312,7 +4499,7 @@ func (x *RunFunctionResponse) String() string {
 func (*RunFunctionResponse) ProtoMessage() {}
 
 func (x *RunFunctionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[69]
+	mi := &file_devm_host_v1_host_proto_msgTypes[72]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4325,7 +4512,7 @@ func (x *RunFunctionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RunFunctionResponse.ProtoReflect.Descriptor instead.
 func (*RunFunctionResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{69}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{72}
 }
 
 func (x *RunFunctionResponse) GetScript() []byte {
@@ -4353,7 +4540,7 @@ type ApprovedFile struct {
 
 func (x *ApprovedFile) Reset() {
 	*x = ApprovedFile{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[70]
+	mi := &file_devm_host_v1_host_proto_msgTypes[73]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4365,7 +4552,7 @@ func (x *ApprovedFile) String() string {
 func (*ApprovedFile) ProtoMessage() {}
 
 func (x *ApprovedFile) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[70]
+	mi := &file_devm_host_v1_host_proto_msgTypes[73]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4378,7 +4565,7 @@ func (x *ApprovedFile) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApprovedFile.ProtoReflect.Descriptor instead.
 func (*ApprovedFile) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{70}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{73}
 }
 
 func (x *ApprovedFile) GetName() string {
@@ -4409,7 +4596,7 @@ type RunFunctionEvent struct {
 
 func (x *RunFunctionEvent) Reset() {
 	*x = RunFunctionEvent{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[71]
+	mi := &file_devm_host_v1_host_proto_msgTypes[74]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4421,7 +4608,7 @@ func (x *RunFunctionEvent) String() string {
 func (*RunFunctionEvent) ProtoMessage() {}
 
 func (x *RunFunctionEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[71]
+	mi := &file_devm_host_v1_host_proto_msgTypes[74]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4434,7 +4621,7 @@ func (x *RunFunctionEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RunFunctionEvent.ProtoReflect.Descriptor instead.
 func (*RunFunctionEvent) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{71}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{74}
 }
 
 func (x *RunFunctionEvent) GetEvent() isRunFunctionEvent_Event {
@@ -4503,7 +4690,7 @@ type PassthroughOpenRequest struct {
 
 func (x *PassthroughOpenRequest) Reset() {
 	*x = PassthroughOpenRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[72]
+	mi := &file_devm_host_v1_host_proto_msgTypes[75]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4515,7 +4702,7 @@ func (x *PassthroughOpenRequest) String() string {
 func (*PassthroughOpenRequest) ProtoMessage() {}
 
 func (x *PassthroughOpenRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[72]
+	mi := &file_devm_host_v1_host_proto_msgTypes[75]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4528,7 +4715,7 @@ func (x *PassthroughOpenRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PassthroughOpenRequest.ProtoReflect.Descriptor instead.
 func (*PassthroughOpenRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{72}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{75}
 }
 
 func (x *PassthroughOpenRequest) GetProject() string {
@@ -4555,7 +4742,7 @@ type PassthroughOpenResponse struct {
 
 func (x *PassthroughOpenResponse) Reset() {
 	*x = PassthroughOpenResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[73]
+	mi := &file_devm_host_v1_host_proto_msgTypes[76]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4567,7 +4754,7 @@ func (x *PassthroughOpenResponse) String() string {
 func (*PassthroughOpenResponse) ProtoMessage() {}
 
 func (x *PassthroughOpenResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[73]
+	mi := &file_devm_host_v1_host_proto_msgTypes[76]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4580,7 +4767,7 @@ func (x *PassthroughOpenResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PassthroughOpenResponse.ProtoReflect.Descriptor instead.
 func (*PassthroughOpenResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{73}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{76}
 }
 
 func (x *PassthroughOpenResponse) GetWasOpen() bool {
@@ -4606,7 +4793,7 @@ type PassthroughPendingRequest struct {
 
 func (x *PassthroughPendingRequest) Reset() {
 	*x = PassthroughPendingRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[74]
+	mi := &file_devm_host_v1_host_proto_msgTypes[77]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4618,7 +4805,7 @@ func (x *PassthroughPendingRequest) String() string {
 func (*PassthroughPendingRequest) ProtoMessage() {}
 
 func (x *PassthroughPendingRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[74]
+	mi := &file_devm_host_v1_host_proto_msgTypes[77]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4631,7 +4818,7 @@ func (x *PassthroughPendingRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PassthroughPendingRequest.ProtoReflect.Descriptor instead.
 func (*PassthroughPendingRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{74}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{77}
 }
 
 func (x *PassthroughPendingRequest) GetProject() string {
@@ -4657,7 +4844,7 @@ type PassthroughPendingResponse struct {
 
 func (x *PassthroughPendingResponse) Reset() {
 	*x = PassthroughPendingResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[75]
+	mi := &file_devm_host_v1_host_proto_msgTypes[78]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4669,7 +4856,7 @@ func (x *PassthroughPendingResponse) String() string {
 func (*PassthroughPendingResponse) ProtoMessage() {}
 
 func (x *PassthroughPendingResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[75]
+	mi := &file_devm_host_v1_host_proto_msgTypes[78]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4682,7 +4869,7 @@ func (x *PassthroughPendingResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PassthroughPendingResponse.ProtoReflect.Descriptor instead.
 func (*PassthroughPendingResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{75}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{78}
 }
 
 func (x *PassthroughPendingResponse) GetRequestId() string {
@@ -4737,7 +4924,7 @@ type PassthroughApproveRequest struct {
 
 func (x *PassthroughApproveRequest) Reset() {
 	*x = PassthroughApproveRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[76]
+	mi := &file_devm_host_v1_host_proto_msgTypes[79]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4749,7 +4936,7 @@ func (x *PassthroughApproveRequest) String() string {
 func (*PassthroughApproveRequest) ProtoMessage() {}
 
 func (x *PassthroughApproveRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[76]
+	mi := &file_devm_host_v1_host_proto_msgTypes[79]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4762,7 +4949,7 @@ func (x *PassthroughApproveRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PassthroughApproveRequest.ProtoReflect.Descriptor instead.
 func (*PassthroughApproveRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{76}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{79}
 }
 
 func (x *PassthroughApproveRequest) GetProject() string {
@@ -4790,7 +4977,7 @@ type PassthroughApproveResponse struct {
 
 func (x *PassthroughApproveResponse) Reset() {
 	*x = PassthroughApproveResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[77]
+	mi := &file_devm_host_v1_host_proto_msgTypes[80]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4802,7 +4989,7 @@ func (x *PassthroughApproveResponse) String() string {
 func (*PassthroughApproveResponse) ProtoMessage() {}
 
 func (x *PassthroughApproveResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[77]
+	mi := &file_devm_host_v1_host_proto_msgTypes[80]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4815,7 +5002,7 @@ func (x *PassthroughApproveResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PassthroughApproveResponse.ProtoReflect.Descriptor instead.
 func (*PassthroughApproveResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{77}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{80}
 }
 
 func (x *PassthroughApproveResponse) GetWasOpen() bool {
@@ -4848,7 +5035,7 @@ type PassthroughDenyRequest struct {
 
 func (x *PassthroughDenyRequest) Reset() {
 	*x = PassthroughDenyRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[78]
+	mi := &file_devm_host_v1_host_proto_msgTypes[81]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4860,7 +5047,7 @@ func (x *PassthroughDenyRequest) String() string {
 func (*PassthroughDenyRequest) ProtoMessage() {}
 
 func (x *PassthroughDenyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[78]
+	mi := &file_devm_host_v1_host_proto_msgTypes[81]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4873,7 +5060,7 @@ func (x *PassthroughDenyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PassthroughDenyRequest.ProtoReflect.Descriptor instead.
 func (*PassthroughDenyRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{78}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{81}
 }
 
 func (x *PassthroughDenyRequest) GetProject() string {
@@ -4892,7 +5079,7 @@ type PassthroughDenyResponse struct {
 
 func (x *PassthroughDenyResponse) Reset() {
 	*x = PassthroughDenyResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[79]
+	mi := &file_devm_host_v1_host_proto_msgTypes[82]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4904,7 +5091,7 @@ func (x *PassthroughDenyResponse) String() string {
 func (*PassthroughDenyResponse) ProtoMessage() {}
 
 func (x *PassthroughDenyResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[79]
+	mi := &file_devm_host_v1_host_proto_msgTypes[82]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4917,7 +5104,7 @@ func (x *PassthroughDenyResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PassthroughDenyResponse.ProtoReflect.Descriptor instead.
 func (*PassthroughDenyResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{79}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{82}
 }
 
 func (x *PassthroughDenyResponse) GetReason() string {
@@ -4936,7 +5123,7 @@ type PassthroughCloseRequest struct {
 
 func (x *PassthroughCloseRequest) Reset() {
 	*x = PassthroughCloseRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[80]
+	mi := &file_devm_host_v1_host_proto_msgTypes[83]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4948,7 +5135,7 @@ func (x *PassthroughCloseRequest) String() string {
 func (*PassthroughCloseRequest) ProtoMessage() {}
 
 func (x *PassthroughCloseRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[80]
+	mi := &file_devm_host_v1_host_proto_msgTypes[83]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4961,7 +5148,7 @@ func (x *PassthroughCloseRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PassthroughCloseRequest.ProtoReflect.Descriptor instead.
 func (*PassthroughCloseRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{80}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{83}
 }
 
 func (x *PassthroughCloseRequest) GetProject() string {
@@ -4980,7 +5167,7 @@ type PassthroughCloseResponse struct {
 
 func (x *PassthroughCloseResponse) Reset() {
 	*x = PassthroughCloseResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[81]
+	mi := &file_devm_host_v1_host_proto_msgTypes[84]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4992,7 +5179,7 @@ func (x *PassthroughCloseResponse) String() string {
 func (*PassthroughCloseResponse) ProtoMessage() {}
 
 func (x *PassthroughCloseResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[81]
+	mi := &file_devm_host_v1_host_proto_msgTypes[84]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5005,7 +5192,7 @@ func (x *PassthroughCloseResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PassthroughCloseResponse.ProtoReflect.Descriptor instead.
 func (*PassthroughCloseResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{81}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{84}
 }
 
 func (x *PassthroughCloseResponse) GetWasOpen() bool {
@@ -5024,7 +5211,7 @@ type EgressStatusRequest struct {
 
 func (x *EgressStatusRequest) Reset() {
 	*x = EgressStatusRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[82]
+	mi := &file_devm_host_v1_host_proto_msgTypes[85]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5036,7 +5223,7 @@ func (x *EgressStatusRequest) String() string {
 func (*EgressStatusRequest) ProtoMessage() {}
 
 func (x *EgressStatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[82]
+	mi := &file_devm_host_v1_host_proto_msgTypes[85]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5049,7 +5236,7 @@ func (x *EgressStatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EgressStatusRequest.ProtoReflect.Descriptor instead.
 func (*EgressStatusRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{82}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{85}
 }
 
 func (x *EgressStatusRequest) GetProject() string {
@@ -5069,7 +5256,7 @@ type EgressStatusResponse struct {
 
 func (x *EgressStatusResponse) Reset() {
 	*x = EgressStatusResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[83]
+	mi := &file_devm_host_v1_host_proto_msgTypes[86]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5081,7 +5268,7 @@ func (x *EgressStatusResponse) String() string {
 func (*EgressStatusResponse) ProtoMessage() {}
 
 func (x *EgressStatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[83]
+	mi := &file_devm_host_v1_host_proto_msgTypes[86]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5094,7 +5281,7 @@ func (x *EgressStatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EgressStatusResponse.ProtoReflect.Descriptor instead.
 func (*EgressStatusResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{83}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{86}
 }
 
 func (x *EgressStatusResponse) GetPolicy() string {
@@ -5120,7 +5307,7 @@ type DenialsRequest struct {
 
 func (x *DenialsRequest) Reset() {
 	*x = DenialsRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[84]
+	mi := &file_devm_host_v1_host_proto_msgTypes[87]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5132,7 +5319,7 @@ func (x *DenialsRequest) String() string {
 func (*DenialsRequest) ProtoMessage() {}
 
 func (x *DenialsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[84]
+	mi := &file_devm_host_v1_host_proto_msgTypes[87]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5145,7 +5332,7 @@ func (x *DenialsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DenialsRequest.ProtoReflect.Descriptor instead.
 func (*DenialsRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{84}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{87}
 }
 
 func (x *DenialsRequest) GetProject() string {
@@ -5164,7 +5351,7 @@ type DenialsResponse struct {
 
 func (x *DenialsResponse) Reset() {
 	*x = DenialsResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[85]
+	mi := &file_devm_host_v1_host_proto_msgTypes[88]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5176,7 +5363,7 @@ func (x *DenialsResponse) String() string {
 func (*DenialsResponse) ProtoMessage() {}
 
 func (x *DenialsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[85]
+	mi := &file_devm_host_v1_host_proto_msgTypes[88]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5189,7 +5376,7 @@ func (x *DenialsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DenialsResponse.ProtoReflect.Descriptor instead.
 func (*DenialsResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{85}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{88}
 }
 
 func (x *DenialsResponse) GetDenials() []*Denial {
@@ -5216,7 +5403,7 @@ type Denial struct {
 
 func (x *Denial) Reset() {
 	*x = Denial{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[86]
+	mi := &file_devm_host_v1_host_proto_msgTypes[89]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5228,7 +5415,7 @@ func (x *Denial) String() string {
 func (*Denial) ProtoMessage() {}
 
 func (x *Denial) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[86]
+	mi := &file_devm_host_v1_host_proto_msgTypes[89]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5241,7 +5428,7 @@ func (x *Denial) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Denial.ProtoReflect.Descriptor instead.
 func (*Denial) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{86}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{89}
 }
 
 func (x *Denial) GetHost() string {
@@ -5296,7 +5483,7 @@ type ApproveReviewRequest struct {
 
 func (x *ApproveReviewRequest) Reset() {
 	*x = ApproveReviewRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[87]
+	mi := &file_devm_host_v1_host_proto_msgTypes[90]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5308,7 +5495,7 @@ func (x *ApproveReviewRequest) String() string {
 func (*ApproveReviewRequest) ProtoMessage() {}
 
 func (x *ApproveReviewRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[87]
+	mi := &file_devm_host_v1_host_proto_msgTypes[90]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5321,7 +5508,7 @@ func (x *ApproveReviewRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApproveReviewRequest.ProtoReflect.Descriptor instead.
 func (*ApproveReviewRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{87}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{90}
 }
 
 func (x *ApproveReviewRequest) GetProject() string {
@@ -5385,7 +5572,7 @@ type ApproveReviewResponse struct {
 
 func (x *ApproveReviewResponse) Reset() {
 	*x = ApproveReviewResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[88]
+	mi := &file_devm_host_v1_host_proto_msgTypes[91]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5397,7 +5584,7 @@ func (x *ApproveReviewResponse) String() string {
 func (*ApproveReviewResponse) ProtoMessage() {}
 
 func (x *ApproveReviewResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[88]
+	mi := &file_devm_host_v1_host_proto_msgTypes[91]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5410,7 +5597,7 @@ func (x *ApproveReviewResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApproveReviewResponse.ProtoReflect.Descriptor instead.
 func (*ApproveReviewResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{88}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{91}
 }
 
 func (x *ApproveReviewResponse) GetProject() string {
@@ -5567,7 +5754,7 @@ type DiffSection struct {
 
 func (x *DiffSection) Reset() {
 	*x = DiffSection{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[89]
+	mi := &file_devm_host_v1_host_proto_msgTypes[92]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5579,7 +5766,7 @@ func (x *DiffSection) String() string {
 func (*DiffSection) ProtoMessage() {}
 
 func (x *DiffSection) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[89]
+	mi := &file_devm_host_v1_host_proto_msgTypes[92]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5592,7 +5779,7 @@ func (x *DiffSection) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DiffSection.ProtoReflect.Descriptor instead.
 func (*DiffSection) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{89}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{92}
 }
 
 func (x *DiffSection) GetTitle() string {
@@ -5629,7 +5816,7 @@ type DiffLine struct {
 
 func (x *DiffLine) Reset() {
 	*x = DiffLine{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[90]
+	mi := &file_devm_host_v1_host_proto_msgTypes[93]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5641,7 +5828,7 @@ func (x *DiffLine) String() string {
 func (*DiffLine) ProtoMessage() {}
 
 func (x *DiffLine) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[90]
+	mi := &file_devm_host_v1_host_proto_msgTypes[93]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5654,7 +5841,7 @@ func (x *DiffLine) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DiffLine.ProtoReflect.Descriptor instead.
 func (*DiffLine) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{90}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{93}
 }
 
 func (x *DiffLine) GetKind() string {
@@ -5679,7 +5866,6 @@ type ProposalMetadata struct {
 	Branch        *string                `protobuf:"bytes,2,opt,name=branch,proto3,oneof" json:"branch,omitempty"`
 	Reason        *string                `protobuf:"bytes,3,opt,name=reason,proto3,oneof" json:"reason,omitempty"`
 	Timestamp     *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=timestamp,proto3" json:"timestamp,omitempty"` // when the daemon recorded it
-	Source        string                 `protobuf:"bytes,5,opt,name=source,proto3" json:"source,omitempty"`
 	Kinds         []string               `protobuf:"bytes,6,rep,name=kinds,proto3" json:"kinds,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -5687,7 +5873,7 @@ type ProposalMetadata struct {
 
 func (x *ProposalMetadata) Reset() {
 	*x = ProposalMetadata{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[91]
+	mi := &file_devm_host_v1_host_proto_msgTypes[94]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5699,7 +5885,7 @@ func (x *ProposalMetadata) String() string {
 func (*ProposalMetadata) ProtoMessage() {}
 
 func (x *ProposalMetadata) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[91]
+	mi := &file_devm_host_v1_host_proto_msgTypes[94]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5712,7 +5898,7 @@ func (x *ProposalMetadata) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProposalMetadata.ProtoReflect.Descriptor instead.
 func (*ProposalMetadata) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{91}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{94}
 }
 
 func (x *ProposalMetadata) GetCwd() string {
@@ -5743,13 +5929,6 @@ func (x *ProposalMetadata) GetTimestamp() *timestamppb.Timestamp {
 	return nil
 }
 
-func (x *ProposalMetadata) GetSource() string {
-	if x != nil {
-		return x.Source
-	}
-	return ""
-}
-
 func (x *ProposalMetadata) GetKinds() []string {
 	if x != nil {
 		return x.Kinds
@@ -5769,7 +5948,7 @@ type PendingChanges struct {
 
 func (x *PendingChanges) Reset() {
 	*x = PendingChanges{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[92]
+	mi := &file_devm_host_v1_host_proto_msgTypes[95]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5781,7 +5960,7 @@ func (x *PendingChanges) String() string {
 func (*PendingChanges) ProtoMessage() {}
 
 func (x *PendingChanges) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[92]
+	mi := &file_devm_host_v1_host_proto_msgTypes[95]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5794,7 +5973,7 @@ func (x *PendingChanges) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PendingChanges.ProtoReflect.Descriptor instead.
 func (*PendingChanges) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{92}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{95}
 }
 
 func (x *PendingChanges) GetLive() int32 {
@@ -5828,7 +6007,7 @@ type ApproveRequest struct {
 
 func (x *ApproveRequest) Reset() {
 	*x = ApproveRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[93]
+	mi := &file_devm_host_v1_host_proto_msgTypes[96]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5840,7 +6019,7 @@ func (x *ApproveRequest) String() string {
 func (*ApproveRequest) ProtoMessage() {}
 
 func (x *ApproveRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[93]
+	mi := &file_devm_host_v1_host_proto_msgTypes[96]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5853,7 +6032,7 @@ func (x *ApproveRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApproveRequest.ProtoReflect.Descriptor instead.
 func (*ApproveRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{93}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{96}
 }
 
 func (x *ApproveRequest) GetProject() string {
@@ -5916,7 +6095,7 @@ type ApproveResponse struct {
 
 func (x *ApproveResponse) Reset() {
 	*x = ApproveResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[94]
+	mi := &file_devm_host_v1_host_proto_msgTypes[97]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5928,7 +6107,7 @@ func (x *ApproveResponse) String() string {
 func (*ApproveResponse) ProtoMessage() {}
 
 func (x *ApproveResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[94]
+	mi := &file_devm_host_v1_host_proto_msgTypes[97]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5941,7 +6120,7 @@ func (x *ApproveResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApproveResponse.ProtoReflect.Descriptor instead.
 func (*ApproveResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{94}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{97}
 }
 
 func (x *ApproveResponse) GetApprovedConfigError() string {
@@ -5963,7 +6142,7 @@ type ProposeRequest struct {
 
 func (x *ProposeRequest) Reset() {
 	*x = ProposeRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[95]
+	mi := &file_devm_host_v1_host_proto_msgTypes[98]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5975,7 +6154,7 @@ func (x *ProposeRequest) String() string {
 func (*ProposeRequest) ProtoMessage() {}
 
 func (x *ProposeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[95]
+	mi := &file_devm_host_v1_host_proto_msgTypes[98]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5988,7 +6167,7 @@ func (x *ProposeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProposeRequest.ProtoReflect.Descriptor instead.
 func (*ProposeRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{95}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{98}
 }
 
 func (x *ProposeRequest) GetProject() string {
@@ -6030,7 +6209,7 @@ type ProposeResponse struct {
 
 func (x *ProposeResponse) Reset() {
 	*x = ProposeResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[96]
+	mi := &file_devm_host_v1_host_proto_msgTypes[99]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6042,7 +6221,7 @@ func (x *ProposeResponse) String() string {
 func (*ProposeResponse) ProtoMessage() {}
 
 func (x *ProposeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[96]
+	mi := &file_devm_host_v1_host_proto_msgTypes[99]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6055,7 +6234,7 @@ func (x *ProposeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProposeResponse.ProtoReflect.Descriptor instead.
 func (*ProposeResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{96}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{99}
 }
 
 func (x *ProposeResponse) GetMessage() string {
@@ -6074,7 +6253,7 @@ type VMStatusRequest struct {
 
 func (x *VMStatusRequest) Reset() {
 	*x = VMStatusRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[97]
+	mi := &file_devm_host_v1_host_proto_msgTypes[100]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6086,7 +6265,7 @@ func (x *VMStatusRequest) String() string {
 func (*VMStatusRequest) ProtoMessage() {}
 
 func (x *VMStatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[97]
+	mi := &file_devm_host_v1_host_proto_msgTypes[100]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6099,7 +6278,7 @@ func (x *VMStatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VMStatusRequest.ProtoReflect.Descriptor instead.
 func (*VMStatusRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{97}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{100}
 }
 
 func (x *VMStatusRequest) GetProject() string {
@@ -6125,7 +6304,7 @@ type VMStatusResponse struct {
 
 func (x *VMStatusResponse) Reset() {
 	*x = VMStatusResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[98]
+	mi := &file_devm_host_v1_host_proto_msgTypes[101]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6137,7 +6316,7 @@ func (x *VMStatusResponse) String() string {
 func (*VMStatusResponse) ProtoMessage() {}
 
 func (x *VMStatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[98]
+	mi := &file_devm_host_v1_host_proto_msgTypes[101]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6150,7 +6329,7 @@ func (x *VMStatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VMStatusResponse.ProtoReflect.Descriptor instead.
 func (*VMStatusResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{98}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{101}
 }
 
 func (x *VMStatusResponse) GetPresent() bool {
@@ -6204,7 +6383,7 @@ type SetSSHAuthSockRequest struct {
 
 func (x *SetSSHAuthSockRequest) Reset() {
 	*x = SetSSHAuthSockRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[99]
+	mi := &file_devm_host_v1_host_proto_msgTypes[102]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6216,7 +6395,7 @@ func (x *SetSSHAuthSockRequest) String() string {
 func (*SetSSHAuthSockRequest) ProtoMessage() {}
 
 func (x *SetSSHAuthSockRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[99]
+	mi := &file_devm_host_v1_host_proto_msgTypes[102]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6229,7 +6408,7 @@ func (x *SetSSHAuthSockRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetSSHAuthSockRequest.ProtoReflect.Descriptor instead.
 func (*SetSSHAuthSockRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{99}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{102}
 }
 
 func (x *SetSSHAuthSockRequest) GetPath() string {
@@ -6247,7 +6426,7 @@ type SetSSHAuthSockResponse struct {
 
 func (x *SetSSHAuthSockResponse) Reset() {
 	*x = SetSSHAuthSockResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[100]
+	mi := &file_devm_host_v1_host_proto_msgTypes[103]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6259,7 +6438,7 @@ func (x *SetSSHAuthSockResponse) String() string {
 func (*SetSSHAuthSockResponse) ProtoMessage() {}
 
 func (x *SetSSHAuthSockResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[100]
+	mi := &file_devm_host_v1_host_proto_msgTypes[103]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6272,7 +6451,7 @@ func (x *SetSSHAuthSockResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetSSHAuthSockResponse.ProtoReflect.Descriptor instead.
 func (*SetSSHAuthSockResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{100}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{103}
 }
 
 type SnapshotCreateRequest struct {
@@ -6286,7 +6465,7 @@ type SnapshotCreateRequest struct {
 
 func (x *SnapshotCreateRequest) Reset() {
 	*x = SnapshotCreateRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[101]
+	mi := &file_devm_host_v1_host_proto_msgTypes[104]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6298,7 +6477,7 @@ func (x *SnapshotCreateRequest) String() string {
 func (*SnapshotCreateRequest) ProtoMessage() {}
 
 func (x *SnapshotCreateRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[101]
+	mi := &file_devm_host_v1_host_proto_msgTypes[104]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6311,7 +6490,7 @@ func (x *SnapshotCreateRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotCreateRequest.ProtoReflect.Descriptor instead.
 func (*SnapshotCreateRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{101}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{104}
 }
 
 func (x *SnapshotCreateRequest) GetProject() string {
@@ -6344,7 +6523,7 @@ type SnapshotCreateResponse struct {
 
 func (x *SnapshotCreateResponse) Reset() {
 	*x = SnapshotCreateResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[102]
+	mi := &file_devm_host_v1_host_proto_msgTypes[105]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6356,7 +6535,7 @@ func (x *SnapshotCreateResponse) String() string {
 func (*SnapshotCreateResponse) ProtoMessage() {}
 
 func (x *SnapshotCreateResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[102]
+	mi := &file_devm_host_v1_host_proto_msgTypes[105]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6369,7 +6548,7 @@ func (x *SnapshotCreateResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotCreateResponse.ProtoReflect.Descriptor instead.
 func (*SnapshotCreateResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{102}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{105}
 }
 
 func (x *SnapshotCreateResponse) GetMeta() *SnapshotMeta {
@@ -6391,7 +6570,7 @@ type SnapshotRestoreRequest struct {
 
 func (x *SnapshotRestoreRequest) Reset() {
 	*x = SnapshotRestoreRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[103]
+	mi := &file_devm_host_v1_host_proto_msgTypes[106]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6403,7 +6582,7 @@ func (x *SnapshotRestoreRequest) String() string {
 func (*SnapshotRestoreRequest) ProtoMessage() {}
 
 func (x *SnapshotRestoreRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[103]
+	mi := &file_devm_host_v1_host_proto_msgTypes[106]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6416,7 +6595,7 @@ func (x *SnapshotRestoreRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotRestoreRequest.ProtoReflect.Descriptor instead.
 func (*SnapshotRestoreRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{103}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{106}
 }
 
 func (x *SnapshotRestoreRequest) GetProject() string {
@@ -6456,7 +6635,7 @@ type SnapshotRestoreResponse struct {
 
 func (x *SnapshotRestoreResponse) Reset() {
 	*x = SnapshotRestoreResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[104]
+	mi := &file_devm_host_v1_host_proto_msgTypes[107]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6468,7 +6647,7 @@ func (x *SnapshotRestoreResponse) String() string {
 func (*SnapshotRestoreResponse) ProtoMessage() {}
 
 func (x *SnapshotRestoreResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[104]
+	mi := &file_devm_host_v1_host_proto_msgTypes[107]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6481,7 +6660,7 @@ func (x *SnapshotRestoreResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotRestoreResponse.ProtoReflect.Descriptor instead.
 func (*SnapshotRestoreResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{104}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{107}
 }
 
 func (x *SnapshotRestoreResponse) GetRestored() bool {
@@ -6503,7 +6682,7 @@ type SnapshotListRequest struct {
 
 func (x *SnapshotListRequest) Reset() {
 	*x = SnapshotListRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[105]
+	mi := &file_devm_host_v1_host_proto_msgTypes[108]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6515,7 +6694,7 @@ func (x *SnapshotListRequest) String() string {
 func (*SnapshotListRequest) ProtoMessage() {}
 
 func (x *SnapshotListRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[105]
+	mi := &file_devm_host_v1_host_proto_msgTypes[108]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6528,7 +6707,7 @@ func (x *SnapshotListRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotListRequest.ProtoReflect.Descriptor instead.
 func (*SnapshotListRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{105}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{108}
 }
 
 func (x *SnapshotListRequest) GetProject() string {
@@ -6554,7 +6733,7 @@ type SnapshotListResponse struct {
 
 func (x *SnapshotListResponse) Reset() {
 	*x = SnapshotListResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[106]
+	mi := &file_devm_host_v1_host_proto_msgTypes[109]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6566,7 +6745,7 @@ func (x *SnapshotListResponse) String() string {
 func (*SnapshotListResponse) ProtoMessage() {}
 
 func (x *SnapshotListResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[106]
+	mi := &file_devm_host_v1_host_proto_msgTypes[109]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6579,7 +6758,7 @@ func (x *SnapshotListResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotListResponse.ProtoReflect.Descriptor instead.
 func (*SnapshotListResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{106}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{109}
 }
 
 func (x *SnapshotListResponse) GetMetas() []*SnapshotMeta {
@@ -6600,7 +6779,7 @@ type SnapshotPruneRequest struct {
 
 func (x *SnapshotPruneRequest) Reset() {
 	*x = SnapshotPruneRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[107]
+	mi := &file_devm_host_v1_host_proto_msgTypes[110]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6612,7 +6791,7 @@ func (x *SnapshotPruneRequest) String() string {
 func (*SnapshotPruneRequest) ProtoMessage() {}
 
 func (x *SnapshotPruneRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[107]
+	mi := &file_devm_host_v1_host_proto_msgTypes[110]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6625,7 +6804,7 @@ func (x *SnapshotPruneRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotPruneRequest.ProtoReflect.Descriptor instead.
 func (*SnapshotPruneRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{107}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{110}
 }
 
 func (x *SnapshotPruneRequest) GetProject() string {
@@ -6658,7 +6837,7 @@ type SnapshotPruneResponse struct {
 
 func (x *SnapshotPruneResponse) Reset() {
 	*x = SnapshotPruneResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[108]
+	mi := &file_devm_host_v1_host_proto_msgTypes[111]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6670,7 +6849,7 @@ func (x *SnapshotPruneResponse) String() string {
 func (*SnapshotPruneResponse) ProtoMessage() {}
 
 func (x *SnapshotPruneResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[108]
+	mi := &file_devm_host_v1_host_proto_msgTypes[111]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6683,7 +6862,7 @@ func (x *SnapshotPruneResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotPruneResponse.ProtoReflect.Descriptor instead.
 func (*SnapshotPruneResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{108}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{111}
 }
 
 func (x *SnapshotPruneResponse) GetRemoved() []string {
@@ -6704,7 +6883,7 @@ type SnapshotShowRequest struct {
 
 func (x *SnapshotShowRequest) Reset() {
 	*x = SnapshotShowRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[109]
+	mi := &file_devm_host_v1_host_proto_msgTypes[112]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6716,7 +6895,7 @@ func (x *SnapshotShowRequest) String() string {
 func (*SnapshotShowRequest) ProtoMessage() {}
 
 func (x *SnapshotShowRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[109]
+	mi := &file_devm_host_v1_host_proto_msgTypes[112]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6729,7 +6908,7 @@ func (x *SnapshotShowRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotShowRequest.ProtoReflect.Descriptor instead.
 func (*SnapshotShowRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{109}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{112}
 }
 
 func (x *SnapshotShowRequest) GetProject() string {
@@ -6762,7 +6941,7 @@ type SnapshotShowResponse struct {
 
 func (x *SnapshotShowResponse) Reset() {
 	*x = SnapshotShowResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[110]
+	mi := &file_devm_host_v1_host_proto_msgTypes[113]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6774,7 +6953,7 @@ func (x *SnapshotShowResponse) String() string {
 func (*SnapshotShowResponse) ProtoMessage() {}
 
 func (x *SnapshotShowResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[110]
+	mi := &file_devm_host_v1_host_proto_msgTypes[113]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6787,7 +6966,7 @@ func (x *SnapshotShowResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotShowResponse.ProtoReflect.Descriptor instead.
 func (*SnapshotShowResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{110}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{113}
 }
 
 func (x *SnapshotShowResponse) GetMeta() *SnapshotMeta {
@@ -6807,7 +6986,7 @@ type SnapshotClearRequest struct {
 
 func (x *SnapshotClearRequest) Reset() {
 	*x = SnapshotClearRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[111]
+	mi := &file_devm_host_v1_host_proto_msgTypes[114]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6819,7 +6998,7 @@ func (x *SnapshotClearRequest) String() string {
 func (*SnapshotClearRequest) ProtoMessage() {}
 
 func (x *SnapshotClearRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[111]
+	mi := &file_devm_host_v1_host_proto_msgTypes[114]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6832,7 +7011,7 @@ func (x *SnapshotClearRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotClearRequest.ProtoReflect.Descriptor instead.
 func (*SnapshotClearRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{111}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{114}
 }
 
 func (x *SnapshotClearRequest) GetProject() string {
@@ -6858,7 +7037,7 @@ type SnapshotClearResponse struct {
 
 func (x *SnapshotClearResponse) Reset() {
 	*x = SnapshotClearResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[112]
+	mi := &file_devm_host_v1_host_proto_msgTypes[115]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6870,7 +7049,7 @@ func (x *SnapshotClearResponse) String() string {
 func (*SnapshotClearResponse) ProtoMessage() {}
 
 func (x *SnapshotClearResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[112]
+	mi := &file_devm_host_v1_host_proto_msgTypes[115]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6883,7 +7062,7 @@ func (x *SnapshotClearResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotClearResponse.ProtoReflect.Descriptor instead.
 func (*SnapshotClearResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{112}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{115}
 }
 
 func (x *SnapshotClearResponse) GetRemoved() int32 {
@@ -6901,7 +7080,7 @@ type StatusAllRequest struct {
 
 func (x *StatusAllRequest) Reset() {
 	*x = StatusAllRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[113]
+	mi := &file_devm_host_v1_host_proto_msgTypes[116]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6913,7 +7092,7 @@ func (x *StatusAllRequest) String() string {
 func (*StatusAllRequest) ProtoMessage() {}
 
 func (x *StatusAllRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[113]
+	mi := &file_devm_host_v1_host_proto_msgTypes[116]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6926,7 +7105,7 @@ func (x *StatusAllRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatusAllRequest.ProtoReflect.Descriptor instead.
 func (*StatusAllRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{113}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{116}
 }
 
 type StatusAllResponse struct {
@@ -6938,7 +7117,7 @@ type StatusAllResponse struct {
 
 func (x *StatusAllResponse) Reset() {
 	*x = StatusAllResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[114]
+	mi := &file_devm_host_v1_host_proto_msgTypes[117]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6950,7 +7129,7 @@ func (x *StatusAllResponse) String() string {
 func (*StatusAllResponse) ProtoMessage() {}
 
 func (x *StatusAllResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[114]
+	mi := &file_devm_host_v1_host_proto_msgTypes[117]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6963,7 +7142,7 @@ func (x *StatusAllResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatusAllResponse.ProtoReflect.Descriptor instead.
 func (*StatusAllResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{114}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{117}
 }
 
 func (x *StatusAllResponse) GetProjects() []*ProjectSummary {
@@ -6981,7 +7160,6 @@ type ProjectSummary struct {
 	MacCwd              *string                `protobuf:"bytes,4,opt,name=mac_cwd,json=macCwd,proto3,oneof" json:"mac_cwd,omitempty"`
 	ApproveDiverged     *bool                  `protobuf:"varint,5,opt,name=approve_diverged,json=approveDiverged,proto3,oneof" json:"approve_diverged,omitempty"`         // unset: the approve gate is not tracked yet
 	ProxyListenerHealth bool                   `protobuf:"varint,6,opt,name=proxy_listener_health,json=proxyListenerHealth,proto3" json:"proxy_listener_health,omitempty"` // the host's probe reaches the project's devm serve through softnet
-	MutagenHealth       *MutagenStatus         `protobuf:"bytes,7,opt,name=mutagen_health,json=mutagenHealth,proto3,oneof" json:"mutagen_health,omitempty"`                // unset: no sync session observed
 	Orphaned            bool                   `protobuf:"varint,8,opt,name=orphaned,proto3" json:"orphaned,omitempty"`                                                    // a running devm VM the host has no baseline for
 	LastStart           *LastStart             `protobuf:"bytes,9,opt,name=last_start,json=lastStart,proto3,oneof" json:"last_start,omitempty"`                            // unset: none recorded, or unreadable
 	unknownFields       protoimpl.UnknownFields
@@ -6990,7 +7168,7 @@ type ProjectSummary struct {
 
 func (x *ProjectSummary) Reset() {
 	*x = ProjectSummary{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[115]
+	mi := &file_devm_host_v1_host_proto_msgTypes[118]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7002,7 +7180,7 @@ func (x *ProjectSummary) String() string {
 func (*ProjectSummary) ProtoMessage() {}
 
 func (x *ProjectSummary) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[115]
+	mi := &file_devm_host_v1_host_proto_msgTypes[118]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7015,7 +7193,7 @@ func (x *ProjectSummary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProjectSummary.ProtoReflect.Descriptor instead.
 func (*ProjectSummary) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{115}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{118}
 }
 
 func (x *ProjectSummary) GetName() string {
@@ -7060,13 +7238,6 @@ func (x *ProjectSummary) GetProxyListenerHealth() bool {
 	return false
 }
 
-func (x *ProjectSummary) GetMutagenHealth() *MutagenStatus {
-	if x != nil {
-		return x.MutagenHealth
-	}
-	return nil
-}
-
 func (x *ProjectSummary) GetOrphaned() bool {
 	if x != nil {
 		return x.Orphaned
@@ -7093,7 +7264,7 @@ type ProxyHealth struct {
 
 func (x *ProxyHealth) Reset() {
 	*x = ProxyHealth{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[116]
+	mi := &file_devm_host_v1_host_proto_msgTypes[119]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7105,7 +7276,7 @@ func (x *ProxyHealth) String() string {
 func (*ProxyHealth) ProtoMessage() {}
 
 func (x *ProxyHealth) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[116]
+	mi := &file_devm_host_v1_host_proto_msgTypes[119]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7118,7 +7289,7 @@ func (x *ProxyHealth) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProxyHealth.ProtoReflect.Descriptor instead.
 func (*ProxyHealth) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{116}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{119}
 }
 
 func (x *ProxyHealth) GetStatus() string {
@@ -7162,7 +7333,7 @@ type Rebind struct {
 
 func (x *Rebind) Reset() {
 	*x = Rebind{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[117]
+	mi := &file_devm_host_v1_host_proto_msgTypes[120]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7174,7 +7345,7 @@ func (x *Rebind) String() string {
 func (*Rebind) ProtoMessage() {}
 
 func (x *Rebind) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[117]
+	mi := &file_devm_host_v1_host_proto_msgTypes[120]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7187,7 +7358,7 @@ func (x *Rebind) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Rebind.ProtoReflect.Descriptor instead.
 func (*Rebind) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{117}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{120}
 }
 
 func (x *Rebind) GetState() string {
@@ -7225,7 +7396,7 @@ type PortClash struct {
 
 func (x *PortClash) Reset() {
 	*x = PortClash{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[118]
+	mi := &file_devm_host_v1_host_proto_msgTypes[121]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7237,7 +7408,7 @@ func (x *PortClash) String() string {
 func (*PortClash) ProtoMessage() {}
 
 func (x *PortClash) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[118]
+	mi := &file_devm_host_v1_host_proto_msgTypes[121]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7250,7 +7421,7 @@ func (x *PortClash) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PortClash.ProtoReflect.Descriptor instead.
 func (*PortClash) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{118}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{121}
 }
 
 func (x *PortClash) GetListener() string {
@@ -7281,126 +7452,6 @@ func (x *PortClash) GetSeenAt() *timestamppb.Timestamp {
 	return nil
 }
 
-type MutagenStatus struct {
-	state         protoimpl.MessageState           `protogen:"open.v1"`
-	State         string                           `protobuf:"bytes,1,opt,name=state,proto3" json:"state,omitempty"`                                                                                 // the worst session's: "ok", "degraded" or "dead"
-	Sessions      map[string]*MutagenSessionHealth `protobuf:"bytes,2,rep,name=sessions,proto3" json:"sessions,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // by entity label
-	Hint          *string                          `protobuf:"bytes,3,opt,name=hint,proto3,oneof" json:"hint,omitempty"`                                                                             // set when state is not "ok"
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *MutagenStatus) Reset() {
-	*x = MutagenStatus{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[119]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *MutagenStatus) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*MutagenStatus) ProtoMessage() {}
-
-func (x *MutagenStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[119]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use MutagenStatus.ProtoReflect.Descriptor instead.
-func (*MutagenStatus) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{119}
-}
-
-func (x *MutagenStatus) GetState() string {
-	if x != nil {
-		return x.State
-	}
-	return ""
-}
-
-func (x *MutagenStatus) GetSessions() map[string]*MutagenSessionHealth {
-	if x != nil {
-		return x.Sessions
-	}
-	return nil
-}
-
-func (x *MutagenStatus) GetHint() string {
-	if x != nil && x.Hint != nil {
-		return *x.Hint
-	}
-	return ""
-}
-
-type MutagenSessionHealth struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	State         string                 `protobuf:"bytes,1,opt,name=state,proto3" json:"state,omitempty"` // "ok", "degraded" or "dead"
-	Reason        *string                `protobuf:"bytes,2,opt,name=reason,proto3,oneof" json:"reason,omitempty"`
-	Conflicts     int32                  `protobuf:"varint,3,opt,name=conflicts,proto3" json:"conflicts,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *MutagenSessionHealth) Reset() {
-	*x = MutagenSessionHealth{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[120]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *MutagenSessionHealth) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*MutagenSessionHealth) ProtoMessage() {}
-
-func (x *MutagenSessionHealth) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[120]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use MutagenSessionHealth.ProtoReflect.Descriptor instead.
-func (*MutagenSessionHealth) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{120}
-}
-
-func (x *MutagenSessionHealth) GetState() string {
-	if x != nil {
-		return x.State
-	}
-	return ""
-}
-
-func (x *MutagenSessionHealth) GetReason() string {
-	if x != nil && x.Reason != nil {
-		return *x.Reason
-	}
-	return ""
-}
-
-func (x *MutagenSessionHealth) GetConflicts() int32 {
-	if x != nil {
-		return x.Conflicts
-	}
-	return 0
-}
-
 // LastStart is the project's most recent start; "running" while it is
 // in progress.
 type LastStart struct {
@@ -7416,7 +7467,7 @@ type LastStart struct {
 
 func (x *LastStart) Reset() {
 	*x = LastStart{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[121]
+	mi := &file_devm_host_v1_host_proto_msgTypes[122]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7428,7 +7479,7 @@ func (x *LastStart) String() string {
 func (*LastStart) ProtoMessage() {}
 
 func (x *LastStart) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[121]
+	mi := &file_devm_host_v1_host_proto_msgTypes[122]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7441,7 +7492,7 @@ func (x *LastStart) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LastStart.ProtoReflect.Descriptor instead.
 func (*LastStart) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{121}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{122}
 }
 
 func (x *LastStart) GetState() string {
@@ -7487,7 +7538,7 @@ type WatchRequest struct {
 
 func (x *WatchRequest) Reset() {
 	*x = WatchRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[122]
+	mi := &file_devm_host_v1_host_proto_msgTypes[123]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7499,7 +7550,7 @@ func (x *WatchRequest) String() string {
 func (*WatchRequest) ProtoMessage() {}
 
 func (x *WatchRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[122]
+	mi := &file_devm_host_v1_host_proto_msgTypes[123]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7512,7 +7563,7 @@ func (x *WatchRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WatchRequest.ProtoReflect.Descriptor instead.
 func (*WatchRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{122}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{123}
 }
 
 type WatchEvent struct {
@@ -7530,7 +7581,7 @@ type WatchEvent struct {
 
 func (x *WatchEvent) Reset() {
 	*x = WatchEvent{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[123]
+	mi := &file_devm_host_v1_host_proto_msgTypes[124]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7542,7 +7593,7 @@ func (x *WatchEvent) String() string {
 func (*WatchEvent) ProtoMessage() {}
 
 func (x *WatchEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[123]
+	mi := &file_devm_host_v1_host_proto_msgTypes[124]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7555,7 +7606,7 @@ func (x *WatchEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WatchEvent.ProtoReflect.Descriptor instead.
 func (*WatchEvent) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{123}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{124}
 }
 
 func (x *WatchEvent) GetEvent() isWatchEvent_Event {
@@ -7647,7 +7698,7 @@ type ProjectRecord struct {
 
 func (x *ProjectRecord) Reset() {
 	*x = ProjectRecord{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[124]
+	mi := &file_devm_host_v1_host_proto_msgTypes[125]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7659,7 +7710,7 @@ func (x *ProjectRecord) String() string {
 func (*ProjectRecord) ProtoMessage() {}
 
 func (x *ProjectRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[124]
+	mi := &file_devm_host_v1_host_proto_msgTypes[125]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7672,7 +7723,7 @@ func (x *ProjectRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProjectRecord.ProtoReflect.Descriptor instead.
 func (*ProjectRecord) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{124}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{125}
 }
 
 func (x *ProjectRecord) GetProject() string {
@@ -7728,7 +7779,7 @@ type ProjectGone struct {
 
 func (x *ProjectGone) Reset() {
 	*x = ProjectGone{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[125]
+	mi := &file_devm_host_v1_host_proto_msgTypes[126]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7740,7 +7791,7 @@ func (x *ProjectGone) String() string {
 func (*ProjectGone) ProtoMessage() {}
 
 func (x *ProjectGone) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[125]
+	mi := &file_devm_host_v1_host_proto_msgTypes[126]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7753,7 +7804,7 @@ func (x *ProjectGone) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProjectGone.ProtoReflect.Descriptor instead.
 func (*ProjectGone) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{125}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{126}
 }
 
 func (x *ProjectGone) GetProject() string {
@@ -7781,7 +7832,7 @@ type RouteSet struct {
 
 func (x *RouteSet) Reset() {
 	*x = RouteSet{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[126]
+	mi := &file_devm_host_v1_host_proto_msgTypes[127]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7793,7 +7844,7 @@ func (x *RouteSet) String() string {
 func (*RouteSet) ProtoMessage() {}
 
 func (x *RouteSet) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[126]
+	mi := &file_devm_host_v1_host_proto_msgTypes[127]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7806,7 +7857,7 @@ func (x *RouteSet) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RouteSet.ProtoReflect.Descriptor instead.
 func (*RouteSet) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{126}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{127}
 }
 
 func (x *RouteSet) GetRoutes() []*Route {
@@ -7831,7 +7882,7 @@ type Route struct {
 
 func (x *Route) Reset() {
 	*x = Route{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[127]
+	mi := &file_devm_host_v1_host_proto_msgTypes[128]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7843,7 +7894,7 @@ func (x *Route) String() string {
 func (*Route) ProtoMessage() {}
 
 func (x *Route) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[127]
+	mi := &file_devm_host_v1_host_proto_msgTypes[128]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7856,7 +7907,7 @@ func (x *Route) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Route.ProtoReflect.Descriptor instead.
 func (*Route) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{127}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{128}
 }
 
 func (x *Route) GetHostname() string {
@@ -7910,7 +7961,7 @@ type Synced struct {
 
 func (x *Synced) Reset() {
 	*x = Synced{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[128]
+	mi := &file_devm_host_v1_host_proto_msgTypes[129]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7922,7 +7973,7 @@ func (x *Synced) String() string {
 func (*Synced) ProtoMessage() {}
 
 func (x *Synced) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[128]
+	mi := &file_devm_host_v1_host_proto_msgTypes[129]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7935,7 +7986,7 @@ func (x *Synced) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Synced.ProtoReflect.Descriptor instead.
 func (*Synced) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{128}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{129}
 }
 
 func (x *Synced) GetRevision() uint64 {
@@ -7957,7 +8008,7 @@ type PopRequest struct {
 
 func (x *PopRequest) Reset() {
 	*x = PopRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[129]
+	mi := &file_devm_host_v1_host_proto_msgTypes[130]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7969,7 +8020,7 @@ func (x *PopRequest) String() string {
 func (*PopRequest) ProtoMessage() {}
 
 func (x *PopRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[129]
+	mi := &file_devm_host_v1_host_proto_msgTypes[130]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7982,7 +8033,7 @@ func (x *PopRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PopRequest.ProtoReflect.Descriptor instead.
 func (*PopRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{129}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{130}
 }
 
 func (x *PopRequest) GetId() uint64 {
@@ -8009,7 +8060,7 @@ type PopResultRequest struct {
 
 func (x *PopResultRequest) Reset() {
 	*x = PopResultRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[130]
+	mi := &file_devm_host_v1_host_proto_msgTypes[131]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8021,7 +8072,7 @@ func (x *PopResultRequest) String() string {
 func (*PopResultRequest) ProtoMessage() {}
 
 func (x *PopResultRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[130]
+	mi := &file_devm_host_v1_host_proto_msgTypes[131]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8034,7 +8085,7 @@ func (x *PopResultRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PopResultRequest.ProtoReflect.Descriptor instead.
 func (*PopResultRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{130}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{131}
 }
 
 func (x *PopResultRequest) GetId() uint64 {
@@ -8059,7 +8110,7 @@ type PopResultResponse struct {
 
 func (x *PopResultResponse) Reset() {
 	*x = PopResultResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[131]
+	mi := &file_devm_host_v1_host_proto_msgTypes[132]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8071,7 +8122,7 @@ func (x *PopResultResponse) String() string {
 func (*PopResultResponse) ProtoMessage() {}
 
 func (x *PopResultResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[131]
+	mi := &file_devm_host_v1_host_proto_msgTypes[132]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8084,7 +8135,7 @@ func (x *PopResultResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PopResultResponse.ProtoReflect.Descriptor instead.
 func (*PopResultResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{131}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{132}
 }
 
 type AdoptProjectsRequest struct {
@@ -8096,7 +8147,7 @@ type AdoptProjectsRequest struct {
 
 func (x *AdoptProjectsRequest) Reset() {
 	*x = AdoptProjectsRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[132]
+	mi := &file_devm_host_v1_host_proto_msgTypes[133]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8108,7 +8159,7 @@ func (x *AdoptProjectsRequest) String() string {
 func (*AdoptProjectsRequest) ProtoMessage() {}
 
 func (x *AdoptProjectsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[132]
+	mi := &file_devm_host_v1_host_proto_msgTypes[133]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8121,7 +8172,7 @@ func (x *AdoptProjectsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AdoptProjectsRequest.ProtoReflect.Descriptor instead.
 func (*AdoptProjectsRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{132}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{133}
 }
 
 func (x *AdoptProjectsRequest) GetAddresses() map[string]string {
@@ -8142,7 +8193,7 @@ type AdoptProjectsResponse struct {
 
 func (x *AdoptProjectsResponse) Reset() {
 	*x = AdoptProjectsResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[133]
+	mi := &file_devm_host_v1_host_proto_msgTypes[134]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8154,7 +8205,7 @@ func (x *AdoptProjectsResponse) String() string {
 func (*AdoptProjectsResponse) ProtoMessage() {}
 
 func (x *AdoptProjectsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[133]
+	mi := &file_devm_host_v1_host_proto_msgTypes[134]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8167,7 +8218,7 @@ func (x *AdoptProjectsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AdoptProjectsResponse.ProtoReflect.Descriptor instead.
 func (*AdoptProjectsResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{133}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{134}
 }
 
 func (x *AdoptProjectsResponse) GetUnaddressed() []string {
@@ -8187,7 +8238,7 @@ type SetProjectAddressRequest struct {
 
 func (x *SetProjectAddressRequest) Reset() {
 	*x = SetProjectAddressRequest{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[134]
+	mi := &file_devm_host_v1_host_proto_msgTypes[135]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8199,7 +8250,7 @@ func (x *SetProjectAddressRequest) String() string {
 func (*SetProjectAddressRequest) ProtoMessage() {}
 
 func (x *SetProjectAddressRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[134]
+	mi := &file_devm_host_v1_host_proto_msgTypes[135]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8212,7 +8263,7 @@ func (x *SetProjectAddressRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetProjectAddressRequest.ProtoReflect.Descriptor instead.
 func (*SetProjectAddressRequest) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{134}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{135}
 }
 
 func (x *SetProjectAddressRequest) GetProject() string {
@@ -8241,7 +8292,7 @@ type SetProjectAddressResponse struct {
 
 func (x *SetProjectAddressResponse) Reset() {
 	*x = SetProjectAddressResponse{}
-	mi := &file_devm_host_v1_host_proto_msgTypes[135]
+	mi := &file_devm_host_v1_host_proto_msgTypes[136]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8253,7 +8304,7 @@ func (x *SetProjectAddressResponse) String() string {
 func (*SetProjectAddressResponse) ProtoMessage() {}
 
 func (x *SetProjectAddressResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_devm_host_v1_host_proto_msgTypes[135]
+	mi := &file_devm_host_v1_host_proto_msgTypes[136]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8266,7 +8317,7 @@ func (x *SetProjectAddressResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetProjectAddressResponse.ProtoReflect.Descriptor instead.
 func (*SetProjectAddressResponse) Descriptor() ([]byte, []int) {
-	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{135}
+	return file_devm_host_v1_host_proto_rawDescGZIP(), []int{136}
 }
 
 func (x *SetProjectAddressResponse) GetSettledRevision() uint64 {
@@ -8488,32 +8539,46 @@ const file_devm_host_v1_host_proto_rawDesc = "" +
 	"\afailure\x18\x03 \x01(\v2\x1a.devm.host.v1.RelayFailureH\x00R\afailureB\a\n" +
 	"\x05event\"\x1d\n" +
 	"\aWaiting\x12\x12\n" +
-	"\x04text\x18\x01 \x01(\tR\x04text\"\x84\x02\n" +
+	"\x04text\x18\x01 \x01(\tR\x04text\"\xd0\x02\n" +
 	"\x06Volume\x12\x12\n" +
-	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
-	"\x05label\x18\x02 \x01(\tR\x05label\x12,\n" +
-	"\x04kind\x18\x03 \x01(\x0e2\x18.devm.host.v1.VolumeKindR\x04kind\x12\x1d\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12,\n" +
+	"\x04kind\x18\x03 \x01(\x0e2\x18.devm.host.v1.VolumeKindR\x04kind\x12\"\n" +
 	"\n" +
-	"guest_path\x18\x04 \x01(\tR\tguestPath\x12\x1e\n" +
-	"\bmac_path\x18\x05 \x01(\tH\x00R\amacPath\x88\x01\x01\x12\x19\n" +
-	"\x05bytes\x18\x06 \x01(\x03H\x01R\x05bytes\x88\x01\x01\x12\"\n" +
-	"\n" +
-	"size_error\x18\a \x01(\tH\x02R\tsizeError\x88\x01\x01B\v\n" +
-	"\t_mac_pathB\b\n" +
-	"\x06_bytesB\r\n" +
-	"\v_size_error\"\x12\n" +
+	"guest_path\x18\x04 \x01(\tH\x00R\tguestPath\x88\x01\x01\x12\x1b\n" +
+	"\tcap_bytes\x18\b \x01(\x03R\bcapBytes\x12,\n" +
+	"\x0fallocated_bytes\x18\t \x01(\x03H\x01R\x0eallocatedBytes\x88\x01\x01\x12\x1a\n" +
+	"\borphaned\x18\n" +
+	" \x01(\bR\borphaned\x12\x1a\n" +
+	"\battached\x18\v \x01(\bR\battachedB\r\n" +
+	"\v_guest_pathB\x12\n" +
+	"\x10_allocated_bytesJ\x04\b\x02\x10\x03J\x04\b\x05\x10\x06J\x04\b\x06\x10\aJ\x04\b\a\x10\bR\x05labelR\bmac_pathR\x05bytesR\n" +
+	"size_error\"\\\n" +
+	"\x13VolumeRemoveRequest\x12\x18\n" +
+	"\aproject\x18\x01 \x01(\tR\aproject\x12\x17\n" +
+	"\amac_cwd\x18\x02 \x01(\tR\x06macCwd\x12\x12\n" +
+	"\x04name\x18\x03 \x01(\tR\x04name\"7\n" +
+	"\x14VolumeRemoveResponse\x12\x1f\n" +
+	"\vfreed_bytes\x18\x01 \x01(\x03R\n" +
+	"freedBytes\"\x12\n" +
 	"\x10PurgePlanRequest\"B\n" +
 	"\x11PurgePlanResponse\x12-\n" +
-	"\x05items\x18\x01 \x03(\v2\x17.devm.host.v1.PurgeItemR\x05items\"\xa5\x01\n" +
+	"\x05items\x18\x01 \x03(\v2\x17.devm.host.v1.PurgeItemR\x05items\"\x90\x02\n" +
 	"\tPurgeItem\x12\x18\n" +
 	"\aproject\x18\x01 \x01(\tR\aproject\x12\x19\n" +
 	"\x05bytes\x18\x02 \x01(\x03H\x00R\x05bytes\x88\x01\x01\x12\x1b\n" +
 	"\x06reason\x18\x03 \x01(\tH\x01R\x06reason\x88\x01\x01\x12\"\n" +
 	"\n" +
-	"size_error\x18\x04 \x01(\tH\x02R\tsizeError\x88\x01\x01B\b\n" +
+	"size_error\x18\x04 \x01(\tH\x02R\tsizeError\x88\x01\x01\x120\n" +
+	"\x06images\x18\x05 \x03(\v2\x18.devm.host.v1.PurgeImageR\x06images\x12&\n" +
+	"\fimages_error\x18\x06 \x01(\tH\x03R\vimagesError\x88\x01\x01B\b\n" +
 	"\x06_bytesB\t\n" +
 	"\a_reasonB\r\n" +
-	"\v_size_error\"*\n" +
+	"\v_size_errorB\x0f\n" +
+	"\r_images_error\"I\n" +
+	"\n" +
+	"PurgeImage\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12'\n" +
+	"\x0fallocated_bytes\x18\x02 \x01(\x03R\x0eallocatedBytes\"*\n" +
 	"\fPurgeRequest\x12\x1a\n" +
 	"\bprojects\x18\x01 \x03(\tR\bprojects\"'\n" +
 	"\rPurgeResponse\x12\x16\n" +
@@ -8680,17 +8745,16 @@ const file_devm_host_v1_host_proto_rawDesc = "" +
 	"\bwarnings\x18\x03 \x03(\tR\bwarnings\"2\n" +
 	"\bDiffLine\x12\x12\n" +
 	"\x04kind\x18\x01 \x01(\tR\x04kind\x12\x12\n" +
-	"\x04text\x18\x02 \x01(\tR\x04text\"\xe9\x01\n" +
+	"\x04text\x18\x02 \x01(\tR\x04text\"\xdf\x01\n" +
 	"\x10ProposalMetadata\x12\x15\n" +
 	"\x03cwd\x18\x01 \x01(\tH\x00R\x03cwd\x88\x01\x01\x12\x1b\n" +
 	"\x06branch\x18\x02 \x01(\tH\x01R\x06branch\x88\x01\x01\x12\x1b\n" +
 	"\x06reason\x18\x03 \x01(\tH\x02R\x06reason\x88\x01\x01\x128\n" +
-	"\ttimestamp\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\ttimestamp\x12\x16\n" +
-	"\x06source\x18\x05 \x01(\tR\x06source\x12\x14\n" +
+	"\ttimestamp\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\ttimestamp\x12\x14\n" +
 	"\x05kinds\x18\x06 \x03(\tR\x05kindsB\x06\n" +
 	"\x04_cwdB\t\n" +
 	"\a_branchB\t\n" +
-	"\a_reason\"@\n" +
+	"\a_reasonJ\x04\b\x05\x10\x06R\x06source\"@\n" +
 	"\x0ePendingChanges\x12\x12\n" +
 	"\x04live\x18\x01 \x01(\x05R\x04live\x12\x1a\n" +
 	"\brecreate\x18\x02 \x01(\x05R\brecreate\"\xe0\x01\n" +
@@ -8771,7 +8835,7 @@ const file_devm_host_v1_host_proto_rawDesc = "" +
 	"\aremoved\x18\x01 \x01(\x05R\aremoved\"\x12\n" +
 	"\x10StatusAllRequest\"M\n" +
 	"\x11StatusAllResponse\x128\n" +
-	"\bprojects\x18\x01 \x03(\v2\x1c.devm.host.v1.ProjectSummaryR\bprojects\"\xdb\x03\n" +
+	"\bprojects\x18\x01 \x03(\v2\x1c.devm.host.v1.ProjectSummaryR\bprojects\"\x95\x03\n" +
 	"\x0eProjectSummary\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1d\n" +
 	"\n" +
@@ -8779,16 +8843,14 @@ const file_devm_host_v1_host_proto_rawDesc = "" +
 	"\x05proxy\x18\x03 \x01(\v2\x19.devm.host.v1.ProxyHealthR\x05proxy\x12\x1c\n" +
 	"\amac_cwd\x18\x04 \x01(\tH\x00R\x06macCwd\x88\x01\x01\x12.\n" +
 	"\x10approve_diverged\x18\x05 \x01(\bH\x01R\x0fapproveDiverged\x88\x01\x01\x122\n" +
-	"\x15proxy_listener_health\x18\x06 \x01(\bR\x13proxyListenerHealth\x12G\n" +
-	"\x0emutagen_health\x18\a \x01(\v2\x1b.devm.host.v1.MutagenStatusH\x02R\rmutagenHealth\x88\x01\x01\x12\x1a\n" +
+	"\x15proxy_listener_health\x18\x06 \x01(\bR\x13proxyListenerHealth\x12\x1a\n" +
 	"\borphaned\x18\b \x01(\bR\borphaned\x12;\n" +
 	"\n" +
-	"last_start\x18\t \x01(\v2\x17.devm.host.v1.LastStartH\x03R\tlastStart\x88\x01\x01B\n" +
+	"last_start\x18\t \x01(\v2\x17.devm.host.v1.LastStartH\x02R\tlastStart\x88\x01\x01B\n" +
 	"\n" +
 	"\b_mac_cwdB\x13\n" +
-	"\x11_approve_divergedB\x11\n" +
-	"\x0f_mutagen_healthB\r\n" +
-	"\v_last_start\"\xe4\x01\n" +
+	"\x11_approve_divergedB\r\n" +
+	"\v_last_startJ\x04\b\a\x10\bR\x0emutagen_health\"\xe4\x01\n" +
 	"\vProxyHealth\x12\x1b\n" +
 	"\x06status\x18\x01 \x01(\tH\x00R\x06status\x88\x01\x01\x12#\n" +
 	"\rneeds_secrets\x18\x02 \x01(\bR\fneedsSecrets\x121\n" +
@@ -8808,20 +8870,7 @@ const file_devm_host_v1_host_proto_rawDesc = "" +
 	"\blistener\x18\x01 \x01(\tR\blistener\x12\x14\n" +
 	"\x05proto\x18\x02 \x01(\tR\x05proto\x12\x12\n" +
 	"\x04addr\x18\x03 \x01(\tR\x04addr\x123\n" +
-	"\aseen_at\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\x06seenAt\"\xef\x01\n" +
-	"\rMutagenStatus\x12\x14\n" +
-	"\x05state\x18\x01 \x01(\tR\x05state\x12E\n" +
-	"\bsessions\x18\x02 \x03(\v2).devm.host.v1.MutagenStatus.SessionsEntryR\bsessions\x12\x17\n" +
-	"\x04hint\x18\x03 \x01(\tH\x00R\x04hint\x88\x01\x01\x1a_\n" +
-	"\rSessionsEntry\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x128\n" +
-	"\x05value\x18\x02 \x01(\v2\".devm.host.v1.MutagenSessionHealthR\x05value:\x028\x01B\a\n" +
-	"\x05_hint\"r\n" +
-	"\x14MutagenSessionHealth\x12\x14\n" +
-	"\x05state\x18\x01 \x01(\tR\x05state\x12\x1b\n" +
-	"\x06reason\x18\x02 \x01(\tH\x00R\x06reason\x88\x01\x01\x12\x1c\n" +
-	"\tconflicts\x18\x03 \x01(\x05R\tconflictsB\t\n" +
-	"\a_reason\"\xf8\x01\n" +
+	"\aseen_at\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\x06seenAt\"\xf8\x01\n" +
 	"\tLastStart\x12\x14\n" +
 	"\x05state\x18\x01 \x01(\tR\x05state\x12\x19\n" +
 	"\x05stage\x18\x02 \x01(\tH\x00R\x05stage\x88\x01\x01\x12\x19\n" +
@@ -8913,7 +8962,7 @@ const file_devm_host_v1_host_proto_rawDesc = "" +
 	"VolumeKind\x12\x1b\n" +
 	"\x17VOLUME_KIND_UNSPECIFIED\x10\x00\x12\x14\n" +
 	"\x10VOLUME_KIND_REPO\x10\x01\x12\x16\n" +
-	"\x12VOLUME_KIND_VOLUME\x10\x022\x95!\n" +
+	"\x12VOLUME_KIND_VOLUME\x10\x022\xec!\n" +
 	"\vHostService\x12M\n" +
 	"\fStartProject\x12!.devm.host.v1.StartProjectRequest\x1a\x18.devm.host.v1.StartEvent0\x01\x12R\n" +
 	"\vCancelStart\x12 .devm.host.v1.CancelStartRequest\x1a!.devm.host.v1.CancelStartResponse\x12U\n" +
@@ -8932,7 +8981,8 @@ const file_devm_host_v1_host_proto_rawDesc = "" +
 	"SecretList\x12\x1f.devm.host.v1.SecretListRequest\x1a .devm.host.v1.SecretListResponse\x12U\n" +
 	"\fSecretDelete\x12!.devm.host.v1.SecretDeleteRequest\x1a\".devm.host.v1.SecretDeleteResponse\x12N\n" +
 	"\n" +
-	"VolumeList\x12\x1f.devm.host.v1.VolumeListRequest\x1a\x1d.devm.host.v1.VolumeListEvent0\x01\x12L\n" +
+	"VolumeList\x12\x1f.devm.host.v1.VolumeListRequest\x1a\x1d.devm.host.v1.VolumeListEvent0\x01\x12U\n" +
+	"\fVolumeRemove\x12!.devm.host.v1.VolumeRemoveRequest\x1a\".devm.host.v1.VolumeRemoveResponse\x12L\n" +
 	"\tPurgePlan\x12\x1e.devm.host.v1.PurgePlanRequest\x1a\x1f.devm.host.v1.PurgePlanResponse\x12@\n" +
 	"\x05Purge\x12\x1a.devm.host.v1.PurgeRequest\x1a\x1b.devm.host.v1.PurgeResponse\x12R\n" +
 	"\vRecipesList\x12 .devm.host.v1.RecipesListRequest\x1a!.devm.host.v1.RecipesListResponse\x12X\n" +
@@ -9034,98 +9084,98 @@ var file_devm_host_v1_host_proto_goTypes = []any{
 	(*VolumeListEvent)(nil),            // 47: devm.host.v1.VolumeListEvent
 	(*Waiting)(nil),                    // 48: devm.host.v1.Waiting
 	(*Volume)(nil),                     // 49: devm.host.v1.Volume
-	(*PurgePlanRequest)(nil),           // 50: devm.host.v1.PurgePlanRequest
-	(*PurgePlanResponse)(nil),          // 51: devm.host.v1.PurgePlanResponse
-	(*PurgeItem)(nil),                  // 52: devm.host.v1.PurgeItem
-	(*PurgeRequest)(nil),               // 53: devm.host.v1.PurgeRequest
-	(*PurgeResponse)(nil),              // 54: devm.host.v1.PurgeResponse
-	(*RecipesListRequest)(nil),         // 55: devm.host.v1.RecipesListRequest
-	(*RecipesListResponse)(nil),        // 56: devm.host.v1.RecipesListResponse
-	(*Recipe)(nil),                     // 57: devm.host.v1.Recipe
-	(*RecipesSearchRequest)(nil),       // 58: devm.host.v1.RecipesSearchRequest
-	(*RecipesSearchResponse)(nil),      // 59: devm.host.v1.RecipesSearchResponse
-	(*RecipesGetRequest)(nil),          // 60: devm.host.v1.RecipesGetRequest
-	(*RecipesGetResponse)(nil),         // 61: devm.host.v1.RecipesGetResponse
-	(*RecipesAssetListRequest)(nil),    // 62: devm.host.v1.RecipesAssetListRequest
-	(*RecipesAssetListResponse)(nil),   // 63: devm.host.v1.RecipesAssetListResponse
-	(*RecipeAsset)(nil),                // 64: devm.host.v1.RecipeAsset
-	(*RecipesAssetGetRequest)(nil),     // 65: devm.host.v1.RecipesAssetGetRequest
-	(*RecipesAssetGetResponse)(nil),    // 66: devm.host.v1.RecipesAssetGetResponse
-	(*RecipesSyncRequest)(nil),         // 67: devm.host.v1.RecipesSyncRequest
-	(*RecipesSyncResponse)(nil),        // 68: devm.host.v1.RecipesSyncResponse
-	(*RecipesStatusRequest)(nil),       // 69: devm.host.v1.RecipesStatusRequest
-	(*RecipesStatusResponse)(nil),      // 70: devm.host.v1.RecipesStatusResponse
-	(*ValidateProjectRequest)(nil),     // 71: devm.host.v1.ValidateProjectRequest
-	(*ValidateProjectResponse)(nil),    // 72: devm.host.v1.ValidateProjectResponse
-	(*RunFunctionRequest)(nil),         // 73: devm.host.v1.RunFunctionRequest
-	(*RunFunctionResponse)(nil),        // 74: devm.host.v1.RunFunctionResponse
-	(*ApprovedFile)(nil),               // 75: devm.host.v1.ApprovedFile
-	(*RunFunctionEvent)(nil),           // 76: devm.host.v1.RunFunctionEvent
-	(*PassthroughOpenRequest)(nil),     // 77: devm.host.v1.PassthroughOpenRequest
-	(*PassthroughOpenResponse)(nil),    // 78: devm.host.v1.PassthroughOpenResponse
-	(*PassthroughPendingRequest)(nil),  // 79: devm.host.v1.PassthroughPendingRequest
-	(*PassthroughPendingResponse)(nil), // 80: devm.host.v1.PassthroughPendingResponse
-	(*PassthroughApproveRequest)(nil),  // 81: devm.host.v1.PassthroughApproveRequest
-	(*PassthroughApproveResponse)(nil), // 82: devm.host.v1.PassthroughApproveResponse
-	(*PassthroughDenyRequest)(nil),     // 83: devm.host.v1.PassthroughDenyRequest
-	(*PassthroughDenyResponse)(nil),    // 84: devm.host.v1.PassthroughDenyResponse
-	(*PassthroughCloseRequest)(nil),    // 85: devm.host.v1.PassthroughCloseRequest
-	(*PassthroughCloseResponse)(nil),   // 86: devm.host.v1.PassthroughCloseResponse
-	(*EgressStatusRequest)(nil),        // 87: devm.host.v1.EgressStatusRequest
-	(*EgressStatusResponse)(nil),       // 88: devm.host.v1.EgressStatusResponse
-	(*DenialsRequest)(nil),             // 89: devm.host.v1.DenialsRequest
-	(*DenialsResponse)(nil),            // 90: devm.host.v1.DenialsResponse
-	(*Denial)(nil),                     // 91: devm.host.v1.Denial
-	(*ApproveReviewRequest)(nil),       // 92: devm.host.v1.ApproveReviewRequest
-	(*ApproveReviewResponse)(nil),      // 93: devm.host.v1.ApproveReviewResponse
-	(*DiffSection)(nil),                // 94: devm.host.v1.DiffSection
-	(*DiffLine)(nil),                   // 95: devm.host.v1.DiffLine
-	(*ProposalMetadata)(nil),           // 96: devm.host.v1.ProposalMetadata
-	(*PendingChanges)(nil),             // 97: devm.host.v1.PendingChanges
-	(*ApproveRequest)(nil),             // 98: devm.host.v1.ApproveRequest
-	(*ApproveResponse)(nil),            // 99: devm.host.v1.ApproveResponse
-	(*ProposeRequest)(nil),             // 100: devm.host.v1.ProposeRequest
-	(*ProposeResponse)(nil),            // 101: devm.host.v1.ProposeResponse
-	(*VMStatusRequest)(nil),            // 102: devm.host.v1.VMStatusRequest
-	(*VMStatusResponse)(nil),           // 103: devm.host.v1.VMStatusResponse
-	(*SetSSHAuthSockRequest)(nil),      // 104: devm.host.v1.SetSSHAuthSockRequest
-	(*SetSSHAuthSockResponse)(nil),     // 105: devm.host.v1.SetSSHAuthSockResponse
-	(*SnapshotCreateRequest)(nil),      // 106: devm.host.v1.SnapshotCreateRequest
-	(*SnapshotCreateResponse)(nil),     // 107: devm.host.v1.SnapshotCreateResponse
-	(*SnapshotRestoreRequest)(nil),     // 108: devm.host.v1.SnapshotRestoreRequest
-	(*SnapshotRestoreResponse)(nil),    // 109: devm.host.v1.SnapshotRestoreResponse
-	(*SnapshotListRequest)(nil),        // 110: devm.host.v1.SnapshotListRequest
-	(*SnapshotListResponse)(nil),       // 111: devm.host.v1.SnapshotListResponse
-	(*SnapshotPruneRequest)(nil),       // 112: devm.host.v1.SnapshotPruneRequest
-	(*SnapshotPruneResponse)(nil),      // 113: devm.host.v1.SnapshotPruneResponse
-	(*SnapshotShowRequest)(nil),        // 114: devm.host.v1.SnapshotShowRequest
-	(*SnapshotShowResponse)(nil),       // 115: devm.host.v1.SnapshotShowResponse
-	(*SnapshotClearRequest)(nil),       // 116: devm.host.v1.SnapshotClearRequest
-	(*SnapshotClearResponse)(nil),      // 117: devm.host.v1.SnapshotClearResponse
-	(*StatusAllRequest)(nil),           // 118: devm.host.v1.StatusAllRequest
-	(*StatusAllResponse)(nil),          // 119: devm.host.v1.StatusAllResponse
-	(*ProjectSummary)(nil),             // 120: devm.host.v1.ProjectSummary
-	(*ProxyHealth)(nil),                // 121: devm.host.v1.ProxyHealth
-	(*Rebind)(nil),                     // 122: devm.host.v1.Rebind
-	(*PortClash)(nil),                  // 123: devm.host.v1.PortClash
-	(*MutagenStatus)(nil),              // 124: devm.host.v1.MutagenStatus
-	(*MutagenSessionHealth)(nil),       // 125: devm.host.v1.MutagenSessionHealth
-	(*LastStart)(nil),                  // 126: devm.host.v1.LastStart
-	(*WatchRequest)(nil),               // 127: devm.host.v1.WatchRequest
-	(*WatchEvent)(nil),                 // 128: devm.host.v1.WatchEvent
-	(*ProjectRecord)(nil),              // 129: devm.host.v1.ProjectRecord
-	(*ProjectGone)(nil),                // 130: devm.host.v1.ProjectGone
-	(*RouteSet)(nil),                   // 131: devm.host.v1.RouteSet
-	(*Route)(nil),                      // 132: devm.host.v1.Route
-	(*Synced)(nil),                     // 133: devm.host.v1.Synced
-	(*PopRequest)(nil),                 // 134: devm.host.v1.PopRequest
-	(*PopResultRequest)(nil),           // 135: devm.host.v1.PopResultRequest
-	(*PopResultResponse)(nil),          // 136: devm.host.v1.PopResultResponse
-	(*AdoptProjectsRequest)(nil),       // 137: devm.host.v1.AdoptProjectsRequest
-	(*AdoptProjectsResponse)(nil),      // 138: devm.host.v1.AdoptProjectsResponse
-	(*SetProjectAddressRequest)(nil),   // 139: devm.host.v1.SetProjectAddressRequest
-	(*SetProjectAddressResponse)(nil),  // 140: devm.host.v1.SetProjectAddressResponse
-	nil,                                // 141: devm.host.v1.MutagenStatus.SessionsEntry
+	(*VolumeRemoveRequest)(nil),        // 50: devm.host.v1.VolumeRemoveRequest
+	(*VolumeRemoveResponse)(nil),       // 51: devm.host.v1.VolumeRemoveResponse
+	(*PurgePlanRequest)(nil),           // 52: devm.host.v1.PurgePlanRequest
+	(*PurgePlanResponse)(nil),          // 53: devm.host.v1.PurgePlanResponse
+	(*PurgeItem)(nil),                  // 54: devm.host.v1.PurgeItem
+	(*PurgeImage)(nil),                 // 55: devm.host.v1.PurgeImage
+	(*PurgeRequest)(nil),               // 56: devm.host.v1.PurgeRequest
+	(*PurgeResponse)(nil),              // 57: devm.host.v1.PurgeResponse
+	(*RecipesListRequest)(nil),         // 58: devm.host.v1.RecipesListRequest
+	(*RecipesListResponse)(nil),        // 59: devm.host.v1.RecipesListResponse
+	(*Recipe)(nil),                     // 60: devm.host.v1.Recipe
+	(*RecipesSearchRequest)(nil),       // 61: devm.host.v1.RecipesSearchRequest
+	(*RecipesSearchResponse)(nil),      // 62: devm.host.v1.RecipesSearchResponse
+	(*RecipesGetRequest)(nil),          // 63: devm.host.v1.RecipesGetRequest
+	(*RecipesGetResponse)(nil),         // 64: devm.host.v1.RecipesGetResponse
+	(*RecipesAssetListRequest)(nil),    // 65: devm.host.v1.RecipesAssetListRequest
+	(*RecipesAssetListResponse)(nil),   // 66: devm.host.v1.RecipesAssetListResponse
+	(*RecipeAsset)(nil),                // 67: devm.host.v1.RecipeAsset
+	(*RecipesAssetGetRequest)(nil),     // 68: devm.host.v1.RecipesAssetGetRequest
+	(*RecipesAssetGetResponse)(nil),    // 69: devm.host.v1.RecipesAssetGetResponse
+	(*RecipesSyncRequest)(nil),         // 70: devm.host.v1.RecipesSyncRequest
+	(*RecipesSyncResponse)(nil),        // 71: devm.host.v1.RecipesSyncResponse
+	(*RecipesStatusRequest)(nil),       // 72: devm.host.v1.RecipesStatusRequest
+	(*RecipesStatusResponse)(nil),      // 73: devm.host.v1.RecipesStatusResponse
+	(*ValidateProjectRequest)(nil),     // 74: devm.host.v1.ValidateProjectRequest
+	(*ValidateProjectResponse)(nil),    // 75: devm.host.v1.ValidateProjectResponse
+	(*RunFunctionRequest)(nil),         // 76: devm.host.v1.RunFunctionRequest
+	(*RunFunctionResponse)(nil),        // 77: devm.host.v1.RunFunctionResponse
+	(*ApprovedFile)(nil),               // 78: devm.host.v1.ApprovedFile
+	(*RunFunctionEvent)(nil),           // 79: devm.host.v1.RunFunctionEvent
+	(*PassthroughOpenRequest)(nil),     // 80: devm.host.v1.PassthroughOpenRequest
+	(*PassthroughOpenResponse)(nil),    // 81: devm.host.v1.PassthroughOpenResponse
+	(*PassthroughPendingRequest)(nil),  // 82: devm.host.v1.PassthroughPendingRequest
+	(*PassthroughPendingResponse)(nil), // 83: devm.host.v1.PassthroughPendingResponse
+	(*PassthroughApproveRequest)(nil),  // 84: devm.host.v1.PassthroughApproveRequest
+	(*PassthroughApproveResponse)(nil), // 85: devm.host.v1.PassthroughApproveResponse
+	(*PassthroughDenyRequest)(nil),     // 86: devm.host.v1.PassthroughDenyRequest
+	(*PassthroughDenyResponse)(nil),    // 87: devm.host.v1.PassthroughDenyResponse
+	(*PassthroughCloseRequest)(nil),    // 88: devm.host.v1.PassthroughCloseRequest
+	(*PassthroughCloseResponse)(nil),   // 89: devm.host.v1.PassthroughCloseResponse
+	(*EgressStatusRequest)(nil),        // 90: devm.host.v1.EgressStatusRequest
+	(*EgressStatusResponse)(nil),       // 91: devm.host.v1.EgressStatusResponse
+	(*DenialsRequest)(nil),             // 92: devm.host.v1.DenialsRequest
+	(*DenialsResponse)(nil),            // 93: devm.host.v1.DenialsResponse
+	(*Denial)(nil),                     // 94: devm.host.v1.Denial
+	(*ApproveReviewRequest)(nil),       // 95: devm.host.v1.ApproveReviewRequest
+	(*ApproveReviewResponse)(nil),      // 96: devm.host.v1.ApproveReviewResponse
+	(*DiffSection)(nil),                // 97: devm.host.v1.DiffSection
+	(*DiffLine)(nil),                   // 98: devm.host.v1.DiffLine
+	(*ProposalMetadata)(nil),           // 99: devm.host.v1.ProposalMetadata
+	(*PendingChanges)(nil),             // 100: devm.host.v1.PendingChanges
+	(*ApproveRequest)(nil),             // 101: devm.host.v1.ApproveRequest
+	(*ApproveResponse)(nil),            // 102: devm.host.v1.ApproveResponse
+	(*ProposeRequest)(nil),             // 103: devm.host.v1.ProposeRequest
+	(*ProposeResponse)(nil),            // 104: devm.host.v1.ProposeResponse
+	(*VMStatusRequest)(nil),            // 105: devm.host.v1.VMStatusRequest
+	(*VMStatusResponse)(nil),           // 106: devm.host.v1.VMStatusResponse
+	(*SetSSHAuthSockRequest)(nil),      // 107: devm.host.v1.SetSSHAuthSockRequest
+	(*SetSSHAuthSockResponse)(nil),     // 108: devm.host.v1.SetSSHAuthSockResponse
+	(*SnapshotCreateRequest)(nil),      // 109: devm.host.v1.SnapshotCreateRequest
+	(*SnapshotCreateResponse)(nil),     // 110: devm.host.v1.SnapshotCreateResponse
+	(*SnapshotRestoreRequest)(nil),     // 111: devm.host.v1.SnapshotRestoreRequest
+	(*SnapshotRestoreResponse)(nil),    // 112: devm.host.v1.SnapshotRestoreResponse
+	(*SnapshotListRequest)(nil),        // 113: devm.host.v1.SnapshotListRequest
+	(*SnapshotListResponse)(nil),       // 114: devm.host.v1.SnapshotListResponse
+	(*SnapshotPruneRequest)(nil),       // 115: devm.host.v1.SnapshotPruneRequest
+	(*SnapshotPruneResponse)(nil),      // 116: devm.host.v1.SnapshotPruneResponse
+	(*SnapshotShowRequest)(nil),        // 117: devm.host.v1.SnapshotShowRequest
+	(*SnapshotShowResponse)(nil),       // 118: devm.host.v1.SnapshotShowResponse
+	(*SnapshotClearRequest)(nil),       // 119: devm.host.v1.SnapshotClearRequest
+	(*SnapshotClearResponse)(nil),      // 120: devm.host.v1.SnapshotClearResponse
+	(*StatusAllRequest)(nil),           // 121: devm.host.v1.StatusAllRequest
+	(*StatusAllResponse)(nil),          // 122: devm.host.v1.StatusAllResponse
+	(*ProjectSummary)(nil),             // 123: devm.host.v1.ProjectSummary
+	(*ProxyHealth)(nil),                // 124: devm.host.v1.ProxyHealth
+	(*Rebind)(nil),                     // 125: devm.host.v1.Rebind
+	(*PortClash)(nil),                  // 126: devm.host.v1.PortClash
+	(*LastStart)(nil),                  // 127: devm.host.v1.LastStart
+	(*WatchRequest)(nil),               // 128: devm.host.v1.WatchRequest
+	(*WatchEvent)(nil),                 // 129: devm.host.v1.WatchEvent
+	(*ProjectRecord)(nil),              // 130: devm.host.v1.ProjectRecord
+	(*ProjectGone)(nil),                // 131: devm.host.v1.ProjectGone
+	(*RouteSet)(nil),                   // 132: devm.host.v1.RouteSet
+	(*Route)(nil),                      // 133: devm.host.v1.Route
+	(*Synced)(nil),                     // 134: devm.host.v1.Synced
+	(*PopRequest)(nil),                 // 135: devm.host.v1.PopRequest
+	(*PopResultRequest)(nil),           // 136: devm.host.v1.PopResultRequest
+	(*PopResultResponse)(nil),          // 137: devm.host.v1.PopResultResponse
+	(*AdoptProjectsRequest)(nil),       // 138: devm.host.v1.AdoptProjectsRequest
+	(*AdoptProjectsResponse)(nil),      // 139: devm.host.v1.AdoptProjectsResponse
+	(*SetProjectAddressRequest)(nil),   // 140: devm.host.v1.SetProjectAddressRequest
+	(*SetProjectAddressResponse)(nil),  // 141: devm.host.v1.SetProjectAddressResponse
 	nil,                                // 142: devm.host.v1.AdoptProjectsRequest.AddressesEntry
 	(*timestamppb.Timestamp)(nil),      // 143: google.protobuf.Timestamp
 }
@@ -9160,151 +9210,151 @@ var file_devm_host_v1_host_proto_depIdxs = []int32{
 	46,  // 27: devm.host.v1.VolumeListEvent.result:type_name -> devm.host.v1.VolumeListResponse
 	7,   // 28: devm.host.v1.VolumeListEvent.failure:type_name -> devm.host.v1.RelayFailure
 	4,   // 29: devm.host.v1.Volume.kind:type_name -> devm.host.v1.VolumeKind
-	52,  // 30: devm.host.v1.PurgePlanResponse.items:type_name -> devm.host.v1.PurgeItem
-	57,  // 31: devm.host.v1.RecipesListResponse.recipes:type_name -> devm.host.v1.Recipe
-	57,  // 32: devm.host.v1.RecipesSearchResponse.recipes:type_name -> devm.host.v1.Recipe
-	64,  // 33: devm.host.v1.RecipesAssetListResponse.assets:type_name -> devm.host.v1.RecipeAsset
-	75,  // 34: devm.host.v1.RunFunctionResponse.files:type_name -> devm.host.v1.ApprovedFile
-	48,  // 35: devm.host.v1.RunFunctionEvent.waiting:type_name -> devm.host.v1.Waiting
-	74,  // 36: devm.host.v1.RunFunctionEvent.result:type_name -> devm.host.v1.RunFunctionResponse
-	7,   // 37: devm.host.v1.RunFunctionEvent.failure:type_name -> devm.host.v1.RelayFailure
-	143, // 38: devm.host.v1.PassthroughPendingResponse.timestamp:type_name -> google.protobuf.Timestamp
-	143, // 39: devm.host.v1.EgressStatusResponse.passthrough_expires_at:type_name -> google.protobuf.Timestamp
-	91,  // 40: devm.host.v1.DenialsResponse.denials:type_name -> devm.host.v1.Denial
-	143, // 41: devm.host.v1.Denial.first_seen:type_name -> google.protobuf.Timestamp
-	143, // 42: devm.host.v1.Denial.last_seen:type_name -> google.protobuf.Timestamp
-	94,  // 43: devm.host.v1.ApproveReviewResponse.sections:type_name -> devm.host.v1.DiffSection
-	143, // 44: devm.host.v1.ApproveReviewResponse.approved_since:type_name -> google.protobuf.Timestamp
-	96,  // 45: devm.host.v1.ApproveReviewResponse.proposal:type_name -> devm.host.v1.ProposalMetadata
-	97,  // 46: devm.host.v1.ApproveReviewResponse.pending_changes:type_name -> devm.host.v1.PendingChanges
-	95,  // 47: devm.host.v1.DiffSection.lines:type_name -> devm.host.v1.DiffLine
-	143, // 48: devm.host.v1.ProposalMetadata.timestamp:type_name -> google.protobuf.Timestamp
-	30,  // 49: devm.host.v1.VMStatusResponse.softnet_drift:type_name -> devm.host.v1.SoftnetDrift
-	34,  // 50: devm.host.v1.SnapshotCreateResponse.meta:type_name -> devm.host.v1.SnapshotMeta
-	34,  // 51: devm.host.v1.SnapshotListResponse.metas:type_name -> devm.host.v1.SnapshotMeta
-	34,  // 52: devm.host.v1.SnapshotShowResponse.meta:type_name -> devm.host.v1.SnapshotMeta
-	120, // 53: devm.host.v1.StatusAllResponse.projects:type_name -> devm.host.v1.ProjectSummary
-	121, // 54: devm.host.v1.ProjectSummary.proxy:type_name -> devm.host.v1.ProxyHealth
-	124, // 55: devm.host.v1.ProjectSummary.mutagen_health:type_name -> devm.host.v1.MutagenStatus
-	126, // 56: devm.host.v1.ProjectSummary.last_start:type_name -> devm.host.v1.LastStart
-	122, // 57: devm.host.v1.ProxyHealth.rebind:type_name -> devm.host.v1.Rebind
-	123, // 58: devm.host.v1.ProxyHealth.port_clash:type_name -> devm.host.v1.PortClash
+	54,  // 30: devm.host.v1.PurgePlanResponse.items:type_name -> devm.host.v1.PurgeItem
+	55,  // 31: devm.host.v1.PurgeItem.images:type_name -> devm.host.v1.PurgeImage
+	60,  // 32: devm.host.v1.RecipesListResponse.recipes:type_name -> devm.host.v1.Recipe
+	60,  // 33: devm.host.v1.RecipesSearchResponse.recipes:type_name -> devm.host.v1.Recipe
+	67,  // 34: devm.host.v1.RecipesAssetListResponse.assets:type_name -> devm.host.v1.RecipeAsset
+	78,  // 35: devm.host.v1.RunFunctionResponse.files:type_name -> devm.host.v1.ApprovedFile
+	48,  // 36: devm.host.v1.RunFunctionEvent.waiting:type_name -> devm.host.v1.Waiting
+	77,  // 37: devm.host.v1.RunFunctionEvent.result:type_name -> devm.host.v1.RunFunctionResponse
+	7,   // 38: devm.host.v1.RunFunctionEvent.failure:type_name -> devm.host.v1.RelayFailure
+	143, // 39: devm.host.v1.PassthroughPendingResponse.timestamp:type_name -> google.protobuf.Timestamp
+	143, // 40: devm.host.v1.EgressStatusResponse.passthrough_expires_at:type_name -> google.protobuf.Timestamp
+	94,  // 41: devm.host.v1.DenialsResponse.denials:type_name -> devm.host.v1.Denial
+	143, // 42: devm.host.v1.Denial.first_seen:type_name -> google.protobuf.Timestamp
+	143, // 43: devm.host.v1.Denial.last_seen:type_name -> google.protobuf.Timestamp
+	97,  // 44: devm.host.v1.ApproveReviewResponse.sections:type_name -> devm.host.v1.DiffSection
+	143, // 45: devm.host.v1.ApproveReviewResponse.approved_since:type_name -> google.protobuf.Timestamp
+	99,  // 46: devm.host.v1.ApproveReviewResponse.proposal:type_name -> devm.host.v1.ProposalMetadata
+	100, // 47: devm.host.v1.ApproveReviewResponse.pending_changes:type_name -> devm.host.v1.PendingChanges
+	98,  // 48: devm.host.v1.DiffSection.lines:type_name -> devm.host.v1.DiffLine
+	143, // 49: devm.host.v1.ProposalMetadata.timestamp:type_name -> google.protobuf.Timestamp
+	30,  // 50: devm.host.v1.VMStatusResponse.softnet_drift:type_name -> devm.host.v1.SoftnetDrift
+	34,  // 51: devm.host.v1.SnapshotCreateResponse.meta:type_name -> devm.host.v1.SnapshotMeta
+	34,  // 52: devm.host.v1.SnapshotListResponse.metas:type_name -> devm.host.v1.SnapshotMeta
+	34,  // 53: devm.host.v1.SnapshotShowResponse.meta:type_name -> devm.host.v1.SnapshotMeta
+	123, // 54: devm.host.v1.StatusAllResponse.projects:type_name -> devm.host.v1.ProjectSummary
+	124, // 55: devm.host.v1.ProjectSummary.proxy:type_name -> devm.host.v1.ProxyHealth
+	127, // 56: devm.host.v1.ProjectSummary.last_start:type_name -> devm.host.v1.LastStart
+	125, // 57: devm.host.v1.ProxyHealth.rebind:type_name -> devm.host.v1.Rebind
+	126, // 58: devm.host.v1.ProxyHealth.port_clash:type_name -> devm.host.v1.PortClash
 	143, // 59: devm.host.v1.PortClash.seen_at:type_name -> google.protobuf.Timestamp
-	141, // 60: devm.host.v1.MutagenStatus.sessions:type_name -> devm.host.v1.MutagenStatus.SessionsEntry
-	143, // 61: devm.host.v1.LastStart.started_at:type_name -> google.protobuf.Timestamp
-	143, // 62: devm.host.v1.LastStart.finished_at:type_name -> google.protobuf.Timestamp
-	129, // 63: devm.host.v1.WatchEvent.project:type_name -> devm.host.v1.ProjectRecord
-	130, // 64: devm.host.v1.WatchEvent.project_gone:type_name -> devm.host.v1.ProjectGone
-	133, // 65: devm.host.v1.WatchEvent.synced:type_name -> devm.host.v1.Synced
-	134, // 66: devm.host.v1.WatchEvent.pop:type_name -> devm.host.v1.PopRequest
-	131, // 67: devm.host.v1.ProjectRecord.route_set:type_name -> devm.host.v1.RouteSet
-	121, // 68: devm.host.v1.ProjectRecord.iron_proxy_health:type_name -> devm.host.v1.ProxyHealth
-	132, // 69: devm.host.v1.RouteSet.routes:type_name -> devm.host.v1.Route
-	142, // 70: devm.host.v1.AdoptProjectsRequest.addresses:type_name -> devm.host.v1.AdoptProjectsRequest.AddressesEntry
-	125, // 71: devm.host.v1.MutagenStatus.SessionsEntry.value:type_name -> devm.host.v1.MutagenSessionHealth
-	5,   // 72: devm.host.v1.HostService.StartProject:input_type -> devm.host.v1.StartProjectRequest
-	12,  // 73: devm.host.v1.HostService.CancelStart:input_type -> devm.host.v1.CancelStartRequest
-	14,  // 74: devm.host.v1.HostService.ProjectsBusy:input_type -> devm.host.v1.ProjectsBusyRequest
-	16,  // 75: devm.host.v1.HostService.ResolveProject:input_type -> devm.host.v1.ResolveProjectRequest
-	18,  // 76: devm.host.v1.HostService.AttachProject:input_type -> devm.host.v1.AttachProjectRequest
-	20,  // 77: devm.host.v1.HostService.StopPreview:input_type -> devm.host.v1.StopPreviewRequest
-	22,  // 78: devm.host.v1.HostService.StopProject:input_type -> devm.host.v1.StopProjectRequest
-	25,  // 79: devm.host.v1.HostService.CancelStop:input_type -> devm.host.v1.CancelStopRequest
-	27,  // 80: devm.host.v1.HostService.ReconcileProject:input_type -> devm.host.v1.ReconcileProjectRequest
-	33,  // 81: devm.host.v1.HostService.ProjectStatus:input_type -> devm.host.v1.ProjectStatusRequest
-	37,  // 82: devm.host.v1.HostService.SecretSet:input_type -> devm.host.v1.SecretSetRequest
-	39,  // 83: devm.host.v1.HostService.SecretGet:input_type -> devm.host.v1.SecretGetRequest
-	41,  // 84: devm.host.v1.HostService.SecretList:input_type -> devm.host.v1.SecretListRequest
-	43,  // 85: devm.host.v1.HostService.SecretDelete:input_type -> devm.host.v1.SecretDeleteRequest
-	45,  // 86: devm.host.v1.HostService.VolumeList:input_type -> devm.host.v1.VolumeListRequest
-	50,  // 87: devm.host.v1.HostService.PurgePlan:input_type -> devm.host.v1.PurgePlanRequest
-	53,  // 88: devm.host.v1.HostService.Purge:input_type -> devm.host.v1.PurgeRequest
-	55,  // 89: devm.host.v1.HostService.RecipesList:input_type -> devm.host.v1.RecipesListRequest
-	58,  // 90: devm.host.v1.HostService.RecipesSearch:input_type -> devm.host.v1.RecipesSearchRequest
-	60,  // 91: devm.host.v1.HostService.RecipesGet:input_type -> devm.host.v1.RecipesGetRequest
-	62,  // 92: devm.host.v1.HostService.RecipesAssetList:input_type -> devm.host.v1.RecipesAssetListRequest
-	65,  // 93: devm.host.v1.HostService.RecipesAssetGet:input_type -> devm.host.v1.RecipesAssetGetRequest
-	67,  // 94: devm.host.v1.HostService.RecipesSync:input_type -> devm.host.v1.RecipesSyncRequest
-	69,  // 95: devm.host.v1.HostService.RecipesStatus:input_type -> devm.host.v1.RecipesStatusRequest
-	71,  // 96: devm.host.v1.HostService.ValidateProject:input_type -> devm.host.v1.ValidateProjectRequest
-	73,  // 97: devm.host.v1.HostService.RunFunction:input_type -> devm.host.v1.RunFunctionRequest
-	77,  // 98: devm.host.v1.HostService.PassthroughOpen:input_type -> devm.host.v1.PassthroughOpenRequest
-	79,  // 99: devm.host.v1.HostService.PassthroughPending:input_type -> devm.host.v1.PassthroughPendingRequest
-	81,  // 100: devm.host.v1.HostService.PassthroughApprove:input_type -> devm.host.v1.PassthroughApproveRequest
-	83,  // 101: devm.host.v1.HostService.PassthroughDeny:input_type -> devm.host.v1.PassthroughDenyRequest
-	85,  // 102: devm.host.v1.HostService.PassthroughClose:input_type -> devm.host.v1.PassthroughCloseRequest
-	87,  // 103: devm.host.v1.HostService.EgressStatus:input_type -> devm.host.v1.EgressStatusRequest
-	89,  // 104: devm.host.v1.HostService.Denials:input_type -> devm.host.v1.DenialsRequest
-	92,  // 105: devm.host.v1.HostService.ApproveReview:input_type -> devm.host.v1.ApproveReviewRequest
-	98,  // 106: devm.host.v1.HostService.Approve:input_type -> devm.host.v1.ApproveRequest
-	100, // 107: devm.host.v1.HostService.Propose:input_type -> devm.host.v1.ProposeRequest
-	102, // 108: devm.host.v1.HostService.VMStatus:input_type -> devm.host.v1.VMStatusRequest
-	104, // 109: devm.host.v1.HostService.SetSSHAuthSock:input_type -> devm.host.v1.SetSSHAuthSockRequest
-	106, // 110: devm.host.v1.HostService.SnapshotCreate:input_type -> devm.host.v1.SnapshotCreateRequest
-	108, // 111: devm.host.v1.HostService.SnapshotRestore:input_type -> devm.host.v1.SnapshotRestoreRequest
-	110, // 112: devm.host.v1.HostService.SnapshotList:input_type -> devm.host.v1.SnapshotListRequest
-	112, // 113: devm.host.v1.HostService.SnapshotPrune:input_type -> devm.host.v1.SnapshotPruneRequest
-	114, // 114: devm.host.v1.HostService.SnapshotShow:input_type -> devm.host.v1.SnapshotShowRequest
-	116, // 115: devm.host.v1.HostService.SnapshotClear:input_type -> devm.host.v1.SnapshotClearRequest
-	118, // 116: devm.host.v1.HostService.StatusAll:input_type -> devm.host.v1.StatusAllRequest
-	127, // 117: devm.host.v1.HostService.Watch:input_type -> devm.host.v1.WatchRequest
-	137, // 118: devm.host.v1.HostService.AdoptProjects:input_type -> devm.host.v1.AdoptProjectsRequest
-	139, // 119: devm.host.v1.HostService.SetProjectAddress:input_type -> devm.host.v1.SetProjectAddressRequest
-	135, // 120: devm.host.v1.HostService.PopResult:input_type -> devm.host.v1.PopResultRequest
-	6,   // 121: devm.host.v1.HostService.StartProject:output_type -> devm.host.v1.StartEvent
-	13,  // 122: devm.host.v1.HostService.CancelStart:output_type -> devm.host.v1.CancelStartResponse
-	15,  // 123: devm.host.v1.HostService.ProjectsBusy:output_type -> devm.host.v1.ProjectsBusyResponse
-	17,  // 124: devm.host.v1.HostService.ResolveProject:output_type -> devm.host.v1.ResolveProjectResponse
-	19,  // 125: devm.host.v1.HostService.AttachProject:output_type -> devm.host.v1.AttachProjectResponse
-	21,  // 126: devm.host.v1.HostService.StopPreview:output_type -> devm.host.v1.StopPreviewResponse
-	23,  // 127: devm.host.v1.HostService.StopProject:output_type -> devm.host.v1.StopEvent
-	26,  // 128: devm.host.v1.HostService.CancelStop:output_type -> devm.host.v1.CancelStopResponse
-	31,  // 129: devm.host.v1.HostService.ReconcileProject:output_type -> devm.host.v1.ReconcileProjectResponse
-	36,  // 130: devm.host.v1.HostService.ProjectStatus:output_type -> devm.host.v1.ProjectStatusResponse
-	38,  // 131: devm.host.v1.HostService.SecretSet:output_type -> devm.host.v1.SecretSetResponse
-	40,  // 132: devm.host.v1.HostService.SecretGet:output_type -> devm.host.v1.SecretGetResponse
-	42,  // 133: devm.host.v1.HostService.SecretList:output_type -> devm.host.v1.SecretListResponse
-	44,  // 134: devm.host.v1.HostService.SecretDelete:output_type -> devm.host.v1.SecretDeleteResponse
-	47,  // 135: devm.host.v1.HostService.VolumeList:output_type -> devm.host.v1.VolumeListEvent
-	51,  // 136: devm.host.v1.HostService.PurgePlan:output_type -> devm.host.v1.PurgePlanResponse
-	54,  // 137: devm.host.v1.HostService.Purge:output_type -> devm.host.v1.PurgeResponse
-	56,  // 138: devm.host.v1.HostService.RecipesList:output_type -> devm.host.v1.RecipesListResponse
-	59,  // 139: devm.host.v1.HostService.RecipesSearch:output_type -> devm.host.v1.RecipesSearchResponse
-	61,  // 140: devm.host.v1.HostService.RecipesGet:output_type -> devm.host.v1.RecipesGetResponse
-	63,  // 141: devm.host.v1.HostService.RecipesAssetList:output_type -> devm.host.v1.RecipesAssetListResponse
-	66,  // 142: devm.host.v1.HostService.RecipesAssetGet:output_type -> devm.host.v1.RecipesAssetGetResponse
-	68,  // 143: devm.host.v1.HostService.RecipesSync:output_type -> devm.host.v1.RecipesSyncResponse
-	70,  // 144: devm.host.v1.HostService.RecipesStatus:output_type -> devm.host.v1.RecipesStatusResponse
-	72,  // 145: devm.host.v1.HostService.ValidateProject:output_type -> devm.host.v1.ValidateProjectResponse
-	76,  // 146: devm.host.v1.HostService.RunFunction:output_type -> devm.host.v1.RunFunctionEvent
-	78,  // 147: devm.host.v1.HostService.PassthroughOpen:output_type -> devm.host.v1.PassthroughOpenResponse
-	80,  // 148: devm.host.v1.HostService.PassthroughPending:output_type -> devm.host.v1.PassthroughPendingResponse
-	82,  // 149: devm.host.v1.HostService.PassthroughApprove:output_type -> devm.host.v1.PassthroughApproveResponse
-	84,  // 150: devm.host.v1.HostService.PassthroughDeny:output_type -> devm.host.v1.PassthroughDenyResponse
-	86,  // 151: devm.host.v1.HostService.PassthroughClose:output_type -> devm.host.v1.PassthroughCloseResponse
-	88,  // 152: devm.host.v1.HostService.EgressStatus:output_type -> devm.host.v1.EgressStatusResponse
-	90,  // 153: devm.host.v1.HostService.Denials:output_type -> devm.host.v1.DenialsResponse
-	93,  // 154: devm.host.v1.HostService.ApproveReview:output_type -> devm.host.v1.ApproveReviewResponse
-	99,  // 155: devm.host.v1.HostService.Approve:output_type -> devm.host.v1.ApproveResponse
-	101, // 156: devm.host.v1.HostService.Propose:output_type -> devm.host.v1.ProposeResponse
-	103, // 157: devm.host.v1.HostService.VMStatus:output_type -> devm.host.v1.VMStatusResponse
-	105, // 158: devm.host.v1.HostService.SetSSHAuthSock:output_type -> devm.host.v1.SetSSHAuthSockResponse
-	107, // 159: devm.host.v1.HostService.SnapshotCreate:output_type -> devm.host.v1.SnapshotCreateResponse
-	109, // 160: devm.host.v1.HostService.SnapshotRestore:output_type -> devm.host.v1.SnapshotRestoreResponse
-	111, // 161: devm.host.v1.HostService.SnapshotList:output_type -> devm.host.v1.SnapshotListResponse
-	113, // 162: devm.host.v1.HostService.SnapshotPrune:output_type -> devm.host.v1.SnapshotPruneResponse
-	115, // 163: devm.host.v1.HostService.SnapshotShow:output_type -> devm.host.v1.SnapshotShowResponse
-	117, // 164: devm.host.v1.HostService.SnapshotClear:output_type -> devm.host.v1.SnapshotClearResponse
-	119, // 165: devm.host.v1.HostService.StatusAll:output_type -> devm.host.v1.StatusAllResponse
-	128, // 166: devm.host.v1.HostService.Watch:output_type -> devm.host.v1.WatchEvent
-	138, // 167: devm.host.v1.HostService.AdoptProjects:output_type -> devm.host.v1.AdoptProjectsResponse
-	140, // 168: devm.host.v1.HostService.SetProjectAddress:output_type -> devm.host.v1.SetProjectAddressResponse
-	136, // 169: devm.host.v1.HostService.PopResult:output_type -> devm.host.v1.PopResultResponse
-	121, // [121:170] is the sub-list for method output_type
-	72,  // [72:121] is the sub-list for method input_type
-	72,  // [72:72] is the sub-list for extension type_name
-	72,  // [72:72] is the sub-list for extension extendee
-	0,   // [0:72] is the sub-list for field type_name
+	143, // 60: devm.host.v1.LastStart.started_at:type_name -> google.protobuf.Timestamp
+	143, // 61: devm.host.v1.LastStart.finished_at:type_name -> google.protobuf.Timestamp
+	130, // 62: devm.host.v1.WatchEvent.project:type_name -> devm.host.v1.ProjectRecord
+	131, // 63: devm.host.v1.WatchEvent.project_gone:type_name -> devm.host.v1.ProjectGone
+	134, // 64: devm.host.v1.WatchEvent.synced:type_name -> devm.host.v1.Synced
+	135, // 65: devm.host.v1.WatchEvent.pop:type_name -> devm.host.v1.PopRequest
+	132, // 66: devm.host.v1.ProjectRecord.route_set:type_name -> devm.host.v1.RouteSet
+	124, // 67: devm.host.v1.ProjectRecord.iron_proxy_health:type_name -> devm.host.v1.ProxyHealth
+	133, // 68: devm.host.v1.RouteSet.routes:type_name -> devm.host.v1.Route
+	142, // 69: devm.host.v1.AdoptProjectsRequest.addresses:type_name -> devm.host.v1.AdoptProjectsRequest.AddressesEntry
+	5,   // 70: devm.host.v1.HostService.StartProject:input_type -> devm.host.v1.StartProjectRequest
+	12,  // 71: devm.host.v1.HostService.CancelStart:input_type -> devm.host.v1.CancelStartRequest
+	14,  // 72: devm.host.v1.HostService.ProjectsBusy:input_type -> devm.host.v1.ProjectsBusyRequest
+	16,  // 73: devm.host.v1.HostService.ResolveProject:input_type -> devm.host.v1.ResolveProjectRequest
+	18,  // 74: devm.host.v1.HostService.AttachProject:input_type -> devm.host.v1.AttachProjectRequest
+	20,  // 75: devm.host.v1.HostService.StopPreview:input_type -> devm.host.v1.StopPreviewRequest
+	22,  // 76: devm.host.v1.HostService.StopProject:input_type -> devm.host.v1.StopProjectRequest
+	25,  // 77: devm.host.v1.HostService.CancelStop:input_type -> devm.host.v1.CancelStopRequest
+	27,  // 78: devm.host.v1.HostService.ReconcileProject:input_type -> devm.host.v1.ReconcileProjectRequest
+	33,  // 79: devm.host.v1.HostService.ProjectStatus:input_type -> devm.host.v1.ProjectStatusRequest
+	37,  // 80: devm.host.v1.HostService.SecretSet:input_type -> devm.host.v1.SecretSetRequest
+	39,  // 81: devm.host.v1.HostService.SecretGet:input_type -> devm.host.v1.SecretGetRequest
+	41,  // 82: devm.host.v1.HostService.SecretList:input_type -> devm.host.v1.SecretListRequest
+	43,  // 83: devm.host.v1.HostService.SecretDelete:input_type -> devm.host.v1.SecretDeleteRequest
+	45,  // 84: devm.host.v1.HostService.VolumeList:input_type -> devm.host.v1.VolumeListRequest
+	50,  // 85: devm.host.v1.HostService.VolumeRemove:input_type -> devm.host.v1.VolumeRemoveRequest
+	52,  // 86: devm.host.v1.HostService.PurgePlan:input_type -> devm.host.v1.PurgePlanRequest
+	56,  // 87: devm.host.v1.HostService.Purge:input_type -> devm.host.v1.PurgeRequest
+	58,  // 88: devm.host.v1.HostService.RecipesList:input_type -> devm.host.v1.RecipesListRequest
+	61,  // 89: devm.host.v1.HostService.RecipesSearch:input_type -> devm.host.v1.RecipesSearchRequest
+	63,  // 90: devm.host.v1.HostService.RecipesGet:input_type -> devm.host.v1.RecipesGetRequest
+	65,  // 91: devm.host.v1.HostService.RecipesAssetList:input_type -> devm.host.v1.RecipesAssetListRequest
+	68,  // 92: devm.host.v1.HostService.RecipesAssetGet:input_type -> devm.host.v1.RecipesAssetGetRequest
+	70,  // 93: devm.host.v1.HostService.RecipesSync:input_type -> devm.host.v1.RecipesSyncRequest
+	72,  // 94: devm.host.v1.HostService.RecipesStatus:input_type -> devm.host.v1.RecipesStatusRequest
+	74,  // 95: devm.host.v1.HostService.ValidateProject:input_type -> devm.host.v1.ValidateProjectRequest
+	76,  // 96: devm.host.v1.HostService.RunFunction:input_type -> devm.host.v1.RunFunctionRequest
+	80,  // 97: devm.host.v1.HostService.PassthroughOpen:input_type -> devm.host.v1.PassthroughOpenRequest
+	82,  // 98: devm.host.v1.HostService.PassthroughPending:input_type -> devm.host.v1.PassthroughPendingRequest
+	84,  // 99: devm.host.v1.HostService.PassthroughApprove:input_type -> devm.host.v1.PassthroughApproveRequest
+	86,  // 100: devm.host.v1.HostService.PassthroughDeny:input_type -> devm.host.v1.PassthroughDenyRequest
+	88,  // 101: devm.host.v1.HostService.PassthroughClose:input_type -> devm.host.v1.PassthroughCloseRequest
+	90,  // 102: devm.host.v1.HostService.EgressStatus:input_type -> devm.host.v1.EgressStatusRequest
+	92,  // 103: devm.host.v1.HostService.Denials:input_type -> devm.host.v1.DenialsRequest
+	95,  // 104: devm.host.v1.HostService.ApproveReview:input_type -> devm.host.v1.ApproveReviewRequest
+	101, // 105: devm.host.v1.HostService.Approve:input_type -> devm.host.v1.ApproveRequest
+	103, // 106: devm.host.v1.HostService.Propose:input_type -> devm.host.v1.ProposeRequest
+	105, // 107: devm.host.v1.HostService.VMStatus:input_type -> devm.host.v1.VMStatusRequest
+	107, // 108: devm.host.v1.HostService.SetSSHAuthSock:input_type -> devm.host.v1.SetSSHAuthSockRequest
+	109, // 109: devm.host.v1.HostService.SnapshotCreate:input_type -> devm.host.v1.SnapshotCreateRequest
+	111, // 110: devm.host.v1.HostService.SnapshotRestore:input_type -> devm.host.v1.SnapshotRestoreRequest
+	113, // 111: devm.host.v1.HostService.SnapshotList:input_type -> devm.host.v1.SnapshotListRequest
+	115, // 112: devm.host.v1.HostService.SnapshotPrune:input_type -> devm.host.v1.SnapshotPruneRequest
+	117, // 113: devm.host.v1.HostService.SnapshotShow:input_type -> devm.host.v1.SnapshotShowRequest
+	119, // 114: devm.host.v1.HostService.SnapshotClear:input_type -> devm.host.v1.SnapshotClearRequest
+	121, // 115: devm.host.v1.HostService.StatusAll:input_type -> devm.host.v1.StatusAllRequest
+	128, // 116: devm.host.v1.HostService.Watch:input_type -> devm.host.v1.WatchRequest
+	138, // 117: devm.host.v1.HostService.AdoptProjects:input_type -> devm.host.v1.AdoptProjectsRequest
+	140, // 118: devm.host.v1.HostService.SetProjectAddress:input_type -> devm.host.v1.SetProjectAddressRequest
+	136, // 119: devm.host.v1.HostService.PopResult:input_type -> devm.host.v1.PopResultRequest
+	6,   // 120: devm.host.v1.HostService.StartProject:output_type -> devm.host.v1.StartEvent
+	13,  // 121: devm.host.v1.HostService.CancelStart:output_type -> devm.host.v1.CancelStartResponse
+	15,  // 122: devm.host.v1.HostService.ProjectsBusy:output_type -> devm.host.v1.ProjectsBusyResponse
+	17,  // 123: devm.host.v1.HostService.ResolveProject:output_type -> devm.host.v1.ResolveProjectResponse
+	19,  // 124: devm.host.v1.HostService.AttachProject:output_type -> devm.host.v1.AttachProjectResponse
+	21,  // 125: devm.host.v1.HostService.StopPreview:output_type -> devm.host.v1.StopPreviewResponse
+	23,  // 126: devm.host.v1.HostService.StopProject:output_type -> devm.host.v1.StopEvent
+	26,  // 127: devm.host.v1.HostService.CancelStop:output_type -> devm.host.v1.CancelStopResponse
+	31,  // 128: devm.host.v1.HostService.ReconcileProject:output_type -> devm.host.v1.ReconcileProjectResponse
+	36,  // 129: devm.host.v1.HostService.ProjectStatus:output_type -> devm.host.v1.ProjectStatusResponse
+	38,  // 130: devm.host.v1.HostService.SecretSet:output_type -> devm.host.v1.SecretSetResponse
+	40,  // 131: devm.host.v1.HostService.SecretGet:output_type -> devm.host.v1.SecretGetResponse
+	42,  // 132: devm.host.v1.HostService.SecretList:output_type -> devm.host.v1.SecretListResponse
+	44,  // 133: devm.host.v1.HostService.SecretDelete:output_type -> devm.host.v1.SecretDeleteResponse
+	47,  // 134: devm.host.v1.HostService.VolumeList:output_type -> devm.host.v1.VolumeListEvent
+	51,  // 135: devm.host.v1.HostService.VolumeRemove:output_type -> devm.host.v1.VolumeRemoveResponse
+	53,  // 136: devm.host.v1.HostService.PurgePlan:output_type -> devm.host.v1.PurgePlanResponse
+	57,  // 137: devm.host.v1.HostService.Purge:output_type -> devm.host.v1.PurgeResponse
+	59,  // 138: devm.host.v1.HostService.RecipesList:output_type -> devm.host.v1.RecipesListResponse
+	62,  // 139: devm.host.v1.HostService.RecipesSearch:output_type -> devm.host.v1.RecipesSearchResponse
+	64,  // 140: devm.host.v1.HostService.RecipesGet:output_type -> devm.host.v1.RecipesGetResponse
+	66,  // 141: devm.host.v1.HostService.RecipesAssetList:output_type -> devm.host.v1.RecipesAssetListResponse
+	69,  // 142: devm.host.v1.HostService.RecipesAssetGet:output_type -> devm.host.v1.RecipesAssetGetResponse
+	71,  // 143: devm.host.v1.HostService.RecipesSync:output_type -> devm.host.v1.RecipesSyncResponse
+	73,  // 144: devm.host.v1.HostService.RecipesStatus:output_type -> devm.host.v1.RecipesStatusResponse
+	75,  // 145: devm.host.v1.HostService.ValidateProject:output_type -> devm.host.v1.ValidateProjectResponse
+	79,  // 146: devm.host.v1.HostService.RunFunction:output_type -> devm.host.v1.RunFunctionEvent
+	81,  // 147: devm.host.v1.HostService.PassthroughOpen:output_type -> devm.host.v1.PassthroughOpenResponse
+	83,  // 148: devm.host.v1.HostService.PassthroughPending:output_type -> devm.host.v1.PassthroughPendingResponse
+	85,  // 149: devm.host.v1.HostService.PassthroughApprove:output_type -> devm.host.v1.PassthroughApproveResponse
+	87,  // 150: devm.host.v1.HostService.PassthroughDeny:output_type -> devm.host.v1.PassthroughDenyResponse
+	89,  // 151: devm.host.v1.HostService.PassthroughClose:output_type -> devm.host.v1.PassthroughCloseResponse
+	91,  // 152: devm.host.v1.HostService.EgressStatus:output_type -> devm.host.v1.EgressStatusResponse
+	93,  // 153: devm.host.v1.HostService.Denials:output_type -> devm.host.v1.DenialsResponse
+	96,  // 154: devm.host.v1.HostService.ApproveReview:output_type -> devm.host.v1.ApproveReviewResponse
+	102, // 155: devm.host.v1.HostService.Approve:output_type -> devm.host.v1.ApproveResponse
+	104, // 156: devm.host.v1.HostService.Propose:output_type -> devm.host.v1.ProposeResponse
+	106, // 157: devm.host.v1.HostService.VMStatus:output_type -> devm.host.v1.VMStatusResponse
+	108, // 158: devm.host.v1.HostService.SetSSHAuthSock:output_type -> devm.host.v1.SetSSHAuthSockResponse
+	110, // 159: devm.host.v1.HostService.SnapshotCreate:output_type -> devm.host.v1.SnapshotCreateResponse
+	112, // 160: devm.host.v1.HostService.SnapshotRestore:output_type -> devm.host.v1.SnapshotRestoreResponse
+	114, // 161: devm.host.v1.HostService.SnapshotList:output_type -> devm.host.v1.SnapshotListResponse
+	116, // 162: devm.host.v1.HostService.SnapshotPrune:output_type -> devm.host.v1.SnapshotPruneResponse
+	118, // 163: devm.host.v1.HostService.SnapshotShow:output_type -> devm.host.v1.SnapshotShowResponse
+	120, // 164: devm.host.v1.HostService.SnapshotClear:output_type -> devm.host.v1.SnapshotClearResponse
+	122, // 165: devm.host.v1.HostService.StatusAll:output_type -> devm.host.v1.StatusAllResponse
+	129, // 166: devm.host.v1.HostService.Watch:output_type -> devm.host.v1.WatchEvent
+	139, // 167: devm.host.v1.HostService.AdoptProjects:output_type -> devm.host.v1.AdoptProjectsResponse
+	141, // 168: devm.host.v1.HostService.SetProjectAddress:output_type -> devm.host.v1.SetProjectAddressResponse
+	137, // 169: devm.host.v1.HostService.PopResult:output_type -> devm.host.v1.PopResultResponse
+	120, // [120:170] is the sub-list for method output_type
+	70,  // [70:120] is the sub-list for method input_type
+	70,  // [70:70] is the sub-list for extension type_name
+	70,  // [70:70] is the sub-list for extension extendee
+	0,   // [0:70] is the sub-list for field type_name
 }
 
 func init() { file_devm_host_v1_host_proto_init() }
@@ -9342,42 +9392,40 @@ func file_devm_host_v1_host_proto_init() {
 		(*VolumeListEvent_Failure)(nil),
 	}
 	file_devm_host_v1_host_proto_msgTypes[44].OneofWrappers = []any{}
-	file_devm_host_v1_host_proto_msgTypes[47].OneofWrappers = []any{}
-	file_devm_host_v1_host_proto_msgTypes[50].OneofWrappers = []any{}
+	file_devm_host_v1_host_proto_msgTypes[49].OneofWrappers = []any{}
 	file_devm_host_v1_host_proto_msgTypes[53].OneofWrappers = []any{}
-	file_devm_host_v1_host_proto_msgTypes[65].OneofWrappers = []any{}
-	file_devm_host_v1_host_proto_msgTypes[67].OneofWrappers = []any{}
-	file_devm_host_v1_host_proto_msgTypes[71].OneofWrappers = []any{
+	file_devm_host_v1_host_proto_msgTypes[56].OneofWrappers = []any{}
+	file_devm_host_v1_host_proto_msgTypes[68].OneofWrappers = []any{}
+	file_devm_host_v1_host_proto_msgTypes[70].OneofWrappers = []any{}
+	file_devm_host_v1_host_proto_msgTypes[74].OneofWrappers = []any{
 		(*RunFunctionEvent_Waiting)(nil),
 		(*RunFunctionEvent_Result)(nil),
 		(*RunFunctionEvent_Failure)(nil),
 	}
-	file_devm_host_v1_host_proto_msgTypes[75].OneofWrappers = []any{}
-	file_devm_host_v1_host_proto_msgTypes[83].OneofWrappers = []any{}
-	file_devm_host_v1_host_proto_msgTypes[88].OneofWrappers = []any{}
+	file_devm_host_v1_host_proto_msgTypes[78].OneofWrappers = []any{}
+	file_devm_host_v1_host_proto_msgTypes[86].OneofWrappers = []any{}
 	file_devm_host_v1_host_proto_msgTypes[91].OneofWrappers = []any{}
-	file_devm_host_v1_host_proto_msgTypes[93].OneofWrappers = []any{}
 	file_devm_host_v1_host_proto_msgTypes[94].OneofWrappers = []any{}
-	file_devm_host_v1_host_proto_msgTypes[95].OneofWrappers = []any{}
+	file_devm_host_v1_host_proto_msgTypes[96].OneofWrappers = []any{}
+	file_devm_host_v1_host_proto_msgTypes[97].OneofWrappers = []any{}
 	file_devm_host_v1_host_proto_msgTypes[98].OneofWrappers = []any{}
-	file_devm_host_v1_host_proto_msgTypes[103].OneofWrappers = []any{}
-	file_devm_host_v1_host_proto_msgTypes[105].OneofWrappers = []any{}
-	file_devm_host_v1_host_proto_msgTypes[109].OneofWrappers = []any{}
-	file_devm_host_v1_host_proto_msgTypes[115].OneofWrappers = []any{}
-	file_devm_host_v1_host_proto_msgTypes[116].OneofWrappers = []any{}
-	file_devm_host_v1_host_proto_msgTypes[117].OneofWrappers = []any{}
+	file_devm_host_v1_host_proto_msgTypes[101].OneofWrappers = []any{}
+	file_devm_host_v1_host_proto_msgTypes[106].OneofWrappers = []any{}
+	file_devm_host_v1_host_proto_msgTypes[108].OneofWrappers = []any{}
+	file_devm_host_v1_host_proto_msgTypes[112].OneofWrappers = []any{}
+	file_devm_host_v1_host_proto_msgTypes[118].OneofWrappers = []any{}
 	file_devm_host_v1_host_proto_msgTypes[119].OneofWrappers = []any{}
 	file_devm_host_v1_host_proto_msgTypes[120].OneofWrappers = []any{}
-	file_devm_host_v1_host_proto_msgTypes[121].OneofWrappers = []any{}
-	file_devm_host_v1_host_proto_msgTypes[123].OneofWrappers = []any{
+	file_devm_host_v1_host_proto_msgTypes[122].OneofWrappers = []any{}
+	file_devm_host_v1_host_proto_msgTypes[124].OneofWrappers = []any{
 		(*WatchEvent_Project)(nil),
 		(*WatchEvent_ProjectGone)(nil),
 		(*WatchEvent_Synced)(nil),
 		(*WatchEvent_Pop)(nil),
 	}
-	file_devm_host_v1_host_proto_msgTypes[124].OneofWrappers = []any{}
-	file_devm_host_v1_host_proto_msgTypes[127].OneofWrappers = []any{}
-	file_devm_host_v1_host_proto_msgTypes[130].OneofWrappers = []any{}
+	file_devm_host_v1_host_proto_msgTypes[125].OneofWrappers = []any{}
+	file_devm_host_v1_host_proto_msgTypes[128].OneofWrappers = []any{}
+	file_devm_host_v1_host_proto_msgTypes[131].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

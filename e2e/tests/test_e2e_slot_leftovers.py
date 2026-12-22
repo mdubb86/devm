@@ -1,11 +1,6 @@
 """Offline tests for the e2e-slot leftover sweep (e2e/scripts/sweep.sh:
-_e2e_slot_leftovers, purge_e2e_slot_leftovers): stray mutagen daemons,
-orphaned softnet control sockets and stale e2e temp dirs.
-
-The mutagen daemons are perl stand-ins that rewrite their argv to
-`mutagen daemon run`, hold a file in the slot's daemon dir open and, like
-mutagen (pinned by e2e/test_mutagen_contract_16_stray_daemon_on_deleted_dir.py),
-unlink the daemon.sock path when they get SIGTERM.
+_e2e_slot_leftovers, purge_e2e_slot_leftovers): orphaned softnet control
+sockets, stale e2e temp dirs and e2e projects' kept files.
 """
 from __future__ import annotations
 
@@ -27,21 +22,9 @@ pytestmark = pytest.mark.selftest
 
 SWEEP = Path(__file__).resolve().parents[1] / "scripts" / "sweep.sh"
 
-_FAKE_DAEMON = r'''
-$0 = "mutagen daemon run";
-open(my $held, "<", $ARGV[0]) or die "open $ARGV[0]: $!";
-$SIG{TERM} = sub { unlink $ARGV[1]; exit 0 };
-sleep 1 while 1;
-'''
-
-
 def _sweep(env: dict, script: str) -> subprocess.CompletedProcess:
     return subprocess.run(["bash", "-c", f'source "{SWEEP}"; {script}'],
                           env=env, capture_output=True, text=True, timeout=60)
-
-
-def _alive(p: subprocess.Popen) -> bool:
-    return p.poll() is None
 
 
 def _wait(cond, timeout=10.0) -> bool:
@@ -70,82 +53,12 @@ def slot(tmp_path: Path):
     gotmp.mkdir()
     env = {**sandbox_home_env(root), "E2E_SELFTEST_SOFTNET_DIR": str(softnet),
            "TMPDIR": str(tmpdir), "GOTMPDIR": str(gotmp)}
-    procs: list[subprocess.Popen] = []
-    yield rundir, softnet, tmpdir, env, procs
-    for p in procs:
-        if _alive(p):
-            p.kill()
-            p.wait()
+    yield rundir, softnet, tmpdir, env
     shutil.rmtree(softnet, ignore_errors=True)
 
 
-def _fake_daemon(procs: list, held: Path, sock: Path) -> subprocess.Popen:
-    p = subprocess.Popen(["perl", "-e", _FAKE_DAEMON, str(held), str(sock)])
-    procs.append(p)
-
-    def holds() -> bool:
-        r = subprocess.run(["lsof", "-p", str(p.pid), "-Fn"], capture_output=True, text=True)
-        title = subprocess.run(["ps", "-o", "command=", "-p", str(p.pid)],
-                               capture_output=True, text=True).stdout
-        return f"n{held}" in r.stdout and title.startswith("mutagen daemon run")
-
-    assert _wait(holds), "the stand-in daemon never opened its file"
-    return p
-
-
-def test_a_stray_daemon_is_killed_without_unlinking_the_live_socket(slot):
-    rundir, _, _, env, procs = slot
-    daemon_dir = rundir / "mutagen" / "data" / "daemon"
-    daemon_dir.mkdir(parents=True)
-    (daemon_dir / "daemon.lock").touch()
-    stray = _fake_daemon(procs, daemon_dir / "daemon.lock", daemon_dir / "daemon.sock")
-
-    # The runtime dir is deleted under the stray, and the next install's
-    # daemon starts on fresh files at the same paths.
-    shutil.rmtree(rundir / "mutagen")
-    daemon_dir.mkdir(parents=True)
-    (daemon_dir / "daemon.lock").touch()
-    live_sock = daemon_dir / "daemon.sock"
-    live_sock.touch()
-    live = _fake_daemon(procs, daemon_dir / "daemon.lock", live_sock)
-
-    # Another identity's daemon: nothing open in this slot.
-    other_dir = rundir.parent / "devm" / "mutagen" / "data" / "daemon"
-    other_dir.mkdir(parents=True)
-    (other_dir / "daemon.lock").touch()
-    other = _fake_daemon(procs, other_dir / "daemon.lock", other_dir / "daemon.sock")
-
-    listed = _sweep(env, "_e2e_slot_leftovers")
-    assert listed.returncode == 0, listed.stderr
-    lines = listed.stdout.splitlines()
-    assert len(lines) == 1 and lines[0].startswith(f"mutagen\t{stray.pid} "), listed.stdout
-
-    r = _sweep(env, "purge_e2e_slot_leftovers")
-    assert r.returncode == 0, r.stderr
-    assert "removing e2e-slot leftovers" in r.stderr
-    assert _wait(lambda: not _alive(stray)), "the stray daemon is still running"
-    assert stray.returncode == -signal.SIGKILL, \
-        f"stray stopped by {stray.returncode}, not SIGKILL"
-    assert live_sock.exists(), "the stray's exit unlinked the live daemon's socket"
-    assert _alive(live)
-    assert _alive(other)
-
-
-def test_no_live_daemon_still_finds_the_stray(slot):
-    rundir, _, _, env, procs = slot
-    daemon_dir = rundir / "mutagen" / "data" / "daemon"
-    daemon_dir.mkdir(parents=True)
-    (daemon_dir / "daemon.lock").touch()
-    stray = _fake_daemon(procs, daemon_dir / "daemon.lock", daemon_dir / "daemon.sock")
-    shutil.rmtree(rundir / "mutagen")
-
-    r = _sweep(env, "purge_e2e_slot_leftovers")
-    assert r.returncode == 0, r.stderr
-    assert _wait(lambda: not _alive(stray)), "the stray daemon is still running"
-
-
 def test_an_unheld_softnet_socket_goes_and_a_held_one_stays(slot):
-    _, softnet, _, env, _ = slot
+    _, softnet, _, env = slot
     orphan = softnet / "aaaa.sock"
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.bind(str(orphan))
@@ -165,7 +78,7 @@ def test_an_unheld_softnet_socket_goes_and_a_held_one_stays(slot):
 
 
 def test_e2e_temp_dirs_go_even_locked_and_the_registry_stays(slot):
-    _, _, tmpdir, env, _ = slot
+    _, _, tmpdir, env = slot
     ws = tmpdir / "devm-e2e-some-test-1a2b3c4d"
     ws.mkdir()
     locked = ws / "devm.yaml"
@@ -190,7 +103,7 @@ def test_e2e_temp_dirs_go_even_locked_and_the_registry_stays(slot):
 
 
 def test_a_leftover_that_cannot_be_removed_fails_the_sweep(slot):
-    _, _, tmpdir, env, _ = slot
+    _, _, tmpdir, env = slot
     ws = tmpdir / "devm-e2e-stuck-0000"
     ws.mkdir()
     (ws / "f").touch()
@@ -206,10 +119,9 @@ def test_a_leftover_that_cannot_be_removed_fails_the_sweep(slot):
         tmpdir.chmod(0o700)
 
 
-@pytest.mark.parametrize("kind", ["tmp", "kept"])
-def test_a_read_only_leftover_is_opened_up_and_removed(slot, kind):
-    rundir, _, tmpdir, env, _ = slot
-    left = {"tmp": tmpdir / "devm-e2e-ro-0000", "kept": rundir / "e2e-ro-0000"}[kind]
+def test_a_read_only_leftover_is_opened_up_and_removed(slot):
+    _, _, tmpdir, env = slot
+    left = tmpdir / "devm-e2e-ro-0000"
     # A Go module cache: read-only dirs, one not even listable.
     (left / "mod" / "pkg").mkdir(parents=True)
     (left / "mod" / "pkg" / "f.go").touch()
@@ -221,7 +133,7 @@ def test_a_read_only_leftover_is_opened_up_and_removed(slot, kind):
     try:
         r = _sweep(env, "purge_e2e_slot_leftovers")
         assert r.returncode == 0, r.stderr
-        assert f"{kind}\t{left}" in r.stderr
+        assert f"tmp\t{left}" in r.stderr
         assert not left.exists()
     finally:
         if left.exists():
@@ -229,7 +141,7 @@ def test_a_read_only_leftover_is_opened_up_and_removed(slot, kind):
 
 
 def test_refuses_a_softnet_dir_that_is_not_e2e(slot):
-    _, _, _, env, _ = slot
+    _, _, _, env = slot
     prod = f"/tmp/devm-softnet-{os.getuid()}"
     r = _sweep({**env, "E2E_SELFTEST_SOFTNET_DIR": prod}, "purge_e2e_slot_leftovers")
     assert r.returncode != 0
@@ -237,7 +149,7 @@ def test_refuses_a_softnet_dir_that_is_not_e2e(slot):
 
 
 def test_the_selftest_softnet_hook_is_refused_outside_selftests(slot):
-    _, _, _, env, _ = slot
+    _, _, _, env = slot
     env = {k: v for k, v in env.items() if k != "E2E_SELFTEST"}
     r = _sweep(env, "purge_e2e_slot_leftovers")
     assert r.returncode != 0
@@ -245,7 +157,7 @@ def test_the_selftest_softnet_hook_is_refused_outside_selftests(slot):
 
 
 def test_the_softnet_dir_is_the_e2e_identitys(slot):
-    _, _, _, env, _ = slot
+    _, _, _, env = slot
     env = {k: v for k, v in env.items() if k != "E2E_SELFTEST_SOFTNET_DIR"}
     r = _sweep(env, '_e2e_slot && printf "%s" "$E2E_SOFTNET_DIR"')
     assert r.returncode == 0, r.stderr
@@ -253,14 +165,14 @@ def test_the_softnet_dir_is_the_e2e_identitys(slot):
 
 
 def test_the_slot_is_the_e2e_identitys_under_home(slot):
-    rundir, _, _, env, _ = slot
+    rundir, _, _, env = slot
     r = _sweep(env, '_e2e_slot && printf "%s" "$E2E_RUNDIR"')
     assert r.returncode == 0, r.stderr
     assert r.stdout == str(rundir)
 
 
 def test_ambient_slot_values_do_not_stand_in_for_the_tool(slot):
-    rundir, _, _, env, _ = slot
+    rundir, _, _, env = slot
     stray = "RUNTIME_DIR=/nowhere/devm-e2e\nSOFTNET_SOCK_DIR=/nowhere/devm-e2e-softnet-0"
     r = _sweep({**env, "E2E_SLOT_VALUES": stray}, '_e2e_slot && printf "%s" "$E2E_RUNDIR"')
     assert r.returncode == 0, r.stderr
@@ -268,7 +180,7 @@ def test_ambient_slot_values_do_not_stand_in_for_the_tool(slot):
 
 
 def test_a_slot_that_cannot_be_read_fails_the_sweep(slot):
-    _, _, _, env, _ = slot
+    _, _, _, env = slot
     # No go on PATH: tools/e2e-slot cannot run.
     r = _sweep({**env, "PATH": "/usr/bin:/bin"}, "purge_e2e_slot_leftovers")
     assert r.returncode != 0
@@ -276,7 +188,7 @@ def test_a_slot_that_cannot_be_read_fails_the_sweep(slot):
 
 
 def test_slot_leftovers_are_recorded_as_leaked(slot):
-    _, _, tmpdir, env, _ = slot
+    _, _, tmpdir, env = slot
     ws = tmpdir / "devm-e2e-left-0000"
     ws.mkdir()
     r = _sweep(env, "purge_e2e_slot_leftovers || exit 9; e2e_report_leaks")
@@ -326,7 +238,7 @@ def orphans():
 
 
 def test_a_process_that_exits_on_term_is_not_killed(slot, orphans):
-    _, softnet, _, env, _ = slot
+    _, softnet, _, env = slot
     pid = _softnet_standin(softnet / "term.sock", "default")
     orphans.append(pid)
     r = _sweep({**env, "E2E_TERM_WAIT": "5"}, f"_e2e_stop_procs {pid}")
@@ -338,7 +250,7 @@ def test_a_process_that_exits_on_term_is_not_killed(slot, orphans):
 def test_stopping_only_processes_that_are_already_gone_succeeds_under_bash_3(slot):
     # macOS's /bin/bash 3.2 treats expanding an empty array as an unbound
     # variable under set -u; every pid here is gone, so nothing is left to stop.
-    _, _, _, env, _ = slot
+    _, _, _, env = slot
     gone = subprocess.Popen(["true"])
     gone.wait()
     r = subprocess.run(
@@ -349,7 +261,7 @@ def test_stopping_only_processes_that_are_already_gone_succeeds_under_bash_3(slo
 
 
 def test_a_softnet_that_needs_sigkill_has_its_socket_removed(slot, orphans):
-    _, softnet, _, env, _ = slot
+    _, softnet, _, env = slot
     sock = softnet / "wedged.sock"
     pid = _softnet_standin(sock, "ignore")
     orphans.append(pid)
@@ -361,7 +273,7 @@ def test_a_softnet_that_needs_sigkill_has_its_socket_removed(slot, orphans):
 
 
 def test_a_softnet_whose_path_is_bound_again_is_killed_not_termed(slot, orphans):
-    _, softnet, _, env, _ = slot
+    _, softnet, _, env = slot
     sock = softnet / "rebound.sock"
     pid = _softnet_standin(sock, "unlink")
     orphans.append(pid)
@@ -380,7 +292,7 @@ def test_a_softnet_whose_path_is_bound_again_is_killed_not_termed(slot, orphans)
 
 
 def test_a_process_that_survives_sigkill_fails_the_sweep(slot):
-    _, _, _, env, _ = slot
+    _, _, _, env = slot
     # A zombie: its parent never reaps it, so no signal makes it go.
     parent = subprocess.Popen(
         ["perl", "-e", '$| = 1; my $c = fork(); if ($c == 0) { exit 0 } print "$c\\n"; sleep 300'],
@@ -411,32 +323,8 @@ def test_the_live_socket_dir_is_never_a_temp_leftover(tmp_path):
         shutil.rmtree(parent)
 
 
-def test_a_daemon_creating_the_lock_during_the_check_is_not_a_stray(slot):
-    rundir, _, _, env, procs = slot
-    daemon_dir = rundir / "mutagen" / "data" / "daemon"
-    daemon_dir.mkdir(parents=True)
-    lock, trigger, ready = daemon_dir / "daemon.lock", rundir / "trigger", rundir / "ready"
-    # The slot's first daemon: it creates and opens the lock only once
-    # the check has listed it.
-    p = subprocess.Popen(["perl", "-e", r'''
-        $0 = "mutagen daemon run";
-        sleep 0.05 until -e $ARGV[1];
-        open(my $held, ">>", $ARGV[0]) or die;
-        open(my $r, ">", $ARGV[2]); close $r;
-        sleep 1 while 1;
-    ''', str(lock), str(trigger), str(ready)])
-    procs.append(p)
-    assert _wait(lambda: subprocess.run(["ps", "-o", "command=", "-p", str(p.pid)],
-                                        capture_output=True, text=True).stdout.startswith("mutagen daemon run"))
-    script = (f'pgrep() {{ command pgrep "$@"; local rc=$?; touch "{trigger}"; '
-              f'while [ ! -e "{ready}" ]; do sleep 0.05; done; return $rc; }}; _e2e_slot_leftovers')
-    r = _sweep(env, script)
-    assert r.returncode == 0, r.stderr
-    assert "mutagen" not in r.stdout, r.stdout
-
-
 def test_kept_files_of_e2e_projects_go_and_are_recorded_as_leaked(slot):
-    rundir, _, _, env, _ = slot
+    rundir, _, _, env = slot
     (rundir / "secrets").mkdir()
     (rundir / "ssh").mkdir()
     kept = [
@@ -483,7 +371,7 @@ def _record(folders: Path, key: str, project: str) -> Path:
 
 
 def test_this_runs_project_logs_and_folder_records_are_leaked(slot):
-    rundir, _, tmpdir, env, _ = slot
+    rundir, _, tmpdir, env = slot
     stores = Path(env["HOME"]) / "Library" / "Logs" / "devm-e2e" / "store"
     folders = rundir / "state" / "folders"
     folders.mkdir(parents=True)
@@ -546,7 +434,7 @@ def test_this_runs_project_logs_and_folder_records_are_leaked(slot):
 
 
 def test_without_a_run_scope_logs_and_folder_records_are_not_looked_for(slot):
-    rundir, _, _, env, _ = slot
+    rundir, _, _, env = slot
     stores = Path(env["HOME"]) / "Library" / "Logs" / "devm-e2e" / "store"
     folders = rundir / "state" / "folders"
     folders.mkdir(parents=True)

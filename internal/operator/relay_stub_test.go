@@ -202,6 +202,10 @@ func (s *relayStub) VolumeList(req *hostv1.VolumeListRequest, stream hostv1.Host
 	return stubStream(s, req, stream)
 }
 
+func (s *relayStub) VolumeRemove(ctx context.Context, req *hostv1.VolumeRemoveRequest) (*hostv1.VolumeRemoveResponse, error) {
+	return stubUnary[*hostv1.VolumeRemoveResponse](ctx, s, req)
+}
+
 func (s *relayStub) PurgePlan(ctx context.Context, req *hostv1.PurgePlanRequest) (*hostv1.PurgePlanResponse, error) {
 	return stubUnary[*hostv1.PurgePlanResponse](ctx, s, req)
 }

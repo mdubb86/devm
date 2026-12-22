@@ -10,8 +10,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/mdubb86/devm/internal/mutagen/syncname"
-	"github.com/mdubb86/devm/internal/projectdir"
+	"github.com/mdubb86/devm/internal/projectname"
 	"gopkg.in/yaml.v3"
 )
 
@@ -47,7 +46,8 @@ type SecretRef struct {
 // does not propagate through node.Decode calls inside UnmarshalYAML,
 // so each such type has to enforce its own known-key check to catch
 // typos. `kind` names the type for the error message
-// (`unknown field %q at <kind>`).
+// (`unknown field %q at <kind>`). A key removedNestedKeys lists for
+// kind says what replaced it.
 func rejectUnknownYAMLKeys(node *yaml.Node, kind string, known []string) error {
 	set := make(map[string]bool, len(known))
 	for _, k := range known {
@@ -55,13 +55,31 @@ func rejectUnknownYAMLKeys(node *yaml.Node, kind string, known []string) error {
 	}
 	for i := 0; i+1 < len(node.Content); i += 2 {
 		key := node.Content[i].Value
-		if !set[key] {
-			return fmt.Errorf(
-				"unknown field %q at %s (line %d) — valid: %s",
-				key, kind, node.Content[i].Line, strings.Join(known, ", "))
+		if set[key] {
+			continue
 		}
+		if hint, ok := removedNestedKeys[kind][key]; ok {
+			return fmt.Errorf("unknown field %q at %s (line %d) — %s", key, kind, node.Content[i].Line, hint)
+		}
+		return fmt.Errorf(
+			"unknown field %q at %s (line %d) — valid: %s",
+			key, kind, node.Content[i].Line, strings.Join(known, ", "))
 	}
 	return nil
+}
+
+// removedNestedKeys names, by the kind rejectUnknownYAMLKeys gives the
+// entry, keys removed from a repos: or volumes: entry, with what
+// replaced each, as removedTopLevelKeys does for top-level keys.
+var removedNestedKeys = map[string]map[string]string{
+	"repo": {
+		"ignore": "`repos.<name>.ignore` was removed — a repo lives only in the guest, as its own checkout, so nothing syncs to filter",
+		"volume": "`repos.<name>.volume` was removed — every repo is on its own volume image now",
+	},
+	"volume": {
+		"label":  "`volumes.<name>.label` was removed — a volume is named by its key under `volumes:`, and mounted at its `path`",
+		"ignore": "`volumes.<name>.ignore` was removed — a volume lives only in the guest, so nothing syncs to filter",
+	},
 }
 
 // EnvValue is either a literal string or a SecretRef. devm.yaml's
@@ -122,10 +140,23 @@ func (e EnvValue) Render() string {
 	return e.Literal
 }
 
-// volumeNameRE matches valid volume names. Enforced at load time
-// because names become the mount tag suffix (`vol_<name>`) and a
-// filesystem path segment; both need to be safe.
-var volumeNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
+// MaxVolumeNameLen caps a repo or volume name. Each name becomes its
+// image's file name, <name>.img, and the guest's mount staging
+// directory, /run/devm-volumes/<name>: 64 keeps both, and any snapshot
+// or other file named from it, far inside the 255-byte file-name limit
+// of APFS and ext4.
+const MaxVolumeNameLen = 64
+
+// volumeNameRE matches valid repo and volume names. Enforced at load
+// time because each name becomes its volume image's file name.
+var volumeNameRE = regexp.MustCompile(fmt.Sprintf(`^[a-z0-9][a-z0-9._-]{0,%d}$`, MaxVolumeNameLen-1))
+
+// volumeNameRule is how a repo or volume name that volumeNameRE refuses
+// is told what a name must be.
+var volumeNameRule = fmt.Sprintf("must match [a-z0-9][a-z0-9._-]* and be at most %d characters", MaxVolumeNameLen)
+
+// ValidVolumeName reports whether name is a valid repo or volume name.
+func ValidVolumeName(name string) bool { return volumeNameRE.MatchString(name) }
 
 // validateVolumes checks the top-level Volumes map. Emitted errors
 // name the offending volume key so users see exactly which entry to
@@ -147,7 +178,15 @@ func (c Config) validateVolumes(macCwd string) error {
 			return fmt.Errorf("volumes: name must not be empty")
 		}
 		if !volumeNameRE.MatchString(name) {
-			return fmt.Errorf(`volumes: name %q must match [a-z0-9][a-z0-9._-]*`, name)
+			return fmt.Errorf("volumes: name %q %s", name, volumeNameRule)
+		}
+		if _, ok := c.Repos[name]; ok {
+			return fmt.Errorf("volumes.%s: %q is both a repo and a volume; repos and volumes share one namespace", name, name)
+		}
+		if s := c.Volumes[name].Size; s != nil {
+			if _, err := ParseVolumeSize(*s); err != nil {
+				return fmt.Errorf("volumes.%s: %w", name, err)
+			}
 		}
 		path := c.Volumes[name].Path
 		if path == "" {
@@ -176,8 +215,8 @@ func (c Config) validateVolumes(macCwd string) error {
 
 	// Third: no overlap with a repo clone. Every repo is cloned at
 	// GuestHomeDir/<label>, so a volume at GuestHomeDir or above it
-	// would sync over every clone, and one at a clone or inside it
-	// would sync over that repo's files. A URL-nil primary's label
+	// would be mounted over every clone, and one at a clone or inside it
+	// over that repo's files. A URL-nil primary's label
 	// comes from the Mac cwd; with macCwd unknown (plain Validate)
 	// that one clone path is skipped.
 	repoNames := make([]string, 0, len(c.Repos))
@@ -562,8 +601,8 @@ func (p Project) Validate() error {
 	if strings.ContainsAny(p.Name, "/\\") || strings.Contains(p.Name, "..") {
 		return fmt.Errorf("project.name %q: '/', '\\', and '..' not allowed", p.Name)
 	}
-	if err := syncname.CheckName(p.Name); err != nil {
-		return fmt.Errorf("project.name %q cannot name the project's mutagen sessions: %w", p.Name, err)
+	if err := projectname.CheckName(p.Name); err != nil {
+		return fmt.Errorf("project.name %q: %w", p.Name, err)
 	}
 	if ReservedProjectIDs[p.Name] {
 		return fmt.Errorf("project.name %q collides with a devm-internal storage dir — pick another name", p.Name)
@@ -631,7 +670,7 @@ func CheckUnknownKeys(data []byte) error {
 		}
 	}
 	if g, ok := raw["guest"].(map[string]any); ok {
-		if err := rejectUnknown(g, []string{"propose", "passthrough"}, "guest"); err != nil {
+		if err := rejectUnknown(g, []string{"passthrough"}, "guest"); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -652,8 +691,8 @@ var removedTopLevelKeys = map[string]string{
 	"install":     "`install:` was removed — provision from `devm.sh` (sourced by `repos`) instead",
 	"startup":     "`startup:` was removed — provision from `devm.sh` (sourced by `repos`) instead",
 	"scripts":     "`scripts:` was removed — inline into `devm.sh` instead",
-	"mounts":      "`mounts:` was removed — use `repos:` for workspace sync and `volumes:` for named caches",
-	"masks":       "`masks:` was removed — mutagen-backed `repos:` eliminates the Mac/guest file collisions it papered over",
+	"mounts":      "`mounts:` was removed — use `repos:` for code checkouts and `volumes:` for data that persists",
+	"masks":       "`masks:` was removed — `repos:` live only in the guest, so there are no Mac/guest file collisions to mask",
 	"config_lock": "`config_lock:` was removed — the `devm approve` gate (see `devm approve --help`) replaces it",
 }
 
@@ -987,17 +1026,11 @@ type Config struct {
 	SSH *[]string `yaml:"ssh,omitempty"`
 }
 
-// Guest gates capabilities exposed to the guest's devm. Each field is optional; a nil field means the default
-// (true). Only two request classes exist right now — propose and
-// passthrough — because those are the two things the guest can ask the
-// daemon to do on the Mac side that a human would care about
-// authorizing.
+// Guest gates capabilities exposed to the guest's devm. Each field is
+// optional; a nil field means the default (true). Passthrough is the one
+// request the guest can ask the daemon for on the Mac side that a human
+// would care about authorizing.
 type Guest struct {
-	// Propose controls whether `devm propose` may signal devm.yaml /
-	// devm.sh / devm.me.yaml / devm.me.sh edits from the guest.
-	// Nil ⇒ true.
-	Propose *bool `yaml:"propose,omitempty"`
-
 	// Passthrough controls whether `devm passthrough <duration> --reason ...`
 	// may register a passthrough-window request pending human
 	// approval on the Mac side. Nil ⇒ true.
@@ -1008,15 +1041,6 @@ type Guest struct {
 // nil Docker block means off; an explicit Enabled=false means off.
 func (c Config) DockerEnabled() bool {
 	return c.Docker != nil && c.Docker.Enabled
-}
-
-// GuestProposeAllowed reports whether `devm propose` is enabled for
-// this project. Defaults to true when Guest.Propose is unset.
-func (c *Config) GuestProposeAllowed() bool {
-	if c.Guest.Propose == nil {
-		return true
-	}
-	return *c.Guest.Propose
 }
 
 // GuestPassthroughAllowed reports whether `devm passthrough` is
@@ -1091,7 +1115,7 @@ var ReservedServicePrefixes = []string{"devm-", "gdevm-"}
 // never treats one as a project's directory.
 var ReservedProjectIDs = map[string]bool{
 	"bin": true, "state": true, "iron-proxy": true,
-	"mutagen": true, "mutagen-ssh-dir": true, "ssh": true, "secrets": true,
+	"ssh": true, "secrets": true,
 	"ca": true, "softnet-bin": true, "volumes": true, "recipes": true,
 }
 
@@ -1173,19 +1197,18 @@ func PrimaryRepoName(repos map[string]RepoConfig) string {
 	return ""
 }
 
-// SanitizeDerivedLabel strips a leading '.' from a derived-label leaf
-// so common dotfile-rooted paths (e.g. /home/devm/.claude, whose leaf
-// `.claude` mutagen rejects) produce a usable default. Applied only to
-// derivations; explicit `label:` values are pass-through and validated
-// as-is by validateLabels.
+// SanitizeDerivedLabel strips a leading '.' from a derived-label leaf,
+// so a dot-named checkout folder still gets a visible guest directory.
+// Applied only to derivations; an explicit `label:` is used as written.
 func SanitizeDerivedLabel(leaf string) string {
 	return strings.TrimPrefix(leaf, ".")
 }
 
-// ResolveLabel returns the mutagen sync label for one repos.<name>
-// entry: an explicit `label:` always wins; else a repo with a URL
-// uses BareCloneName; else (the URL-nil primary) the basename of
-// macCwd, sanitized to strip a leading dot.
+// ResolveLabel returns the guest directory name for one repos.<name>
+// entry (its guest path is GuestHomeDir/<label>): an explicit `label:`
+// always wins; else a repo with a URL uses BareCloneName; else (the
+// URL-nil primary) the basename of macCwd, sanitized to strip a
+// leading dot.
 func (r RepoConfig) ResolveLabel(macCwd string) string {
 	if r.Label != nil {
 		return *r.Label
@@ -1198,15 +1221,43 @@ func (r RepoConfig) ResolveLabel(macCwd string) string {
 
 // PrimaryGuestPath returns cfg's primary repo's guest-side path
 // (`/home/devm/<label>`), or "" if no repo is declared. This is the
-// path that $WORKSPACE expands to in cfg.Env — under mutagen-volumes
-// the guest workspace lives at a label-derived path, not the Mac
-// project directory's absolute path.
+// path that $WORKSPACE expands to in cfg.Env — the guest workspace
+// lives at a label-derived path, not the Mac project directory's
+// absolute path.
 func (c *Config) PrimaryGuestPath(macCwd string) string {
 	name := PrimaryRepoName(c.Repos)
 	if name == "" {
 		return ""
 	}
 	return filepath.Join(GuestHomeDir, c.Repos[name].ResolveLabel(macCwd))
+}
+
+// VolumeNames returns every repo and volume name, sorted ascending:
+// the order their volume images attach to the VM.
+func (c Config) VolumeNames() []string {
+	names := make([]string, 0, len(c.Repos)+len(c.Volumes))
+	for n := range c.Repos {
+		names = append(names, n)
+	}
+	for n := range c.Volumes {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// VolumeGuestPath returns where the repo or volume called name mounts
+// in the guest, as a clean path: GuestHomeDir/<label> for a repo, the
+// declared path for a volume. It panics on a name that is neither,
+// which is a caller bug.
+func (c Config) VolumeGuestPath(name, macCwd string) string {
+	if r, ok := c.Repos[name]; ok {
+		return filepath.Join(GuestHomeDir, r.ResolveLabel(macCwd))
+	}
+	if v, ok := c.Volumes[name]; ok {
+		return filepath.Clean(v.Path)
+	}
+	panic(fmt.Sprintf("schema: %q is neither a repo nor a volume", name))
 }
 
 // BareCloneName derives a repo's default label from its clone URL:
@@ -1223,17 +1274,10 @@ func BareCloneName(url string) string {
 	return trimmed
 }
 
-// cwdLabelPlaceholder is the label derived for a URL-nil primary repo
-// when macCwd is unknown. Production callers always resolve through
-// ValidateWithRoot, which supplies the real Mac cwd; this placeholder
-// only surfaces when Validate() is called directly (unit tests).
-const cwdLabelPlaceholder = "__cwd__"
-
-// validateRepos enforces primary determination across Config.Repos:
-// either exactly one entry is marked `primary: true`, or exactly one
-// entry omits `url:` (implying primary — its URL derives from
-// `git remote get-url origin` in the Mac cwd). The resolved primary
-// must not have `volume: false`.
+// validateRepos checks each repo's name and size, and enforces primary
+// determination across Config.Repos: either exactly one entry is marked
+// `primary: true`, or exactly one entry omits `url:` (implying primary
+// — its URL derives from `git remote get-url origin` in the Mac cwd).
 func (c *Config) validateRepos() error {
 	if len(c.Repos) == 0 {
 		return nil
@@ -1243,6 +1287,17 @@ func (c *Config) validateRepos() error {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+
+	for _, name := range names {
+		if !volumeNameRE.MatchString(name) {
+			return fmt.Errorf("repos: name %q %s", name, volumeNameRule)
+		}
+		if s := c.Repos[name].Size; s != nil {
+			if _, err := ParseVolumeSize(*s); err != nil {
+				return fmt.Errorf("repos.%s: %w", name, err)
+			}
+		}
+	}
 
 	var explicitPrimary []string
 	var urlNilKeys []string
@@ -1271,11 +1326,6 @@ func (c *Config) validateRepos() error {
 		return fmt.Errorf("repos: multiple entries without a `url:` (%v) — mark exactly one `primary: true`", urlNilKeys)
 	}
 
-	primary := c.Repos[primaryName]
-	if primary.Volume != nil && !*primary.Volume {
-		return fmt.Errorf("repos.%s: primary cannot have volume: false", primaryName)
-	}
-
 	// Secondary repos must declare URL explicitly (they don't derive from
 	// `git remote get-url origin`; only the primary does).
 	for _, name := range names {
@@ -1289,100 +1339,40 @@ func (c *Config) validateRepos() error {
 	return nil
 }
 
-// labelOwner names one entity (a repos: or volumes: entry) that
-// derived or declared a given mutagen sync label. explicit is true
-// when the user set `label:` themselves — determines whether an
-// invalid-label error advises editing the field or adding one.
-type labelOwner struct {
-	kind, name, label string
-	explicit          bool
-}
+// repoLabelRE matches a repo label, explicit or derived: one path
+// segment under GuestHomeDir, so never empty, "." or "..", no "/", and
+// within ext4's 255-byte file-name limit.
+var repoLabelRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$`)
 
-// validateLabels checks the flat label namespace shared by repos: and
-// volumes:: (1) every label (derived or explicit) is a legal mutagen
-// session-component name, and (2) no two entries resolve to the same
-// label. A derived label from repos with url: → bare-clone name; the
-// url-nil primary repo → basename of macCwd (or cwdLabelPlaceholder
-// when macCwd is unknown); volumes → leaf-dir of path:. Derived leafs
-// are run through SanitizeDerivedLabel to strip a leading dot.
+// validateLabels refuses a repo label that is not a single safe path
+// segment, and two repos or volumes whose guest paths are the same,
+// ignoring case. A repo's guest path is GuestHomeDir/<label>; the
+// URL-nil primary without a `label:` takes its label from macCwd, so
+// with macCwd unknown it is skipped.
 func (c *Config) validateLabels(macCwd string) error {
-	var owners []labelOwner
-
-	repoNames := make([]string, 0, len(c.Repos))
-	for name := range c.Repos {
-		repoNames = append(repoNames, name)
-	}
-	sort.Strings(repoNames)
-	for _, name := range repoNames {
-		r := c.Repos[name]
-		label := r.ResolveLabel(macCwd)
-		if r.Label == nil && r.URL == nil && macCwd == "" {
-			label = cwdLabelPlaceholder
-		}
-		owners = append(owners, labelOwner{"repos", name, label, r.Label != nil})
-	}
-
-	volNames := make([]string, 0, len(c.Volumes))
-	for name := range c.Volumes {
-		volNames = append(volNames, name)
-	}
-	sort.Strings(volNames)
-	for _, name := range volNames {
-		v := c.Volumes[name]
-		explicit := v.Label != nil
-		owners = append(owners, labelOwner{"volumes", name, v.ResolveLabel(), explicit})
-	}
-
-	// Reject any label mutagen would refuse. Derived labels that still
-	// end up invalid after sanitize (e.g. `/home/devm/foo.bar` → `foo.bar`)
-	// tell the user to add an explicit `label:`; explicit invalid labels
-	// tell them to change the field they already wrote.
-	for _, o := range owners {
-		if o.label == cwdLabelPlaceholder {
-			// deferred: real macCwd unknown at this validate site
-			continue
-		}
-		if err := syncname.CheckName(o.label); err != nil {
-			if o.explicit {
-				return fmt.Errorf(
-					"%s.%s: label %q is not a valid mutagen session name: %w",
-					o.kind, o.name, o.label, err)
+	type owner struct{ kind, name, path string }
+	var owners []owner
+	for _, name := range c.VolumeNames() {
+		if r, ok := c.Repos[name]; ok {
+			if r.Label == nil && r.URL == nil && macCwd == "" {
+				continue
 			}
-			return fmt.Errorf(
-				"%s.%s: derived label %q is not a valid mutagen session name: %w; "+
-					"add an explicit `label:` to this entry",
-				o.kind, o.name, o.label, err)
-		}
-	}
-
-	// A mirror lives at <RuntimeDir>/<project>/<label>, beside the
-	// daemon's own stores; a label naming one would sync guest files
-	// into it. A label that is the config session's would share its
-	// session name and session config file. The Mac's default
-	// filesystem ignores case, so none of the checks below does.
-	for _, o := range owners {
-		if o.label == cwdLabelPlaceholder {
+			if label := r.ResolveLabel(macCwd); !repoLabelRE.MatchString(label) {
+				return fmt.Errorf("repos.%s: label %q must be at most 255 letters, digits, '.', '_' or '-', starting with a letter or digit; set an explicit `label:`", name, label)
+			}
+			owners = append(owners, owner{"repos", name, c.VolumeGuestPath(name, macCwd)})
 			continue
 		}
-		if projectdir.IsStore(o.label) {
-			return fmt.Errorf(
-				"%s.%s: label %q is reserved — devm keeps its own data under that name in the project's directory; set a different explicit `label:`",
-				o.kind, o.name, o.label)
-		}
-		if strings.EqualFold(o.label, syncname.ConfigSyncLabel) {
-			return fmt.Errorf(
-				"%s.%s: label %q is reserved — devm's session syncing the project's config files uses it; set a different explicit `label:`",
-				o.kind, o.name, o.label)
-		}
+		owners = append(owners, owner{"volumes", name, filepath.Clean(c.Volumes[name].Path)})
 	}
 
-	seen := map[string]labelOwner{}
+	seen := map[string]owner{}
 	for _, o := range owners {
-		key := strings.ToLower(o.label)
+		key := strings.ToLower(o.path)
 		if prior, ok := seen[key]; ok {
 			return fmt.Errorf(
-				"label %q: %s.%s and %s.%s both resolve to it — set an explicit `label:` on one",
-				o.label, prior.kind, prior.name, o.kind, o.name)
+				"guest path %q: %s.%s and %s.%s both resolve to it — give one a different `label:` or path",
+				o.path, prior.kind, prior.name, o.kind, o.name)
 		}
 		seen[key] = o
 	}

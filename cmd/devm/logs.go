@@ -84,13 +84,13 @@ last N with --lines, or every record from a time on with --since. -f
 keeps printing new records as they are written.
 
 Records from every source are merged by time; --source picks some:
-%s (the devm service), %s, %s, %s, %s and %s
+%s (the devm service), %s, %s, %s and %s
 (the root helper). --project picks one project's records.
 
 --since takes 30m, 2h or 1d (that long ago), HH:MM (today) or
 YYYY-MM-DD HH:MM, in local time.`,
 			daemonlog.SourceDaemon, daemonlog.SourceVM, daemonlog.SourceSoftnet,
-			daemonlog.SourceIronProxy, daemonlog.SourceMutagen, daemonlog.SourceHelper),
+			daemonlog.SourceIronProxy, daemonlog.SourceHelper),
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cmd.SilenceUsage = true

@@ -29,7 +29,7 @@ type passthroughWindows struct {
 // untouched: the authority mode is the whole mechanism.
 func (s *hostService) PassthroughOpen(ctx context.Context, req *hostv1.PassthroughOpenRequest) (*hostv1.PassthroughOpenResponse, error) {
 	project := req.GetProject()
-	if err := projectname.ValidID(project); err != nil {
+	if err := projectname.ValidProjectName(project); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if req.GetDurationSeconds() <= 0 {
@@ -49,7 +49,7 @@ func (s *hostService) PassthroughOpen(ctx context.Context, req *hostv1.Passthrou
 // ID PassthroughApprove requires.
 func (s *hostService) PassthroughPending(_ context.Context, req *hostv1.PassthroughPendingRequest) (*hostv1.PassthroughPendingResponse, error) {
 	project := req.GetProject()
-	if err := projectname.ValidID(project); err != nil {
+	if err := projectname.ValidProjectName(project); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	pending, err := s.passthrough.pending(project)
@@ -80,7 +80,7 @@ func (s *hostService) PassthroughPending(_ context.Context, req *hostv1.Passthro
 // reviewed: one the guest replaced since is refused.
 func (s *hostService) PassthroughApprove(ctx context.Context, req *hostv1.PassthroughApproveRequest) (*hostv1.PassthroughApproveResponse, error) {
 	project := req.GetProject()
-	if err := projectname.ValidID(project); err != nil {
+	if err := projectname.ValidProjectName(project); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if req.GetRequestId() == "" {
@@ -117,7 +117,7 @@ func (s *hostService) PassthroughApprove(ctx context.Context, req *hostv1.Passth
 // opening a window.
 func (s *hostService) PassthroughDeny(ctx context.Context, req *hostv1.PassthroughDenyRequest) (*hostv1.PassthroughDenyResponse, error) {
 	project := req.GetProject()
-	if err := projectname.ValidID(project); err != nil {
+	if err := projectname.ValidProjectName(project); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	unlock := s.passthrough.locks.Lock(project)
@@ -139,7 +139,7 @@ func (s *hostService) PassthroughDeny(ctx context.Context, req *hostv1.Passthrou
 // changes nothing.
 func (s *hostService) PassthroughClose(ctx context.Context, req *hostv1.PassthroughCloseRequest) (*hostv1.PassthroughCloseResponse, error) {
 	project := req.GetProject()
-	if err := projectname.ValidID(project); err != nil {
+	if err := projectname.ValidProjectName(project); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	// Not the project lock: see egressWindowLocks.
@@ -159,7 +159,7 @@ func (s *hostService) PassthroughClose(ctx context.Context, req *hostv1.Passthro
 // and until when.
 func (s *hostService) EgressStatus(_ context.Context, req *hostv1.EgressStatusRequest) (*hostv1.EgressStatusResponse, error) {
 	project := req.GetProject()
-	if err := projectname.ValidID(project); err != nil {
+	if err := projectname.ValidProjectName(project); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	entry, open := egressPassthroughState.get(project)
@@ -174,7 +174,7 @@ func (s *hostService) EgressStatus(_ context.Context, req *hostv1.EgressStatusRe
 // allow-list was just replaced.
 func (s *hostService) Denials(_ context.Context, req *hostv1.DenialsRequest) (*hostv1.DenialsResponse, error) {
 	project := req.GetProject()
-	if err := projectname.ValidID(project); err != nil {
+	if err := projectname.ValidProjectName(project); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	snap := policyAuthority.SnapshotDenials(project)

@@ -14,7 +14,7 @@ import (
 )
 
 // fakeExecPath is a shell script that stands in for an external tool
-// (tart, mutagen). It is written and run once per test process, in
+// (tart). It is written and run once per test process, in
 // TestMain, and every test reuses it, configured through the
 // DEVM_FAKE_* environment variables useFakeExec sets.
 //
@@ -78,9 +78,6 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "fake exec: first run: %v: %s\n", err, out)
 		os.Exit(2)
 	}
-	// Every mutagen command a test reaches runs the fake, never the real
-	// mutagen, which may start a daemon that outlives the test.
-	mutagenEnsureFn = func(string) (string, error) { return fakeExecPath, nil }
 	// The package runs in a fixed local zone that is not UTC, so a
 	// golden carrying a local-time offset is the same on every machine.
 	// It is set here, before any goroutine runs: swapping time.Local

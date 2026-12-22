@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -56,12 +57,32 @@ func purge(t *testing.T, hc hostv1.HostServiceClient, projects ...string) ([]str
 }
 
 // projectDir makes project's directory under the runtime directory
-// holding size bytes.
+// holding a file of size bytes.
 func projectDir(t *testing.T, project string, size int) string {
 	t.Helper()
 	dir := filepath.Join(identity.Prod.RuntimeDir(), project)
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "data"), 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "data", "f"), make([]byte, size), 0o644))
+	return dir
+}
+
+// allocatedBytes is the disk space the file at path takes.
+func allocatedBytes(t *testing.T, path string) int64 {
+	t.Helper()
+	var st syscall.Stat_t
+	require.NoError(t, syscall.Stat(path, &st))
+	return st.Blocks * 512
+}
+
+// lockedDir makes a directory under parent that cannot be read, and
+// makes it readable again when the test ends.
+func lockedDir(t *testing.T, parent string) string {
+	t.Helper()
+	dir := filepath.Join(parent, "locked")
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "f"), []byte("123"), 0o644))
+	require.NoError(t, os.Chmod(dir, 0o000))
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
 	return dir
 }
 
@@ -112,7 +133,7 @@ func TestPurgePlan_SkipsLiveAndStarting(t *testing.T) {
 	assert.Equal(t, []planRow{
 		{"baseline", nil, str("state file exists")},
 		{"live", nil, str("VM still exists")},
-		{"orphan", i64(5), nil},
+		{"orphan", i64(allocatedBytes(t, filepath.Join(identity.Prod.RuntimeDir(), "orphan", "data", "f"))), nil},
 		{"starting", nil, str("a start is running")},
 		{"stopping", nil, str("a stop is running")},
 	}, planRows(items))
@@ -241,6 +262,81 @@ func TestPurge_RejectsABadRequest(t *testing.T) {
 		assert.DirExists(t, filepath.Join(identity.Prod.RuntimeDir(), reserved))
 	}
 	assert.DirExists(t, filepath.Join(identity.Prod.RuntimeDir(), "a"))
+}
+
+// A candidate's size is the disk space it takes: a sparse volume image
+// counts what it holds, not its length.
+func TestPurgePlan_SizesSparseImagesByUse(t *testing.T) {
+	hc := purgeHost(t, &StartStopRegistry{}, &fakeVMNames{})
+	dir := projectDir(t, "orphan", 0)
+	img := filepath.Join(dir, "volumes", "data.img")
+	require.NoError(t, os.MkdirAll(filepath.Dir(img), 0o700))
+	f, err := os.Create(img)
+	require.NoError(t, err)
+	_, err = f.Write(make([]byte, 1<<20))
+	require.NoError(t, err)
+	require.NoError(t, f.Truncate(10<<30))
+	require.NoError(t, f.Close())
+
+	items, err := purgePlan(t, hc)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	require.NotNil(t, items[0].Bytes)
+	assert.Equal(t, allocatedBytes(t, img), items[0].GetBytes())
+	assert.GreaterOrEqual(t, items[0].GetBytes(), int64(1<<20))
+	assert.Less(t, items[0].GetBytes(), int64(1<<30))
+}
+
+// A candidate lists the repo and volume images the purge deletes, by
+// name, each with the space it uses; a kept project lists none.
+func TestPurgePlan_ListsEachImage(t *testing.T) {
+	hc := purgeHost(t, &StartStopRegistry{}, &fakeVMNames{names: []string{"live"}})
+	projectDir(t, "live", 0)
+	imagesMadeIn(t, "live", t.TempDir(), "app")
+	projectDir(t, "orphan", 0)
+	folder := t.TempDir()
+	imagesMadeIn(t, "orphan", folder, "app")
+	imagesMadeIn(t, "orphan", folder, "data")
+
+	items, err := purgePlan(t, hc)
+	require.NoError(t, err)
+	require.Len(t, items, 2)
+	assert.Empty(t, items[0].GetImages(), "a kept project lists nothing")
+	var got []string
+	for _, img := range items[1].GetImages() {
+		got = append(got, img.GetName())
+		assert.Equal(t, allocatedBytes(t, filepath.Join(identity.Prod.RuntimeDir(), "orphan", "volumes", img.GetName()+".img")), img.GetAllocatedBytes())
+	}
+	assert.Equal(t, []string{"app", "data"}, got)
+	assert.Nil(t, items[1].ImagesError)
+}
+
+// Images that cannot be listed are reported unknown, with why, and
+// logged; the plan still answers.
+func TestPurgePlan_UnlistableImagesAreUnknown(t *testing.T) {
+	hc := purgeHost(t, &StartStopRegistry{}, &fakeVMNames{})
+	dir := projectDir(t, "orphan", 0)
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "volumes"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "volumes", "data.img"), nil, 0o600))
+	errs := captureDaemonErrors(t)
+
+	items, err := purgePlan(t, hc)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	assert.Empty(t, items[0].GetImages())
+	assert.Contains(t, items[0].GetImagesError(), "data.img has no entry in")
+	assert.Contains(t, errs.String(), "purge: list the volume images")
+}
+
+// Sizing stops when the caller goes away.
+func TestDirSize_StopsWhenTheCallerGoesAway(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	dir := projectDir(t, "p", 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := dirSize(ctx, dir)
+	assert.ErrorIs(t, err, context.Canceled)
 }
 
 // A candidate with a part that cannot be read has an unknown size,

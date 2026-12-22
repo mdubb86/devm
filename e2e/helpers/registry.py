@@ -31,15 +31,14 @@ _lock = threading.Lock()  # serialises remove() within one process
 # worst-case sum, sizes run.sh's grace for an interrupted test's cleanup
 # (tests/test_suite_markers.py checks marker-args.sh against it).
 TART_LIST_TIMEOUT = 10
-SESSION_TERMINATE_TIMEOUT = 60
 TART_STOP_TIMEOUT = 30
 TART_DELETE_TIMEOUT = 15
 PGREP_TIMEOUT = 5
 PKILL_TIMEOUT = 5
 IRON_PROXY_EXIT_TIMEOUT = 10
 FORCED_DELETE_BOUND = (
-    # VM: list, terminate its sessions, stop, delete, list again.
-    2 * TART_LIST_TIMEOUT + SESSION_TERMINATE_TIMEOUT + TART_STOP_TIMEOUT + TART_DELETE_TIMEOUT
+    # VM: list, stop, delete, list again.
+    2 * TART_LIST_TIMEOUT + TART_STOP_TIMEOUT + TART_DELETE_TIMEOUT
     # iron-proxy: find, signal, wait for it to go (its last poll may
     # start just before the deadline).
     + 2 * PGREP_TIMEOUT + PKILL_TIMEOUT + IRON_PROXY_EXIT_TIMEOUT
@@ -133,7 +132,6 @@ def _verify_vm_gone(name: str) -> None:
         f"appended this entry did not clean up.\n"
     )
     _record_leak("vm", name)
-    terminate_err = _terminate_mutagen_sessions(name)
     stop = subprocess.run(["tart", "stop", name], capture_output=True, text=True, timeout=TART_STOP_TIMEOUT)
     delete = subprocess.run(["tart", "delete", name], capture_output=True, text=True, timeout=TART_DELETE_TIMEOUT)
     if name in _tart_vm_names():
@@ -141,27 +139,6 @@ def _verify_vm_gone(name: str) -> None:
             f"registry.remove(sandbox={name!r}): VM still exists after its delete "
             f"(stop rc={stop.returncode}: {stop.stderr.strip()}; delete rc={delete.returncode}: {delete.stderr.strip()})"
         )
-    if terminate_err is not None:
-        raise RegistryCheckError(
-            f"registry.remove(sandbox={name!r}): VM deleted, but its "
-            f"mutagen sessions could not be terminated:\n{terminate_err}"
-        )
-
-
-_SWEEP = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                      "scripts", "sweep.sh")
-
-
-def _terminate_mutagen_sessions(name: str) -> str | None:
-    """End the project's mutagen sessions before its VM is force-deleted;
-    otherwise they outlive the VM for good. Same code path as run.sh's
-    sweep (sweep.sh: terminate_e2e_mutagen_sessions). Returns the sweep's
-    error output on failure, None on success."""
-    r = subprocess.run(
-        ["bash", "-c", 'source "$1"; terminate_e2e_mutagen_sessions "$2"', "_", _SWEEP, name],
-        capture_output=True, text=True, timeout=SESSION_TERMINATE_TIMEOUT,
-    )
-    return r.stderr if r.returncode != 0 else None
 
 
 def _iron_proxy_pids(pattern: str) -> list[str]:

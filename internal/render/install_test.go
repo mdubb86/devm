@@ -12,19 +12,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestRenderInstallScript_SubstitutesVersion(t *testing.T) {
-	body, err := RenderInstallScript("0.18.1")
-	require.NoError(t, err)
-	s := string(body)
-	assert.Contains(t, s, "/home/devm/.mutagen/agents/0.18.1")
-	assert.NotContains(t, s, "{{.MutagenVersion}}",
-		"template placeholder must be substituted")
-}
-
 func TestRenderInstallScript_PreservesLiterals(t *testing.T) {
 	// Every non-templated part of install.sh should render byte-identical
 	// to the untemplated version. Assert on a few load-bearing literals.
-	body, err := RenderInstallScript("0.18.1")
+	body, err := RenderInstallScript()
 	require.NoError(t, err)
 	s := string(body)
 	assert.Contains(t, s, "update-ca-certificates --fresh",
@@ -40,7 +31,7 @@ func TestRenderInstallScript_EnablesAndRestartsDevmServe(t *testing.T) {
 	// also the bundle-refresh / reconcile path — see
 	// devmbundle.GuestInstallScript) reloads systemd, enables
 	// devm-serve, and restarts it so a refreshed binary is picked up.
-	body, err := RenderInstallScript("0.18.1")
+	body, err := RenderInstallScript()
 	require.NoError(t, err)
 	s := string(body)
 	assert.Contains(t, s, "systemctl daemon-reload")
@@ -54,7 +45,7 @@ func TestRenderInstallScript_ChownsDevmLogsBeforeRestart(t *testing.T) {
 	// only chowns on create, so this chown is what covers the directory
 	// surviving across reinstalls. Ordering matters — chown before
 	// restart, or the newly-restarted serve fails to open its state dir.
-	body, err := RenderInstallScript("0.18.1")
+	body, err := RenderInstallScript()
 	require.NoError(t, err)
 	s := string(body)
 
@@ -82,8 +73,8 @@ func TestRenderInstallScript_RestartsDevmServeAfterBinInstalled(t *testing.T) {
 	// boot nothing else puts a binary there first, so the restart must
 	// come strictly after that loop — restarting before it exists makes
 	// systemctl fail and, under `set -e`, aborts the rest of install.sh
-	// (SSH material, Docker shims, Mutagen agent pre-install).
-	body, err := RenderInstallScript("0.18.1")
+	// (SSH material, Docker shims, filestash).
+	body, err := RenderInstallScript()
 	require.NoError(t, err)
 	s := string(body)
 
@@ -97,14 +88,8 @@ func TestRenderInstallScript_RestartsDevmServeAfterBinInstalled(t *testing.T) {
 		"devm-serve restart must run after the /opt/devm/bin/* install loop, not before")
 }
 
-func TestRenderInstallScript_RejectsEmptyVersion(t *testing.T) {
-	_, err := RenderInstallScript("")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "mutagen version")
-}
-
 func TestRenderInstallScript_HasClientSSHSection(t *testing.T) {
-	body, err := RenderInstallScript("0.18.1")
+	body, err := RenderInstallScript()
 	require.NoError(t, err)
 	s := string(body)
 	for _, want := range []string{
@@ -143,7 +128,7 @@ func TestRenderInstallScript_HasClientSSHSection(t *testing.T) {
 }
 
 func TestRenderInstallScript_InstallsSizingConf(t *testing.T) {
-	body, err := RenderInstallScript("0.18.1")
+	body, err := RenderInstallScript()
 	require.NoError(t, err)
 	s := string(body)
 	assert.Contains(t, s, "/opt/devm/sizing/conf")
@@ -159,7 +144,7 @@ func TestRenderInstallScript_SizingBeforeSwapServiceCanRead(t *testing.T) {
 	// the drop block literally appears in the rendered script (if it
 	// doesn't, the base-image swap setup falls back to "50%" on the
 	// next boot after any devm.yaml change).
-	body, err := RenderInstallScript("0.18.1")
+	body, err := RenderInstallScript()
 	require.NoError(t, err)
 	s := string(body)
 	assert.Contains(t, s,
@@ -174,7 +159,7 @@ func TestRenderInstallScript_RestartsSwapAfterSizingDrop(t *testing.T) {
 	// reconcile size until the NEXT boot. `try-restart` after the drop
 	// closes that gap. The order matters — a restart before the file is
 	// in place would re-read the OLD directive.
-	body, err := RenderInstallScript("0.18.1")
+	body, err := RenderInstallScript()
 	require.NoError(t, err)
 	s := string(body)
 	dropIdx := strings.Index(s, "install -m 0644 /opt/devm/sizing/conf /etc/devm/sizing.conf")
@@ -192,7 +177,7 @@ func TestRenderInstallScript_RestartsBuildkitCacheAfterSizingDrop(t *testing.T) 
 	// devm-buildkit-cache.service is co-named on the same try-restart
 	// line as devm-swap.service; it is a no-op on a `docker.enabled:false`
 	// guest where the oneshot never got installed.
-	body, err := RenderInstallScript("0.18.1")
+	body, err := RenderInstallScript()
 	require.NoError(t, err)
 	s := string(body)
 	dropIdx := strings.Index(s, "install -m 0644 /opt/devm/sizing/conf /etc/devm/sizing.conf")
@@ -203,7 +188,7 @@ func TestRenderInstallScript_RestartsBuildkitCacheAfterSizingDrop(t *testing.T) 
 }
 
 func TestRenderInstallScript_InstallsSnapshotUnits(t *testing.T) {
-	body, err := RenderInstallScript("0.18.1")
+	body, err := RenderInstallScript()
 	require.NoError(t, err)
 	s := string(body)
 	assert.Contains(t, s, "/opt/devm/systemd/devm-snapshot-",
@@ -217,7 +202,7 @@ func TestRenderInstallScript_InstallsSnapshotUnits(t *testing.T) {
 }
 
 func TestRenderInstallScript_OrphanSnapshotCleanup(t *testing.T) {
-	body, err := RenderInstallScript("0.18.1")
+	body, err := RenderInstallScript()
 	require.NoError(t, err)
 	s := string(body)
 	assert.Contains(t, s, "/etc/systemd/system/devm-snapshot-",
@@ -229,7 +214,7 @@ func TestRenderInstallScript_OrphanSnapshotCleanup(t *testing.T) {
 }
 
 func TestRenderInstallScript_SnapshotBlockAfterUserUnitsBeforeDevm(t *testing.T) {
-	body, err := RenderInstallScript("0.18.1")
+	body, err := RenderInstallScript()
 	require.NoError(t, err)
 	s := string(body)
 	// The snapshot section depends on the user-units loop having
@@ -253,20 +238,8 @@ func TestRenderInstallScript_SnapshotBlockAfterUserUnitsBeforeDevm(t *testing.T)
 		"snapshot block must precede the devm-serve restart")
 }
 
-func TestRenderInstallScript_DifferentVersionsProduceDifferentOutput(t *testing.T) {
-	a, err := RenderInstallScript("0.18.1")
-	require.NoError(t, err)
-	b, err := RenderInstallScript("0.19.0")
-	require.NoError(t, err)
-	assert.NotEqual(t, a, b, "version bump should change rendered output")
-	assert.Contains(t, string(a), "0.18.1")
-	assert.Contains(t, string(b), "0.19.0")
-	assert.NotContains(t, string(a), "0.19.0")
-	assert.NotContains(t, string(b), "0.18.1")
-}
-
 func TestRenderInstallScript_CronStartsOnlyWhenEnforced(t *testing.T) {
-	body, err := RenderInstallScript("0.18.1")
+	body, err := RenderInstallScript()
 	require.NoError(t, err)
 	s := string(body)
 	gate := "if systemctl is-active --quiet devm.target; then"
@@ -291,7 +264,7 @@ func section(t *testing.T, s, start, end string) string {
 }
 
 func TestRenderInstallScript_ManifestsReadWithoutFallback(t *testing.T) {
-	body, err := RenderInstallScript("0.18.1")
+	body, err := RenderInstallScript()
 	require.NoError(t, err)
 	s := string(body)
 	snap := section(t, s, "# --- Snapshot timers", "# --- Cron timers")
@@ -306,7 +279,7 @@ func TestRenderInstallScript_ManifestsReadWithoutFallback(t *testing.T) {
 }
 
 func TestRenderInstallScript_CronOrphanServiceAndStop(t *testing.T) {
-	body, err := RenderInstallScript("0.18.1")
+	body, err := RenderInstallScript()
 	require.NoError(t, err)
 	cron := section(t, string(body), "# --- Cron timers", "# --- SSH material")
 	assert.Contains(t, cron, "/etc/systemd/system/devm-cron-*.service",
@@ -320,7 +293,7 @@ func TestRenderInstallScript_CronOrphanServiceAndStop(t *testing.T) {
 }
 
 func TestRenderInstallScript_CronNeverEnabled(t *testing.T) {
-	body, err := RenderInstallScript("0.18.1")
+	body, err := RenderInstallScript()
 	require.NoError(t, err)
 	re := regexp.MustCompile(`enable.*devm-cron-`)
 	for _, line := range strings.Split(string(body), "\n") {
@@ -329,7 +302,7 @@ func TestRenderInstallScript_CronNeverEnabled(t *testing.T) {
 }
 
 func TestRenderInstallScript_CronOrphanCleanup(t *testing.T) {
-	body, err := RenderInstallScript("0.18.1")
+	body, err := RenderInstallScript()
 	require.NoError(t, err)
 	s := string(body)
 	assert.Contains(t, s, "/opt/devm/cron/manifest")
@@ -341,7 +314,7 @@ func TestRenderInstallScript_CronOrphanCleanup(t *testing.T) {
 }
 
 func TestRenderInstallScript_OrphanCleanupRemovesStagedCopies(t *testing.T) {
-	body, err := RenderInstallScript("0.18.1")
+	body, err := RenderInstallScript()
 	require.NoError(t, err)
 	s := string(body)
 	for _, unit := range []string{
@@ -360,7 +333,7 @@ func TestRenderInstallScript_PassesShSyntaxCheck(t *testing.T) {
 	if err != nil {
 		t.Skip("dash not installed; the guest runs install.sh under dash and bash -n is not a substitute")
 	}
-	body, err := RenderInstallScript("0.18.1")
+	body, err := RenderInstallScript()
 	require.NoError(t, err)
 	path := filepath.Join(t.TempDir(), "install.sh")
 	require.NoError(t, os.WriteFile(path, body, 0o600))
@@ -372,7 +345,7 @@ func TestRenderInstallScript_PassesShSyntaxCheck(t *testing.T) {
 // script the approved config no longer has (a deleted devm.me.sh) must
 // be removed by install.sh, or the snapshot hooks keep sourcing it.
 func TestRenderInstallScript_RemovesUserScriptsTheBundleDoesNotList(t *testing.T) {
-	body, err := RenderInstallScript("0.18.1")
+	body, err := RenderInstallScript()
 	require.NoError(t, err)
 	block := section(t, string(body), "# --- User scripts", "# --- Snapshot timers")
 
@@ -413,7 +386,7 @@ func TestRenderInstallScript_RemovesUserScriptsTheBundleDoesNotList(t *testing.T
 // otherwise the bundle's stale staged copies are reinstalled, and two
 // daemons bind the guest API port.
 func TestRenderInstallScript_RemovesTheFormerGuestBinaryAndDaemon(t *testing.T) {
-	body, err := RenderInstallScript("0.18.1")
+	body, err := RenderInstallScript()
 	require.NoError(t, err)
 	s := string(body)
 	const start = "# --- Former guest binary name"

@@ -267,6 +267,10 @@ var retiredTerms = []string{
 	"`install:`", "`startup:`", "`scripts:`", "`>NAME`",
 	"commands.<name>.exec", "commands.<name>.startup",
 	"Config.Install", "Config.Startup", "Config.Scripts", "Service.Exec",
+	// Repos and volumes are disk images: nothing syncs them to the Mac,
+	// and the guest has no Mac path to look up. Naming the removed
+	// syncer is checked by internal/boundary/removed_syncer_test.go.
+	"devm resolve", "synced both ways",
 }
 
 func TestNoRetiredTermsInSkills(t *testing.T) {

@@ -41,10 +41,10 @@ def test_guest_devm_dispatcher(workspace: Workspace, devm: Devm) -> None:
     assert r.returncode == 2, f"unknown subcommand expected exit 2, got {r.returncode}"
 
     # Each subcommand is dispatched. pop, run and passthrough need an
-    # arg, so a zero-arg invocation returns 2 (usage error); propose
-    # takes none, so an unknown flag returns 2 from its own parser.
-    # Either proves the dispatcher routes into the subcommand's handler.
-    for argv in (["pop"], ["propose", "--no-such-flag"], ["run"], ["passthrough"]):
+    # arg, so a zero-arg invocation returns 2 (usage error), which
+    # proves the dispatcher routes into the subcommand's handler.
+    # propose's routing is pinned by test_propose_channel.
+    for argv in (["pop"], ["run"], ["passthrough"]):
         r = subprocess.run(
             [devm.path, "exec", "devm", *argv],
             cwd=str(workspace.path), capture_output=True, timeout=30,

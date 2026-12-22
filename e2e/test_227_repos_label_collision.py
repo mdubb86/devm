@@ -1,11 +1,10 @@
 """227: repos: label collision is a validation error; explicit label: resolves it.
 
-Task 7 (mutagen-volumes plan) added `validateLabels`, which walks the
-flat mutagen-sync-label namespace shared by `repos:` and `volumes:`
-entries and rejects any two entries that resolve to the same label. A
-repo's default label is the bare-clone name derived from its URL
-(`schema.BareCloneName`); an explicit `label:` overrides the
-derivation.
+`validateLabels` (internal/schema/schema.go) rejects two `repos:` or
+`volumes:` entries whose guest paths are the same. A repo's guest path
+is /home/devm/<label>, its default label the bare-clone name derived
+from its URL (`schema.BareCloneName`); an explicit `label:` overrides
+the derivation.
 
 Validation-only: the broken file is approved, and `devm reconcile`
 refuses it when the daemon parses the approval, so no sandbox is

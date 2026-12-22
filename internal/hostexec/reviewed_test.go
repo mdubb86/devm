@@ -12,8 +12,7 @@ import (
 
 // reviewedSite is one function that starts processes: how many process
 // starts it holds, and why none of them runs a git binary with a
-// guest-writable tree (a repo's or volume's Mac mirror, under devm's
-// data directory) as its working directory.
+// guest-writable tree as its working directory.
 type reviewedSite struct {
 	starts int
 	why    string
@@ -21,19 +20,19 @@ type reviewedSite struct {
 
 // The git sites run in the Mac project folder, which the folder check
 // refuses inside devm's data directory, or in the guest; the rest run a
-// fixed binary that is not git (tart, mutagen, launchctl, ...), or a
+// fixed binary that is not git (tart, launchctl, ...), or a
 // binary named by devm's own code, never by a path or config the guest
 // writes.
 var reviewed = map[string]reviewedSite{
 	// git
 	"cmd/devm/propose.go:gitBranchMac":                        {1, "git in the Mac project folder (macCwd), never inside devm's data directory"},
+	"cmd/devm/volume_transfer.go:requireFolderCheckout":       {2, "git rev-parse, in the CLI as the user, in the Mac folder the user names for `devm volume import`; rev-parse runs no hooks, and core.fsmonitor is forced off on the command line"},
 	"internal/provision/provision.go:Provisioner.gitIdentity": {2, "git config reads in the Mac project folder (MacCwd)"},
 	"internal/repohelpers/repohelpers.go:DeriveRepoURL":       {1, "git remote get-url in the Mac project folder (macCwd)"},
-	"cmd/gdevm/propose.go:gitBranch":                          {1, "devm runs in the guest; its git acts on the guest's own repo"},
+	"cmd/gdevm/passthrough.go:gitBranch":                      {1, "devm runs in the guest; its git acts on the guest's own repo"},
 	"internal/gittest/gittest.go:Command":                     {2, "test helper; imported only by tests"},
 
 	// tart: the VM CLI; `tart exec` runs its argv in the guest.
-	"cmd/tart-mutagen-ssh/main.go:main":                {1, "tart exec carrying mutagen's agent into the guest"},
 	"internal/image/builder.go:baseImageExistsCtx":     {1, "tart list"},
 	"internal/image/builder.go:init":                   {1, "the tart run handle's *exec.Cmd field"},
 	"internal/image/builder.go:runTart":                {1, "tart with devm's own argv"},
@@ -49,20 +48,16 @@ var reviewed = map[string]reviewedSite{
 	"internal/sandbox/tart/tart.go:Tart.Run":           {2, "tart run of the project VM"},
 	"internal/sandbox/tart/tart.go:Tart.run":           {1, "tart with devm's own argv"},
 
-	// mutagen, iron-proxy and the daemon's supervised children
-	"internal/mutagen/cli.go:OSExec":                               {1, "the binary its caller names; every caller is listed under the wrapper sites below"},
-	"internal/host/mutagen_monitor.go:subscribeMutagenMonitor":     {2, "mutagen sync monitor, run with the env of a NewMutagenCLI built with the binary mutagen.Ensure extracted"},
+	// iron-proxy and the daemon's supervised children
 	"internal/host/ironproxy.go:SpawnIronProxy":                    {1, "the setsid shim running iron-proxy"},
 	"internal/host/ironproxy.go:init":                              {1, "the spawn seam's *exec.Cmd parameter type"},
-	"internal/host/mutagen.go:mutagenShimStart":                    {1, "the setsid shim running mutagen daemon run, with no working directory set"},
-	"internal/host/mutagen.go:startDetached":                       {1, "starts the caller-built *exec.Cmd (the setsid shim running mutagen daemon run)"},
 	"internal/supervisor/supervisor.go:Supervisor.Spawn":           {1, "the caller-built *exec.Cmd (tart run) it passes to spawn"},
 	"internal/supervisor/supervisor.go:Supervisor.SpawnBehindShim": {2, "the caller-built *exec.Cmd (the setsid shim running iron-proxy), and the copy of it with the shim's log-store flags it passes to spawn"},
 	"internal/supervisor/supervisor.go:Supervisor.spawn":           {2, "hands a caller-built *exec.Cmd (tart run, iron-proxy) to pexec as a pexec.ProcessConfig"},
 	"internal/supervisor/supervisor.go:shimChildren":               {1, "pgrep, listing the setsid shim's children"},
 	"internal/supervisor/supervisor.go:Supervisor.startRun":        {1, "starts a managed process from the pexec.ProcessConfig Spawn built"},
 	"internal/supervisor/supervisor.go:init":                       {1, "managedRun's pexec.ProcessConfig field: the config Spawn built"},
-	"cmd/devm-setsid-shim/main.go:main":                            {1, "runs the argv it was given: iron-proxy, or mutagen daemon run"},
+	"cmd/devm-setsid-shim/main.go:main":                            {1, "runs the argv it was given: iron-proxy"},
 
 	// macOS tools
 	"cmd/devm-helper/main.go:provisionAliases":                            {1, "/sbin/ifconfig lo0 alias"},
@@ -73,8 +68,8 @@ var reviewed = map[string]reviewedSite{
 	"internal/installer/service.go:runLaunchctl":                          {1, "launchctl"},
 	"internal/installer/service.go:runPrivilegedInstall":                  {1, "sudo bash of the install script devm builds"},
 	"internal/installer/service.go:runPrivilegedUninstall":                {2, "sudo bash of the uninstall script devm builds; tart delete of the base image"},
-	"cmd/devm/cp.go:init":                                                 {1, "cpSSH's *exec.Cmd: the ssh command runCp builds"},
-	"cmd/devm/cp.go:runCp":                                                {2, "runs ssh on the Mac to the attached project; never git in a guest-writable tree"},
+	"cmd/devm/guestssh.go:dialGuest":                                      {2, "runs ssh on the Mac to the attached project; never git in a guest-writable tree"},
+	"cmd/devm/guestssh.go:init":                                           {1, "guestSSH's *exec.Cmd: the ssh command dialGuest builds"},
 	"cmd/devm/ssh_attach.go:captureHostTerminfo":                          {1, "infocmp"},
 	"cmd/devm/ssh_attach.go:init":                                         {1, "runs ssh on the Mac; never git in a guest-writable tree"},
 	"internal/installer/upgrade.go:runInstallReexec":                      {1, "devm's own executable, install"},
@@ -89,23 +84,14 @@ var reviewed = map[string]reviewedSite{
 	"internal/host/softnet_reap.go:ReapOrphanSoftnets":                    {1, "ps"},
 	"internal/host/softnet_reap.go:softnetControlSockOf":                  {1, "lsof"},
 	"internal/host/softnet_reap.go:unixSocketHolders":                     {1, "lsof"},
+	"internal/volimage/volimage.go:tmutilAddExclusion":                    {1, "tmutil addexclusion of the project's volume images directory"},
 
 	// calls through devm's wrappers that take the binary to run
-	"internal/mutagen/cli.go:CLI.execFn":                                {1, "mutagen.OSExec as a CLI's default exec: runs the CLI's Binary (mutagen) and lsof"},
-	"internal/host/mutagen.go:init":                                     {3, "mutagen.OSExec: lsof on the daemon lock (mutagenLockExec), and the stop seam's CLI, built by NewMutagenCLI with the binary mutagen.Ensure extracted"},
-	"internal/host/reconcile.go:realApplyLiver.ApplyLive":               {2, "NewMutagenCLI with the binary mutagen.Ensure extracted, and mutagen.OSExec as its exec"},
-	"internal/host/watchdog_ground_truth.go:RealGroundTruth.mutagenCLI": {1, "NewMutagenCLI with the binary mutagen.Ensure extracted (mutagen sync list, pause, terminate)"},
-	"internal/host/project_ops.go:ProjectOps.volumeSync":                {1, "NewMutagenCLI with the binary mutagen.Ensure extracted"},
-	"internal/host/project_ops.go:ProjectOps.repoClone":                 {1, "NewMutagenCLI with the binary mutagen.Ensure extracted"},
-	"internal/host/project_ops.go:ProjectOps.terminateSessions":         {1, "NewMutagenCLI with the binary mutagen.Ensure extracted"},
-	"internal/host/sshjump_bundle.go:applySSHJumpBind":                  {2, "schema.DefaultExec handed to ResolveSSHTargets and CheckKnownHosts, which run ssh -G and ssh-keygen -F"},
-	"internal/host/sshjump_bundle.go:computeSSHBundleFields":            {2, "schema.DefaultExec: ssh -G via ResolveSSHTargets, and ssh-keygen -F on the user's known_hosts"},
+	"internal/host/sshjump_bundle.go:applySSHJumpBind":       {2, "schema.DefaultExec handed to ResolveSSHTargets and CheckKnownHosts, which run ssh -G and ssh-keygen -F"},
+	"internal/host/sshjump_bundle.go:computeSSHBundleFields": {2, "schema.DefaultExec: ssh -G via ResolveSSHTargets, and ssh-keygen -F on the user's known_hosts"},
 
-	// devm's types that hold the binary they run, and NewMutagenCLI
-	"internal/host/mutagen.go:NewMutagenCLI": {1, "the mutagen.CLI literal; every caller passes the binary mutagen.Ensure extracted"},
-	"internal/host/mutagen.go:SpawnMutagen":  {1, "NewMutagenCLI with the binary mutagen.Ensure extracted"},
-	"internal/sandbox/tart/tart.go:New":      {1, "the Tart literal with the fixed name tart"},
-	"internal/host/flush.go:init":            {2, "flushCLIFn: mutagen.OSExec on the CLI NewMutagenCLI builds with the binary mutagen.Ensure extracted"},
+	// devm's types that hold the binary they run
+	"internal/sandbox/tart/tart.go:New": {1, "the Tart literal with the fixed name tart"},
 	// The scan matches a binary field by name in every file: these
 	// assign a Path field of another type.
 	"internal/host/reconcile.go:mergeLiveApplied":             {1, "schema.Config.Path, the guest PATH entries; not a binary"},
@@ -185,56 +171,35 @@ func probe() { os.StartProcess("/usr/bin/git", nil, nil) }`, map[string]int{"p/x
 		"a method": {`import "os/exec"
 type T struct{}
 func (*T) probe() { exec.Command("git").Run() }`, map[string]int{"p/x.go:T.probe": 1}},
-		"a reviewed wrapper that takes the binary": {`import (
-	"context"
-	"github.com/mdubb86/devm/internal/mutagen"
-	"github.com/mdubb86/devm/internal/schema"
-)
-func probe(m string) {
-	schema.DefaultExec("git", "-C", m)
-	mutagen.OSExec(context.Background(), "git", []string{"-C", m}, nil)
-}
-var exec = mutagen.OSExec`, map[string]int{"p/x.go:probe": 2, "p/x.go:init": 1}},
-		"a type that holds the binary it runs": {`import (
-	"github.com/mdubb86/devm/internal/host"
-	"github.com/mdubb86/devm/internal/mutagen"
-	"github.com/mdubb86/devm/internal/sandbox/tart"
-)
+		"a reviewed wrapper that takes the binary": {`import "github.com/mdubb86/devm/internal/schema"
+func probe(m string) { schema.DefaultExec("git", "-C", m) }
+var exec = schema.DefaultExec`, map[string]int{"p/x.go:probe": 1, "p/x.go:init": 1}},
+		"a type that holds the binary it runs": {`import "github.com/mdubb86/devm/internal/sandbox/tart"
 func literals(m string) {
-	_ = &mutagen.CLI{Binary: "/usr/bin/git"}
+	_ = &tart.Tart{Path: "/usr/bin/git"}
 	_ = tart.Tart{Path: "/usr/bin/git"}
-	_ = host.NewMutagenCLI(cfg, "/usr/bin/git", nil)
 }
-func fields(c *mutagen.CLI, tr *tart.Tart) {
-	c.Binary = "/usr/bin/git"
-	tr.Path = "/usr/bin/git"
-}
-func uses(c *mutagen.CLI, tr *tart.Tart) { _ = c; _ = tr }`, map[string]int{"p/x.go:literals": 3, "p/x.go:fields": 2}},
-		"an element literal that leaves the type out, and a conversion": {`import (
-	"github.com/mdubb86/devm/internal/mutagen"
-	"github.com/mdubb86/devm/internal/sandbox/tart"
-)
+func fields(tr *tart.Tart) { tr.Path = "/usr/bin/git" }
+func uses(tr *tart.Tart) { _ = tr }`, map[string]int{"p/x.go:literals": 2, "p/x.go:fields": 1}},
+		"an element literal that leaves the type out, and a conversion": {`import "github.com/mdubb86/devm/internal/sandbox/tart"
 type lookalike struct{ Path string }
 func elided() {
-	_ = []mutagen.CLI{{Binary: "/usr/bin/git"}}
+	_ = []tart.Tart{{Path: "/usr/bin/git"}}
 	_ = map[string]*tart.Tart{"x": {Path: "/usr/bin/git"}}
 	_ = [][]tart.Tart{{{Path: "/usr/bin/git"}}}
 }
 func conversion() { _ = tart.Tart(lookalike{}) }`, map[string]int{"p/x.go:elided": 3, "p/x.go:conversion": 1}},
 		"a field assigned in a file that imports neither package": {`
 func assign() { t := getTart(); t.Path = "/usr/bin/git" }`, map[string]int{"p/x.go:assign": 1}},
-		"a named slice or map type, an alias, and a map key": {`import (
-	"github.com/mdubb86/devm/internal/mutagen"
-	"github.com/mdubb86/devm/internal/sandbox/tart"
-)
-type clis []mutagen.CLI
+		"a named slice or map type, an alias, and a map key": {`import "github.com/mdubb86/devm/internal/sandbox/tart"
+type tarts []tart.Tart
 type byName map[string]*tart.Tart
 type T = tart.Tart
-type nested []clis
+type nested []tarts
 func named() {
-	_ = clis{{Binary: "/usr/bin/git"}}
+	_ = tarts{{Path: "/usr/bin/git"}}
 	_ = byName{"x": {Path: "/usr/bin/git"}}
-	_ = nested{{{Binary: "/usr/bin/git"}}}
+	_ = nested{{{Path: "/usr/bin/git"}}}
 }
 func alias() { _ = T{Path: "/usr/bin/git"}; _ = &T{}; _ = T(lookalike{}) }
 func mapkey() { _ = map[tart.Tart]int{{Path: "/usr/bin/git"}: 1} }
@@ -242,7 +207,7 @@ type lookalike struct{ Path string }
 type defined tart.Tart
 func notAHolder() { _ = defined{Path: "/usr/bin/git"} }
 -- y.go --
-func otherFile() { _ = T{Path: "/bin/sh"}; _ = clis{{}} }`, map[string]int{"p/x.go:named": 3, "p/x.go:alias": 3, "p/x.go:mapkey": 1, "p/y.go:otherFile": 2}},
+func otherFile() { _ = T{Path: "/bin/sh"}; _ = tarts{{}} }`, map[string]int{"p/x.go:named": 3, "p/x.go:alias": 3, "p/x.go:mapkey": 1, "p/y.go:otherFile": 2}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()

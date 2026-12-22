@@ -11,7 +11,6 @@ import (
 	"github.com/mdubb86/devm/internal/devmca"
 	"github.com/mdubb86/devm/internal/gittest"
 	"github.com/mdubb86/devm/internal/identity"
-	"github.com/mdubb86/devm/internal/mutagen/syncname"
 	"github.com/mdubb86/devm/internal/procid"
 	"github.com/mdubb86/devm/internal/reconcile"
 	"github.com/mdubb86/devm/internal/schema"
@@ -50,7 +49,7 @@ func TestApprovedOrigin_AGuestRewriteNeitherRedirectsTheCredentialNorStarts(t *t
 	require.NotNil(t, approved.Files.Origin)
 	assert.Equal(t, "https://github.com/acme/proj.git", *approved.Files.Origin)
 
-	// The guest rewrites the checkout's origin (it syncs .git/config).
+	// The checkout's origin is rewritten after the approval.
 	gittest.Run(t, macCwd, "remote", "set-url", "origin", "https://evil.example.com/x.git")
 
 	// The applied config still sends the credential to github.com.
@@ -315,22 +314,6 @@ func TestReconcile_AppliesTheOriginToABaselineThatRecordsNone(t *testing.T) {
 	require.Len(t, healed.Secrets, 1)
 	assert.Equal(t, []string{"github.com"}, healed.Secrets[0].Hosts)
 	assert.Contains(t, healed.AllowList, "github.com")
-}
-
-// A reconcile of a baseline that records no origin, carrying a live
-// session change too, re-derives the session labels: they do not
-// depend on the origin the baseline does not yet record.
-func TestReconcile_ABaselineWithNoOriginStillDerivesSessionLabels(t *testing.T) {
-	gittest.Isolate(t)
-	cfg, cache, macCwd, sup := runningOriginProject(t, "https://github.com/acme/proj.git", false)
-	snap, err := ReadStateSnapshot(cfg, "proj")
-	require.NoError(t, err)
-	snap.Cfg.Volumes = map[string]schema.Volume{"cache": {Path: "/home/devm/.cache/x"}}
-	require.NoError(t, WriteStateSnapshot(cfg, "proj", *snap))
-
-	resp, _ := reconcileProj(t, cfg, cache, macCwd, sup)
-	assert.Contains(t, changeKinds(resp.Applied), reconcile.KindVolumeChange)
-	assert.Equal(t, []string{syncname.ConfigSyncLabel, filepath.Base(macCwd)}, cache.MutagenExpectedLabels("proj"))
 }
 
 // updateSnapshotAfterSpawn records the origin it is given, and keeps the

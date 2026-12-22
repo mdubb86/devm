@@ -28,6 +28,9 @@ func New() *Tart { return &Tart{Path: "tart"} }
 type RunOpts struct {
 	NoGraphics bool // adds --no-graphics
 	NetSoftnet bool // adds --net-softnet
+	// Disks are extra block devices, each passed as `--disk <spec>` in
+	// order; the guest numbers them /dev/vdb, /dev/vdc, … in that order.
+	Disks []string
 }
 
 // ExecResult is the captured output + exit code from `tart exec`.
@@ -150,6 +153,9 @@ func (t *Tart) Run(ctx context.Context, name string, opts RunOpts) (*exec.Cmd, e
 	}
 	if opts.NetSoftnet {
 		args = append(args, "--net-softnet")
+	}
+	for _, d := range opts.Disks {
+		args = append(args, "--disk", d)
 	}
 	args = append(args, name)
 	return exec.CommandContext(ctx, t.Path, args...), nil

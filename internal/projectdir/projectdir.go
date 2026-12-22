@@ -1,8 +1,6 @@
 // Package projectdir names the daemon-owned stores inside a project's
-// runtime directory, <RuntimeDir>/<project>/. Repo and volume mirrors
-// live in the same directory, one per label, so every store name here
-// is reserved: a mirror labelled like a store would sync the guest's
-// files straight into it.
+// runtime directory, <RuntimeDir>/<project>/. Every store name here is
+// reserved for devm's own data in that directory.
 package projectdir
 
 import "strings"
@@ -18,12 +16,13 @@ const (
 	LastProposal = "last-proposal.json"
 	// LastStart is the outcome of the project's most recent start.
 	LastStart = "last-start.json"
+	// Volumes is the project's volume image store (internal/volimage).
+	Volumes = "volumes"
 )
 
 // Stores lists every name above. Code that creates or removes a store
-// under the project directory uses the constants; label validation
-// uses this list.
-var Stores = []string{ApprovedSnapshot, Snapshots, PendingPassthrough, LastProposal, LastStart}
+// under the project directory uses the constants.
+var Stores = []string{ApprovedSnapshot, Snapshots, PendingPassthrough, LastProposal, LastStart, Volumes}
 
 // IsStore reports whether name names one of the stores. The comparison
 // ignores case because the Mac's default filesystem does.

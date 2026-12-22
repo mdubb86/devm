@@ -40,9 +40,8 @@ def test_guest_devm_pop_default_opens_filestash_url(devm, workspace):
                        capture_output=True, timeout=180)
     assert r.returncode == 0, f"cold-start failed: {r.stderr.decode()!r}"
 
-    # Seed a guest-side sentinel the pop addresses. no_repo means
-    # the mutagen sync doesn't carry arbitrary Mac files over; drop
-    # the file directly in-guest.
+    # Seed a guest-side sentinel the pop addresses. Nothing on the Mac
+    # is shared with the guest; drop the file directly in-guest.
     sentinel_name = "pop-sentinel.html"
     guest_file = f"/home/devm/{sentinel_name}"
     r = subprocess.run(

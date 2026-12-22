@@ -161,7 +161,7 @@ BROWSER_CA_NAME: str = _A["BROWSER_CA_NAME"]
 SYSTEM_KEYCHAIN: Path = _A["SYSTEM_KEYCHAIN"]
 BASE_IMAGE: str = _A["BASE_IMAGE"]
 # The directory of the daemon's log stores, one directory each: the
-# daemon's own, mutagen's and each project's iron-proxy store.
+# daemon's own and each project's iron-proxy store.
 LOG_STORE_ROOT: Path = _A["LOG_STORE_ROOT"]
 # Where the jump key pairs are (host.ProjectJumpKeyPaths).
 JUMP_KEY_DIR: Path = _A["JUMP_KEY_DIR"]

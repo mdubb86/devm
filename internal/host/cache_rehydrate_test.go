@@ -9,7 +9,6 @@ import (
 
 	"github.com/mdubb86/devm/internal/identity"
 	"github.com/mdubb86/devm/internal/schema"
-	"github.com/mdubb86/devm/internal/wire"
 )
 
 // TestRehydrateCacheFromStateSnapshots_LoadsMacCwd pins that a
@@ -63,76 +62,6 @@ func TestRehydrateCacheFromStateSnapshots_MissingSnapshotSkips(t *testing.T) {
 	// does not invent one. The daemon didn't crash on the missing file.
 	_, ok = cache.ProjectRow("orphan")
 	assert.False(t, ok)
-}
-
-// TestRehydrate_RestoresExpectedSessionLabels pins the rehydrate
-// contract: a persisted ExpectedSessionLabels list is restored into the
-// cache on daemon-restart adopt, in the same order it was written, so
-// missing-detection and MarkProjectMutagenSessionsDead both see the
-// right set of labels from the first tick after restart instead of
-// waiting for the user's next `devm start`.
-func TestRehydrate_RestoresExpectedSessionLabels(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	cfg := identity.Prod
-
-	require.NoError(t, WriteStateSnapshot(cfg, "proj", StateSnapshot{
-		Cfg:                   schema.Config{Project: schema.Project{Name: "proj"}},
-		MacCwd:                "/Users/dev/proj",
-		ExpectedSessionLabels: []string{"config-sync", "foo", "bar"},
-	}))
-
-	cache := NewStateCache()
-	cache.AddProject("proj")
-	rehydrateCacheFromStateSnapshots(context.Background(), cfg, cache, []string{"proj"})
-
-	assert.Equal(t,
-		[]string{"config-sync", "foo", "bar"},
-		cache.MutagenExpectedLabels("proj"),
-		"rehydrate must restore ExpectedSessionLabels in the same order")
-}
-
-// TestRehydrate_AdoptedRunningProject_MissingDetectionLiveImmediately
-// locks in the cross-cut invariant: after rehydrate populates
-// ExpectedSessionLabels from the on-disk snapshot, the monitor-exit
-// path (markRunningProjectsMutagenDead / MarkProjectMutagenSessionsDead)
-// flips every expected label dead — even for a label the monitor has
-// never observed since the daemon restarted. The expected-labels list
-// is the source of truth here, not the Sessions map (which is empty on
-// fresh adopt and would otherwise leave the project silently stranded
-// in stale-OK).
-func TestRehydrate_AdoptedRunningProject_MissingDetectionLiveImmediately(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	cfg := identity.Prod
-
-	require.NoError(t, WriteStateSnapshot(cfg, "proj", StateSnapshot{
-		Cfg:                   schema.Config{Project: schema.Project{Name: "proj"}},
-		MacCwd:                "/Users/dev/proj",
-		ExpectedSessionLabels: []string{"config-sync", "app", "pg-data"},
-	}))
-
-	cache := NewStateCache()
-	cache.AddProject("proj")
-	rehydrateCacheFromStateSnapshots(context.Background(), cfg, cache, []string{"proj"})
-	// Mark the project running so markRunningProjectsMutagenDead will act
-	// on it (stopped/absent projects are deliberately skipped there).
-	cache.SetVMState("proj", VMRunning)
-
-	// Simulate the monitor-exit path: no sessions have been observed
-	// yet since the restart, but the monitor subprocess is reported
-	// down.
-	markRunningProjectsMutagenDead(cache, "monitor-down")
-
-	row, ok := cache.ProjectRow("proj")
-	require.True(t, ok)
-	require.NotNil(t, row.MutagenHealth)
-	require.Len(t, row.MutagenHealth.Sessions, 3,
-		"every expected label must be flipped, not just the ones the monitor already reported")
-	for _, label := range []string{"config-sync", "app", "pg-data"} {
-		s, ok := row.MutagenHealth.Sessions[label]
-		require.True(t, ok, "expected label %q must be present in the flipped map", label)
-		assert.Equal(t, wire.MutagenDead, s.State, "expected label %q must be dead", label)
-		assert.Equal(t, "monitor-down", s.Reason, "expected label %q must carry the monitor-down reason", label)
-	}
 }
 
 // TestRehydrateCacheFromStateSnapshots_EmptyMacCwdSkipsSet pins that a

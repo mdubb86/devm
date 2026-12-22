@@ -7,7 +7,6 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -507,54 +506,15 @@ func TestLaunchdBootstrapPlist_ExhaustsRetriesOnPersistentEIO(t *testing.T) {
 	assert.Contains(t, err.Error(), "failed after retries")
 }
 
-// A mutagen daemon left running when uninstall deletes the runtime dir
-// keeps its lock on the deleted file, so the next install's daemon
-// starts beside it, and the old one's exit later unlinks the new one's
-// socket. removeRuntimeDir must stop the lock holder first.
-func TestRemoveRuntimeDir_StopsTheMutagenDaemonFirst(t *testing.T) {
+// Uninstall leaves no runtime dir behind, whatever it holds.
+func TestRemoveRuntimeDir_RemovesTheWholeDir(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	c := identity.E2E
-	daemonDir := filepath.Join(c.RuntimeDir(), "mutagen", "data", "daemon")
-	require.NoError(t, os.MkdirAll(daemonDir, 0o700))
-	lock := filepath.Join(daemonDir, "daemon.lock")
-	require.NoError(t, os.WriteFile(lock, nil, 0o600))
-
-	// Stands in for `mutagen daemon run`: holds the lock file open.
-	holder := exec.Command("sh", "-c", `exec 3<"$0"; exec sleep 60`, lock)
-	require.NoError(t, holder.Start())
-	exited := make(chan struct{})
-	go func() { _ = holder.Wait(); close(exited) }()
-	t.Cleanup(func() { _ = holder.Process.Kill() })
-	require.Eventually(t, func() bool {
-		out, _ := exec.Command("lsof", "-t", lock).Output()
-		return strings.TrimSpace(string(out)) == strconv.Itoa(holder.Process.Pid)
-	}, 5*time.Second, 50*time.Millisecond, "the stand-in never opened the lock")
+	nested := filepath.Join(c.RuntimeDir(), "iron-proxy", "p")
+	require.NoError(t, os.MkdirAll(nested, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(nested, "config.yaml"), []byte("x"), 0o600))
 
 	require.NoError(t, removeRuntimeDir(c))
 
-	select {
-	case <-exited:
-	case <-time.After(15 * time.Second):
-		t.Fatal("the lock holder is still running after removeRuntimeDir")
-	}
-	_, err := os.Stat(c.RuntimeDir())
-	assert.True(t, os.IsNotExist(err), "runtime dir still present: %v", err)
-}
-
-// An lsof killed by a signal says nothing about the daemon lock's
-// holder, so the runtime dir, which a running daemon may hold, stays.
-func TestRemoveRuntimeDir_KeepsTheDirWhenLsofIsKilled(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	c := identity.E2E
-	dataDir := filepath.Join(c.RuntimeDir(), "mutagen", "data")
-	require.NoError(t, os.MkdirAll(dataDir, 0o700))
-	bin := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(bin, "lsof"), []byte("#!/bin/sh\nkill -KILL $$\n"), 0o755))
-	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
-
-	err := removeRuntimeDir(c)
-
-	assert.ErrorContains(t, err, "stop mutagen daemon before removing the runtime dir")
-	assert.ErrorContains(t, err, "exit -1")
-	assert.DirExists(t, dataDir)
+	assert.NoDirExists(t, c.RuntimeDir())
 }

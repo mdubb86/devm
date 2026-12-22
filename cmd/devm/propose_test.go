@@ -202,7 +202,7 @@ func TestPropose_DaemonError_Returns1(t *testing.T) {
 	assert.Equal(t, 1, code)
 }
 
-// The daemon's refusal can quote config text the guest wrote; its
+// The daemon's refusal can quote config text; its
 // escape sequences are shown, not acted on.
 func TestPropose_DaemonRefusalIsShownNotActedOn(t *testing.T) {
 	c, _ := proposeDaemon(t, func(w http.ResponseWriter, r *http.Request) {
@@ -253,6 +253,5 @@ func TestPropose_AgainstTheDaemonsHandler(t *testing.T) {
 	meta, ok, err := host.ReadLastProposal(identity.Prod, "p")
 	require.NoError(t, err)
 	require.True(t, ok)
-	assert.Equal(t, "mac", meta.Source)
 	assert.Equal(t, "add x", meta.Reason)
 }

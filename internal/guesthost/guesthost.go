@@ -1,7 +1,6 @@
 // Package guesthost names the ssh host alias of a project's VM,
 // devm-<project>: the Host block devm writes to its ssh_config, the
-// HostKeyAlias its known_hosts pins, the host every mutagen session's
-// guest endpoint uses, and the host tart-mutagen-ssh maps back to a VM.
+// HostKeyAlias its known_hosts pins.
 // It has no dependencies, so the small binaries can use it too.
 package guesthost
 

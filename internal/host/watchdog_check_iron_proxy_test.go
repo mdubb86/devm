@@ -261,7 +261,7 @@ func TestAdoptedExitHandler_MissingThenRespawned(t *testing.T) {
 		return func() { require.NoError(t, cmd.Process.Kill()); <-exited }
 	}
 	killProxy := adopt(supervisor.Key{ProjectID: "p", Role: supervisor.RoleProxy})
-	killOther := adopt(supervisor.Key{ProjectID: "q", Role: supervisor.RoleMutagen})
+	killOther := adopt(supervisor.Key{ProjectID: "q", Role: supervisor.RoleVM})
 
 	killOther()
 	killProxy()

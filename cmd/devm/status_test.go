@@ -234,7 +234,7 @@ func TestStatus_ApproveStateFailureIsShown(t *testing.T) {
 func TestStatus_InvalidProjectNameSurfacesError(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "devm.yaml"),
-		[]byte("project:\n  name: mutagen\n"), 0o644))
+		[]byte("project:\n  name: secrets\n"), 0o644))
 	t.Chdir(dir)
 	t.Setenv("HOME", t.TempDir())
 

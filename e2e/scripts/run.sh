@@ -46,10 +46,10 @@ on_exit() {
     if ! sweep_registry && [ "$rc" -eq 0 ]; then
         rc=1
     fi
-    # Leave nothing behind regardless of how the run ended — VM strays
-    # and their mutagen sessions, e2e-slot processes (iron-proxy,
-    # softnet, shims), stale temp dirs. The start-of-run call below
-    # covers whatever this one can't (e.g. SIGKILL on bash itself).
+    # Leave nothing behind regardless of how the run ended — VM strays,
+    # e2e-slot processes (iron-proxy, softnet, shims), stale temp dirs.
+    # The start-of-run call below covers whatever this one can't (e.g.
+    # SIGKILL on bash itself).
     if ! purge_e2e_leftovers && [ "$rc" -eq 0 ]; then
         rc=1
     fi

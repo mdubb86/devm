@@ -20,7 +20,7 @@ import (
 // ProjectStatus reports what the host knows of a project for `devm
 // status` (statusReader.read).
 func (s *hostService) ProjectStatus(ctx context.Context, req *hostv1.ProjectStatusRequest) (*hostv1.ProjectStatusResponse, error) {
-	if err := projectname.ValidID(req.GetProject()); err != nil {
+	if err := projectname.ValidProjectName(req.GetProject()); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	resp, err := s.status.read(ctx, req.GetProject())

@@ -1,8 +1,8 @@
 """Tear down an e2e project and prove it left nothing behind.
 
-`devm teardown` removes a project's VM, daemon state file, iron-proxy
-and mutagen sessions. It keeps the rest on purpose, as user data in a
-real install: the volume mirrors, secrets and jump key
+`devm teardown` removes a project's VM, daemon state file and
+iron-proxy. It keeps the rest on purpose, as user data in a real
+install: the project's runtime dir, secrets and jump key
 (internal/host/host_stop.go: destroyProjectSteps), the folder
 record, released but kept (internal/host/folder_binding.go), and
 its iron-proxy log store. For an e2e project they are debris, so once a
@@ -19,14 +19,12 @@ from __future__ import annotations
 
 import fcntl
 import json
-import os
 import re
 import shutil
-import stat
 import subprocess
 from pathlib import Path
 
-from . import mutagen_e2e, registry, slot, wait
+from . import registry, slot, wait
 from .pool import state_file_path
 
 # Projects torn down cleanly in the running test whose log stores wait
@@ -52,8 +50,8 @@ class ProjectTeardownError(RuntimeError):
 
 def project_residue(project_id: str) -> list[str]:
     """What a project still has running or recorded: its tart VM, its
-    daemon state file, its iron-proxy process, its mutagen sessions in the
-    e2e daemon. Empty means nothing was left behind."""
+    daemon state file, its iron-proxy process. Empty means nothing was
+    left behind."""
     residue = []
     r = subprocess.run(
         ["tart", "list", "--format=json"],
@@ -71,16 +69,14 @@ def project_residue(project_id: str) -> list[str]:
         raise RuntimeError(f"pgrep failed (rc={p.returncode}): {p.stderr}")
     if p.returncode == 0:
         residue.append(f"iron-proxy pid(s) {p.stdout.split()}")
-    sessions = [row["name"] for row in mutagen_e2e.project_sessions(project_id)]
-    if sessions:
-        residue.append(f"mutagen session(s) {sessions}")
     return residue
 
 
 def kept_paths(project_id: str) -> list[Path]:
-    """The per-project paths `devm teardown` keeps: the volume mirror dir
-    (internal/host/volumes.go), the secret store dir and the jump
-    key pair, all from slot (tools/e2e-slot)."""
+    """The per-project paths `devm teardown` keeps: the project's
+    runtime dir holding its volume images (internal/volimage), the
+    secret store dir and the jump key pair, all from slot
+    (tools/e2e-slot)."""
     return [
         slot.RUNTIME_DIR / project_id,
         slot.project_secrets_dir(project_id),
@@ -98,8 +94,8 @@ def log_store(project_id: str) -> Path:
 # reached over ssh.
 WORKSPACE_TEARDOWN_TIMEOUT = 60
 E2E_PROJECT_TEARDOWN_TIMEOUT = 120
-# project_residue's checks: tart list, pgrep, the mutagen session list.
-RESIDUE_CHECK_BOUND = 10 + 10 + mutagen_e2e.SYNC_LIST_TIMEOUT
+# project_residue's checks: tart list and pgrep.
+RESIDUE_CHECK_BOUND = 10 + 10
 
 
 class FolderRecordsLockError(RuntimeError):
@@ -153,39 +149,13 @@ def check_project_id(project_id: str) -> None:
             )
 
 
-def _rmtree(path: Path) -> None:
-    """rmtree that, refused for permission (a read-only Go module cache in
-    a volume mirror), gives the owner full access to every dir in the
-    tree and tries once more. Any other error, or a second refusal,
-    raises."""
-    try:
-        shutil.rmtree(path)
-    except PermissionError:
-        _chmod_dir(path)
-
-        def fail(e: OSError) -> None:
-            raise e
-
-        # Top-down, so each dir is opened up before it is listed.
-        for root, dirs, _ in os.walk(path, onerror=fail):
-            for d in dirs:
-                sub = os.path.join(root, d)
-                if not os.path.islink(sub):
-                    _chmod_dir(sub)
-        shutil.rmtree(path)
-
-
-def _chmod_dir(d: str | Path) -> None:
-    os.chmod(d, os.stat(d).st_mode | stat.S_IRWXU)
-
-
 def remove_kept_paths(project_id: str) -> None:
     """Remove what `devm teardown` keeps for an e2e project, except its
     log store (settle_project_logs)."""
     check_project_id(project_id)
     for path in kept_paths(project_id):
         if path.is_dir() and not path.is_symlink():
-            _rmtree(path)
+            shutil.rmtree(path)
         else:
             path.unlink(missing_ok=True)
     _remove_folder_records(project_id)

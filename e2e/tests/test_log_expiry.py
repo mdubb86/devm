@@ -65,7 +65,6 @@ def test_old_project_stores_go_and_everything_else_stays(stores, tmp_path):
         _store(d, "e2e-f-0000-proxy", 30 * DAY, segment_age=DAY),
         # Old, but not an e2e project's store.
         _store(d, "daemon", 30 * DAY),
-        _store(d, "mutagen", 30 * DAY),
         _store(d, "myproj-proxy", 30 * DAY),
         _store(d, "e2e-a-1a2b", 30 * DAY),
     ]

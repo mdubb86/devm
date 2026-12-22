@@ -70,17 +70,20 @@ func TestShim_PropagatesExitCode(t *testing.T) {
 }
 
 // TestShim_UsageErrors: a command line without the store, the source,
-// the -- or a child exits non-zero with the usage, and starts nothing.
+// the project, the -- or a child exits non-zero with the usage, and
+// starts nothing.
 func TestShim_UsageErrors(t *testing.T) {
 	shim := buildShim(t)
 	store := filepath.Join(t.TempDir(), "store")
 	for name, args := range map[string][]string{
-		"no args":      nil,
-		"no store":     {"--source", "s", "--", "true"},
-		"no source":    {"--log-store", store, "--", "true"},
-		"no separator": {"--log-store", store, "--source", "s", "true"},
-		"no child":     {"--log-store", store, "--source", "s", "--"},
-		"stray arg":    {"--log-store", store, "--source", "s", "x", "--", "true"},
+		"no args":       nil,
+		"no store":      {"--source", "s", "--project", "p", "--", "true"},
+		"no source":     {"--log-store", store, "--project", "p", "--", "true"},
+		"no project":    {"--log-store", store, "--source", "s", "--", "true"},
+		"empty project": {"--log-store", store, "--source", "s", "--project", "", "--", "true"},
+		"no separator":  {"--log-store", store, "--source", "s", "--project", "p", "true"},
+		"no child":      {"--log-store", store, "--source", "s", "--project", "p", "--"},
+		"stray arg":     {"--log-store", store, "--source", "s", "--project", "p", "x", "--", "true"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			out, err := exec.Command(shim, args...).CombinedOutput()
@@ -116,9 +119,6 @@ func TestParseArgs_ReadsWhatShimargsBuilds(t *testing.T) {
 	c, err := parseArgs(shimargs.Args("/s", "iron-proxy", "p", []string{"/bin/x", "--", "-a"}))
 	require.NoError(t, err)
 	assert.Equal(t, config{store: "/s", source: "iron-proxy", project: "p", child: []string{"/bin/x", "--", "-a"}}, c)
-	c, err = parseArgs(shimargs.Args("/s", "mutagen", "", []string{"/bin/x"}))
-	require.NoError(t, err)
-	assert.Equal(t, config{store: "/s", source: "mutagen", child: []string{"/bin/x"}}, c)
 }
 
 func TestParseArgs_MissingSeparator(t *testing.T) {
@@ -262,7 +262,7 @@ func TestShim_ChildSurvivesADeadStderrAndAFailedStore(t *testing.T) {
 	require.NoError(t, r.Close())
 	t.Cleanup(func() { _ = w.Close() })
 
-	cmd := exec.Command(shim, "--log-store", unopenableStore(t), "--source", "s", "--", "yes", "tick")
+	cmd := exec.Command(shim, "--log-store", unopenableStore(t), "--source", "s", "--project", "p", "--", "yes", "tick")
 	cmd.Stdout = w
 	cmd.Stderr = w
 	require.NoError(t, cmd.Start())
@@ -341,21 +341,6 @@ func TestShim_WritesTheChildsLinesToTheStore(t *testing.T) {
 	assert.Equal(t, os.FileMode(0o700), info.Mode().Perm())
 }
 
-// TestShim_WithoutProject: a shim given no project writes records with
-// no project key.
-func TestShim_WithoutProject(t *testing.T) {
-	shim := buildShim(t)
-	store := filepath.Join(t.TempDir(), "store")
-	require.NoError(t, exec.Command(shim, "--log-store", store, "--source", "mutagen", "--", "echo", "hi").Run())
-
-	records, _, err := logstore.Since(store, time.Time{}, nil)
-	require.NoError(t, err)
-	require.Len(t, records, 1)
-	assert.Equal(t, "hi", records[0].Msg)
-	assert.Equal(t, "mutagen", records[0].Source)
-	assert.NotContains(t, string(records[0].Raw), `"project"`)
-}
-
 // TestShim_WaitsForThePreviousShimsStore: a shim started while the
 // previous run's shim still holds the store waits for it to exit, then
 // writes its child's lines after the previous child's.
@@ -365,7 +350,7 @@ func TestShim_WaitsForThePreviousShimsStore(t *testing.T) {
 	store := filepath.Join(tmp, "store")
 	release := filepath.Join(tmp, "release")
 
-	first := exec.Command(shim, "--log-store", store, "--source", "s", "--", "sh", "-c",
+	first := exec.Command(shim, "--log-store", store, "--source", "s", "--project", "p", "--", "sh", "-c",
 		"echo first; while [ ! -e "+release+" ]; do sleep 0.01; done")
 	require.NoError(t, first.Start())
 	firstDone := make(chan error, 1)
@@ -376,7 +361,7 @@ func TestShim_WaitsForThePreviousShimsStore(t *testing.T) {
 		return err == nil && len(records) == 1
 	}, 10*time.Second, 10*time.Millisecond, "the first shim never stored its line")
 
-	second := exec.Command(shim, "--log-store", store, "--source", "s", "--", "echo", "second")
+	second := exec.Command(shim, "--log-store", store, "--source", "s", "--project", "p", "--", "echo", "second")
 	var stderr bytes.Buffer
 	second.Stderr = &stderr
 	require.NoError(t, second.Start())
@@ -422,7 +407,7 @@ func TestShim_StoreOpenFailure(t *testing.T) {
 
 	// Far more output than a pipe holds, on both streams, so a shim that
 	// stopped draining would leave the child blocked on a write.
-	cmd := exec.Command(shim, "--log-store", store, "--source", "s", "--", "sh", "-c",
+	cmd := exec.Command(shim, "--log-store", store, "--source", "s", "--project", "p", "--", "sh", "-c",
 		"yes tick 2>/dev/null | head -n 200000; yes tock 2>/dev/null | head -n 200000 >&2; touch "+marker+"; exit 3")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -539,7 +524,7 @@ func TestShim_NoGapRecordWhenNothingWasDropped(t *testing.T) {
 	store := filepath.Join(parent, "store")
 	release := filepath.Join(tmp, "release")
 
-	cmd := exec.Command(shim, "--log-store", store, "--source", "s", "--", "sh", "-c",
+	cmd := exec.Command(shim, "--log-store", store, "--source", "s", "--project", "p", "--", "sh", "-c",
 		"while [ ! -e "+release+" ]; do sleep 0.01; done; echo only")
 	stderrPipe, err := cmd.StderrPipe()
 	require.NoError(t, err)
@@ -594,7 +579,7 @@ func unopenableStore(t *testing.T) string {
 func shimCmd(t *testing.T, shim string, child ...string) *exec.Cmd {
 	t.Helper()
 	store := filepath.Join(t.TempDir(), "store")
-	return exec.Command(shim, append([]string{"--log-store", store, "--source", "test", "--"}, child...)...)
+	return exec.Command(shim, append([]string{"--log-store", store, "--source", "test", "--project", "p", "--"}, child...)...)
 }
 
 // readPID waits for path to hold a PID and returns it.

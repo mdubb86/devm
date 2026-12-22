@@ -1,11 +1,11 @@
 // Package provision composes and ships the guest provisioning scripts for a
-// Tart VM, split into three execs around mutagen sync setup and the
+// Tart VM, split into three execs around the volume and repo stages and the
 // daemon's softnet OPEN→ENFORCED egress flip: RunBundle (render.
 // RenderProvisionBundleScript, with the devm bundle tar on stdin) extracts
 // /opt/devm and runs install.sh — including the CA iron-proxy needs to MITM
-// a guest git clone — before mutagen sync setup runs; RunUser (render.
+// a guest git clone — before the volume and repo stages run; RunUser (render.
 // RenderProvisionUserScript) runs packages/install:/docker/templates/
-// startup: after mutagen sync has hydrated the workspace, still under OPEN
+// startup: after the repo stage has cloned the workspace, still under OPEN
 // egress; and RunEnforced (render.RenderProvisionEnforcedScript, which
 // starts user services and activates devm.target) runs after the
 // orchestrator has flipped softnet to ENFORCED — so services never come up
@@ -29,7 +29,6 @@ import (
 	"github.com/mdubb86/devm/internal/docker"
 	"github.com/mdubb86/devm/internal/guestbin"
 	"github.com/mdubb86/devm/internal/guestexec"
-	"github.com/mdubb86/devm/internal/mutagen"
 	"github.com/mdubb86/devm/internal/render"
 	"github.com/mdubb86/devm/internal/repohelpers"
 	"github.com/mdubb86/devm/internal/schema"
@@ -56,11 +55,6 @@ type Provisioner struct {
 	// across VM recreates via ~/Library/Application Support/devm/ssh/projects/<id>/.
 	SSHHostPriv []byte
 	SSHHostPub  []byte
-
-	// WorkspaceVMPath is the path inside the VM where the workspace
-	// is mounted. Mirrored paths (Ship 4 decision): the same path as
-	// on the Mac (e.g., /Users/michael/projects/myproj).
-	WorkspaceVMPath string
 
 	// MacCwd is the project's Mac-side working directory — used to read
 	// the effective git user.name/user.email (git's own precedence:
@@ -174,7 +168,7 @@ func IsPostInstallFailure(err error) bool {
 
 // RunBundle ships the bundle-extract prerequisites (render.
 // RenderProvisionBundleScript) plus the bundle tar on stdin in ONE guest
-// command, run while softnet is OPEN, before mutagen sync setup. It sets
+// command, run while softnet is OPEN, before the volume and repo stages. It sets
 // p.firstBoot (read by RunUser's and RunEnforced's scriptInput too) from
 // the guest's first-boot marker. Every line the script writes, on either
 // stream, goes to onLine (may be nil) as the guest wrote it. The
@@ -202,7 +196,7 @@ func (p *Provisioner) RunBundle(ctx context.Context, onLine func(stream, line st
 
 // RunUser ships the user-declared-work half of provisioning (render.
 // RenderProvisionUserScript) in ONE guest command, run while softnet is
-// still OPEN, after mutagen sync has hydrated the workspace and before
+// still OPEN, after the repo stage has cloned the workspace and before
 // the ENFORCED flip. No bundle is sent on stdin — RunBundle already
 // extracted /opt/devm. Same StepFailure classification and streaming
 // behavior as RunBundle. Callers must call RunBundle first so
@@ -417,25 +411,19 @@ func (p *Provisioner) buildBundle() ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("render commands manifest: %w", err)
 	}
-	mutagenAgent, err := mutagen.LinuxArm64Agent()
-	if err != nil {
-		return nil, fmt.Errorf("extract mutagen agent: %w", err)
-	}
 	in := devmbundle.BuildInput{
-		Cfg:                    p.Cfg,
-		Templates:              p.Templates,
-		TLD:                    p.TLD,
-		CARootPEM:              p.CARootPEM,
-		SSHAuthorizedPubkey:    p.SSHAuthorizedPubkey,
-		SSHHostPriv:            p.SSHHostPriv,
-		SSHHostPub:             p.SSHHostPub,
-		GuestDevm:              guestbin.Devm(),
-		CommandsManifest:       commandsManifest,
-		MutagenAgentLinuxArm64: mutagenAgent,
-		MutagenVersion:         strings.TrimPrefix(mutagen.EmbeddedVersion(), "v"),
-		SizingConf:             render.RenderSizingConf(p.Cfg),
-		DevmSh:                 p.Cfg.Files.DevmSH,
-		DevmMeSh:               p.Cfg.Files.DevmMeSH,
+		Cfg:                 p.Cfg,
+		Templates:           p.Templates,
+		TLD:                 p.TLD,
+		CARootPEM:           p.CARootPEM,
+		SSHAuthorizedPubkey: p.SSHAuthorizedPubkey,
+		SSHHostPriv:         p.SSHHostPriv,
+		SSHHostPub:          p.SSHHostPub,
+		GuestDevm:           guestbin.Devm(),
+		CommandsManifest:    commandsManifest,
+		SizingConf:          render.RenderSizingConf(p.Cfg),
+		DevmSh:              p.Cfg.Files.DevmSH,
+		DevmMeSh:            p.Cfg.Files.DevmMeSH,
 	}
 	if p.Cfg.DockerEnabled() {
 		in.DockerRuncShim = docker.Shim()

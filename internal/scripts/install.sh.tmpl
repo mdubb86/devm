@@ -156,11 +156,11 @@ if [ -d /opt/devm/systemd ]; then
     done
 fi
 
-# --- User scripts: devm.sh and devm.me.sh, sourced by the snapshot
-# hooks. The manifest written by devmbundle.Build lists the ones this
-# bundle carries (empty when it carries neither); the bundle is
-# extracted over /opt/devm without clearing it, so remove any the
-# approved config no longer has. ---
+# --- User scripts: devm.sh and devm.me.sh, sourced by `devm run`, the
+# command wrappers and the snapshot hooks. The manifest written by
+# devmbundle.Build lists the ones this bundle carries (empty when it
+# carries neither); the bundle is extracted over /opt/devm without
+# clearing it, so remove any the approved config no longer has. ---
 user_scripts=$(cat /opt/devm/user-scripts/manifest)
 for f in devm.sh devm.me.sh; do
     if ! printf '%s\n' "$user_scripts" | grep -Fxq "$f"; then
@@ -357,14 +357,3 @@ systemctl daemon-reload
 systemctl enable filestash.service
 systemctl try-restart filestash.service
 
-# --- Mutagen agent pre-install (mutagen looks under ~/.mutagen/agents/<version>/mutagen-agent). ---
-if [ -f /opt/devm/bin/mutagen-agent ]; then
-    install -d -o devm -g devm -m 0755 /home/devm/.mutagen
-    install -d -o devm -g devm -m 0755 /home/devm/.mutagen/agents
-    install -d -o devm -g devm -m 0755 /home/devm/.mutagen/agents/{{.MutagenVersion}}
-    if ! cmp -s /opt/devm/bin/mutagen-agent /home/devm/.mutagen/agents/{{.MutagenVersion}}/mutagen-agent; then
-        install -o devm -g devm -m 0755 \
-            /opt/devm/bin/mutagen-agent \
-            /home/devm/.mutagen/agents/{{.MutagenVersion}}/mutagen-agent
-    fi
-fi

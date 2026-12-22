@@ -17,14 +17,14 @@ description: devm VM lifecycle commands — shell, start, reconcile, stop, teard
 | `devm run <fn>` | Run a function from the approved `devm.sh` / `devm.me.sh` on the Mac. Refuses with "run `devm approve`" when the config files differ from the approval. |
 | `devm reconcile` | Diff the current config against the in-VM snapshot, apply live-bucket changes, and, on approval, restart or recreate the VM for restart- or recreate-bucket changes. |
 | `devm stop` | Stop the VM (preserves disk). Use to free resources without losing installed state. |
-| `devm teardown` | Destroy the VM and delete its disk image. Needed to re-run an edited `install()`; recreate-bucket `devm.yaml` changes are applied by `devm reconcile` on approval. |
+| `devm teardown` | Destroy the VM and delete its disk image; repo and volume images are kept. Needed to re-run an edited `install()`; recreate-bucket `devm.yaml` changes are applied by `devm reconcile` on approval. |
 | `devm status` | Show VM state, active sessions, approved changes not yet applied, which config files differ from the approval, routing, DNS, CA trust, and proxy health. |
 | `devm validate` | Lint `devm.yaml` (and `devm.me.yaml` if present) without touching the VM. |
 | `devm pop <path>` | Guest-only. Open `<path>` on the Mac as a browser tab on the project's bundled filestash service (`https://files.<project>.<tld>`). On the Mac itself use `open <path>` directly — `pop` only exists on the guest. |
-| `devm resolve <path>` | Guest-only. Print the Mac-side mirror path for a guest path (read-only registry lookup). Exits 2 if `<path>` is not inside any known workspace. |
+| `devm volume ls` / `rm` / `import` / `export` | List the project's repos and volumes, delete an orphaned image, or move a folder or tar into or out of one. See `volumes` in `devm skills get schema`. |
 | `devm init <name>` | Register the current directory as a devm project. Creates the per-project state directory and seed devm.yaml. |
 | `devm propose` | Signal that devm.yaml, devm.me.yaml, devm.sh, or devm.me.sh has been edited and is ready for review. The daemon compares all four against the last-approved snapshot and records every one that changed. |
-| `devm propose` (guest) | Guest-side signal-only endpoint. Same signal as the Mac's `devm propose` — bytes reach the Mac via sync. |
+| `devm propose` (guest) | Refuses: config is edited on the Mac, and `devm reconcile` is run there. |
 
 ---
 
@@ -81,9 +81,9 @@ Provisioning is the daemon's job, not the guest's own boot sequence. It walks th
 
 | Stage | Side | When | What it does |
 |---|---|---|---|
-| `bundle` | guest | every run | Extract `/opt/devm` into the guest and run `install.sh` (guest CA install, PATH symlinks, mutagen-agent, systemd setup). Also flushes the base image's boot-time nftables lock — softnet is the egress boundary now. |
-| `volume-sync` | Mac | every run, if `volumes:` or `repos:` is set | Establish a mutagen sync session for every volume and repo entity and wait for the initial sync to converge, so later stages see hydrated workspace + volume state. |
-| `repo-clone` | guest | every run, per repo | Clone the repo into the guest through iron-proxy. Repos with existing mirror content adopt in place instead: once the sync has filled the guest, the guest's git checks that HEAD names a commit that is there, and a corrupt repo fails the start, naming the mirror and git's message and saying how to inspect it (the mirror may hold commits that exist nowhere else, so devm never suggests deleting it). The host bounds both waits with its own deadlines: a sync fails when it makes no progress for 10 minutes, or at 2 hours however much it reports, and the guest's git gets a minute. A check that could not run says so and judges nothing. A repo that already has a checkout, including one restored from the kept Mac mirror, gets its `origin` set to the approved `url` in the guest, once the sync has filled it, when devm has not applied that `url` there: on a sandbox devm has never finished provisioning (new or recreated), for a repo added since the last start, or when the repo's `url` changed since the last start. Otherwise it keeps the `origin` it has. |
+| `volumes` | Mac | every run | Mount each repo and volume disk at its guest path, growing its filesystem to its `size`, before anything else writes into the guest. A new disk is formatted and filled with whatever the guest already has at that path; on a fresh VM that is usually nothing. |
+| `bundle` | guest | every run | Extract `/opt/devm` into the guest and run `install.sh` (guest CA install, PATH symlinks, systemd setup, the home directory's ssh and git files). Also flushes the base image's boot-time nftables lock — softnet is the egress boundary now. |
+| `repo-clone` | Mac | every run, per repo | Clone the repo through iron-proxy into its volume when the volume is empty. A repo with content keeps it, and gets its `origin` set to the approved `url` when devm has not applied that `url` there: on a sandbox devm has never finished provisioning (new or recreated), for a repo added since the last start, or when the repo's `url` changed since the last start. Otherwise it keeps the `origin` it has. Content that is not a git checkout with a commit (a first clone cut short leaves that) fails the stage; devm never clones over it. |
 | `open` | guest | first boot, `startup()` defined in devm.sh, any service declares `templates:`, or a pending `packages:` diff | Egress opens fully for this window so `apt-get`, `curl … \| bash`, and friends work. |
 | `packages` | guest | first boot (full list), or any later boot with a pending `packages:` diff | `apt-get update` + `apt-get install -y <packages>` on first boot; a targeted apt add/remove converge on a later boot. Both flow through the `apt_run` helper (per-file `Acquire::Retries=3` plus an outer three-attempt retry-with-backoff loop) so a transient mirror stall no longer tears the VM down. |
 | `install` | guest | first boot only, if `install()` is defined in devm.sh | Run the `install()` function's body, open network. |
@@ -96,7 +96,7 @@ Provisioning is the daemon's job, not the guest's own boot sequence. It walks th
 
 "Side" names where the stage marker is emitted from: `guest` stages come from the composed provisioning script; `Mac` stages come from the Mac-side orchestrator between guest scripts.
 
-Any failing command aborts the whole provisioning run before `devm.target` starts, so a failure never grants access. `services` is the only stage that leaves the VM running for in-place debugging — a failure there is the user's service definition being broken *after* everything else worked. A failure at any earlier stage (from `bundle` through `enforce`) tears the VM down — `devm start` promises loud failure, never a half-created VM left behind. `templates` deliberately does not keep the VM even though it runs after `install()`/`docker:` (it runs under open egress, before `enforce` installs the real allowlist — a VM kept alive on a `templates` failure would be sitting there unenforced).
+Any failing command aborts the whole provisioning run before `devm.target` starts, so a failure never grants access. `services` is the only stage that leaves the VM running for in-place debugging — a failure there is the user's service definition being broken *after* everything else worked. A failure at any earlier stage (from `volumes` through `enforce`) tears the VM down — `devm start` promises loud failure, never a half-created VM left behind. `templates` deliberately does not keep the VM even though it runs after `install()`/`docker:` (it runs under open egress, before `enforce` installs the real allowlist — a VM kept alive on a `templates` failure would be sitting there unenforced).
 
 `install`/`docker` are gated by the `/var/lib/devm/provisioned` marker and only run once, on first boot; they're skipped on a later cold start (`devm stop` + `devm start` reuses the same disk, so installed tools and built artifacts are still there). `packages` runs its full list on first boot like the others, but also converges a pending `packages:` diff on a later cold start (a running VM instead converges the same diff live, via `devm reconcile`, under the project's current `network.allow` — see `packages` in the schema reference). `startup()` and `templates` run on every boot that opens the window. Restart-time workload otherwise comes back via systemd — enabled units auto-start when `devm.target` activates, and `devm stop` powers the guest off cleanly (`systemctl poweroff`) so docker containers with a restart policy are recorded as running-on-boot and come back up.
 
@@ -125,13 +125,12 @@ While a `devm start` is running, `devm reconcile` refuses with "a start is runni
 - **BucketLive changes** are passed to `ApplyLive` and reported as applied. These kinds are actively wired today:
   - Per-service `env` add / remove / change — daemon pipes an updated bundle into the guest, rewriting `/etc/environment`.
   - `template` add / change / remove — re-runs the installer dispatcher script inside the VM via `tart exec`.
-  - A secondary repo added — cloned into the guest when nothing is there. A checkout already there (its kept Mac mirror, or the guest's own) is kept, and its `origin` is set to the approved `url` in the guest, once the sync has filled it, as `repo-clone` does on a start.
-  
+
   All other BucketLive kinds (ports, path, service unit fields) have no apply path in `ApplyLive` and take effect at the next cold start, even though reconcile reports them as applied.
 
 - **Package add / remove** is also BucketLive, but converges through a separate path, not `ApplyLive`: the daemon runs the apt diff inside the VM under the project's current `network.allow` — no allowlist widening, no restore, no teardown, no restart. `deb.debian.org` and `security.debian.org` (plus `download.docker.com` when `docker.enabled: true`) need to already be in `network.allow` for the diff to succeed.
 
-- **BucketRestartVM changes** (e.g. `memory`/`cpu` overrides, `repos.<name>.url`/`secret`, or any change to the primary repo) are surfaced as pending under a distinct "restart" section, separate from recreate. On approval `devm reconcile` stops the VM (preserving its disk — no teardown) and cold-starts it again in the same call to pick up the change. This is deterministic — the applying restart runs the freshly-composed provisioning script, so the change takes effect on that restart, not on some later boot.
+- **BucketRestartVM changes** (e.g. `memory`/`cpu` overrides, or adding, removing or changing any repo or volume) are surfaced as pending under a distinct "restart" section, separate from recreate. On approval `devm reconcile` stops the VM (preserving its disk — no teardown) and cold-starts it again in the same call to pick up the change. This is deterministic — the applying restart runs the freshly-composed provisioning script, so the change takes effect on that restart, not on some later boot.
 
 - **BucketTeardownVM changes** are surfaced as pending under the "recreate" section. `devm reconcile` prompts the user (or refuses with "stdin is not a terminal" when there is no terminal and no `--yes`); on approval it tears down the VM and cold-starts it again in the same call. The stop or teardown runs as `devm stop` or `devm teardown` does, keeping the project's routes; one that fails prints `recreate (<flavor>): ` and the daemon's error, one interrupted lists the steps that ran, and either way ``run `devm reconcile` again to finish`` follows.
 
@@ -152,38 +151,15 @@ The daemon runs the stop; the command shows its steps. If the project's start is
 
 Ctrl-C prints `stopping the stop of <project> after the step it is on (Ctrl-C again to stop waiting)`; the daemon finishes the step it is on (or stops waiting for a cancelled start, stopping nothing), and `devm stop` lists the steps that ran, prints ``run `devm stop` again to finish`` and exits 130. Every step is safe to run again. A second Ctrl-C prints ``stopped waiting; the host is still finishing stop of <project>; `devm status` shows its state`` and exits 130. The command's connection ending any other way does not stop it. A stop that fails prints the daemon's error and the same ``run `devm stop` again to finish``, and exits 1. A stop or teardown while another runs for the project is refused: `a stop is running for <project>; wait for it to finish, then retry`.
 
-Before the VM stops, each of the project's mutagen sessions is flushed and paused; the next `devm start` resumes them. devm finds a project's sessions by their `devm-project` label, never by session name.
-
 `on_stop: true` snapshots are taken first, from the running VM. On a VM that is already stopped they can't be, so `devm stop` refuses: `the sandbox is stopped, so the <entry> snapshot can't be taken; run `devm start` first, or pass --skip-snapshot`. `devm teardown` does the same for `on_teardown: true` snapshots, before it asks for confirmation. A VM that no longer exists has nothing to snapshot, so a stop or teardown of one goes ahead without snapshots, saying so; that is how a teardown that deleted the VM but could not remove its baseline finishes when run again.
 
 ---
 
 ## `devm teardown`
 
-Refuses first if an `on_teardown: true` snapshot can't be taken (see `devm stop`), then prompts for confirmation (skip with `--yes` / `-y`), then cancels a running start as `devm stop` does. With an `on_teardown: true` snapshot it instead refuses while a start runs, deleting nothing: `a start is running for <project>; wait for it to finish so teardown can take its snapshot, or pass --skip-snapshot`. A start that began during the prompt is cancelled first, and teardown then refuses with `the start of <project> was cancelled, so the on_teardown snapshot can't be taken; nothing was deleted. Run `devm start`, or pass --skip-snapshot`. Teardown also forgets the project's last start, so it leaves `devm status --all`. Before stopping, the daemon removes this project's routes; then it stops the VM, terminates its sessions, deletes the VM disk image, and removes the baseline, the last start, the folder's binding, the ssh keys and leftover files, in that order. A step that fails fails the teardown; Ctrl-C and a second Ctrl-C work as for `devm stop`; either way, running `devm teardown` again finishes it. All installed state is lost; the next `devm start` performs a full cold start from scratch.
-
-The project's mutagen sessions (those labelled `devm-project=<name>`) are terminated before the VM is deleted; volume data on the Mac stays.
+Refuses first if an `on_teardown: true` snapshot can't be taken (see `devm stop`), then prompts for confirmation (skip with `--yes` / `-y`), then cancels a running start as `devm stop` does. With an `on_teardown: true` snapshot it instead refuses while a start runs, deleting nothing: `a start is running for <project>; wait for it to finish so teardown can take its snapshot, or pass --skip-snapshot`. A start that began during the prompt is cancelled first, and teardown then refuses with `the start of <project> was cancelled, so the on_teardown snapshot can't be taken; nothing was deleted. Run `devm start`, or pass --skip-snapshot`. Teardown also forgets the project's last start, so it leaves `devm status --all`. Before stopping, the daemon removes this project's routes; then it stops the VM, deletes the VM disk image, and removes the baseline, the last start, the folder's binding, the ssh keys and leftover files, in that order. A step that fails fails the teardown; Ctrl-C and a second Ctrl-C work as for `devm stop`; either way, running `devm teardown` again finishes it. Everything on the VM disk is lost; the next `devm start` performs a full cold start from scratch. Repo and volume images are kept, and that start mounts them again; a repo that still has content is not cloned again. `devm purge` deletes the images once the project is gone, listing each one, with the space it uses, before it asks.
 
 Required after any **teardown-bucket** change (see Bucket semantics below).
-
----
-
-## Mutagen sessions the daemon cleans up
-
-The daemon's watchdog checks every project's mutagen sessions against `tart list` each pass, one project at a time, and leaves a project alone while a command holds it:
-
-- **VM gone** (deleted outside `devm teardown`): its sessions are terminated.
-- **VM stopped and nothing will start it again** (it stopped after a daemon restart, or the host rebooted): its unpaused sessions are paused, unflushed. A VM the daemon supervises is started again after a crash, a bare `tart stop` or an in-guest poweroff, so its sessions are left as they are.
-- **A volume or repo no longer in the applied config**: its session is terminated. A project whose applied config the daemon cannot read keeps such sessions, and the daemon logs why.
-
-## Sessions made before session labels
-
-A project that was running when devm was upgraded keeps the sessions an older devm made, which carry no `devm-project` label, until its next start. They still sync, but devm cannot tell them apart by label, so `devm status` shows them as `made by an older devm, without labels` and suggests `devm stop && devm start`. devm finds them by their guest instead:
-
-- `devm stop` flushes and pauses them, as it does the project's other sessions, and leaves a paused one as it is; none is terminated, so the next start can resume each with its sync history. A failed flush is logged, and the session is still paused.
-- `devm teardown` terminates them with the project's other sessions.
-- `devm start` (or a live reconcile of that entry) terminates each and creates it again with labels. It flushes each first, resuming a paused one whose volume or repo is still configured; a paused one whose entry was removed is terminated as it is. If a flush fails, the start stops and names the session.
-- The watchdog applies its VM-gone and VM-stopped rules to them too.
 
 ---
 
@@ -276,8 +252,8 @@ folder):
   approval. Until then, the other commands there refuse a new name
   ("this folder last held project A; devm.yaml now says B").
 - devm refuses to run from a folder inside its own data directory
-  (`~/Library/Application Support/devm/…`), where the VM's repos and
-  volumes are mirrored.
+  (`~/Library/Application Support/devm/…`), which holds devm's state
+  and the repo and volume images.
 
 To rename a project: with the old name still in devm.yaml, run
 `devm teardown`; change `project.name`; run `devm approve` (it shows
@@ -337,7 +313,8 @@ VM stop + cold start — no teardown, no data loss. `devm reconcile` surfaces th
 | Kind | Trigger |
 |---|---|
 | Memory / CPU change | `memory:`/`cpu:` differ. Applied via `tart set` on the stopped VM. |
-| Repo URL / Secret change | `repos.<name>.url` or `repos.<name>.secret` differs — iron-proxy clones the repo at VM boot using these values. |
+| Repo change | A `repos:` entry added, removed or changed (`url`, `secret`, `label`, `primary`, `size`) — each repo is a disk attached at boot, and iron-proxy clones it using `url` and `secret`. |
+| Volume change | A `volumes:` entry added, removed or changed (`path`, `size`) — each volume is a disk attached at boot. |
 
 ### `devm.sh` and `devm.me.sh` edits
 
@@ -349,8 +326,8 @@ deleted). Applying it copies the approved files into the running VM at
 `/opt/devm`, where the snapshot hooks read them; an approved deletion of
 `devm.me.sh` removes it there. It does not restart the VM and does not
 re-run `install()` or `startup()`. Services, cron jobs and
-`devm run` source the synced copies in `/home/devm`, so they see a new
-function body the next time they start.
+`devm run` source `/opt/devm/devm.sh` and `/opt/devm/devm.me.sh`, so
+they see a new function body the next time they start.
 
 `install()` and `startup()` run only at the lifecycle events that run
 them: after editing `install()`, only a `devm teardown` + `devm start`

@@ -6,7 +6,7 @@ The daemon's guest commands rely on both halves. With stdin, they pass
 command has stdin), `Tart.ExecStdin` and `Tart.ExecBinary` (internal/
 sandbox/tart/tart.go), the image builder's
 `tart exec -i sudo bash -s < provision-base.sh` (internal/image/
-builder.go tartExecStdin) and tart-mutagen-ssh's agent transport.
+builder.go tartExecStdin).
 Without stdin, the guest exec leaves `-i` out and counts on the command
 getting none, so it never waits on the daemon's stdin. If `-i` ever
 stops forwarding stdin, those break silently (bash starts with no

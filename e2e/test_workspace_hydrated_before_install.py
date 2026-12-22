@@ -1,6 +1,6 @@
 """Prove workspace is hydrated by the time install: runs.
 
-install: reads a file placed via mutagen; if the workspace weren't
+install: reads a file from the cloned repo; if the workspace weren't
 hydrated, install: would fail.
 """
 from __future__ import annotations

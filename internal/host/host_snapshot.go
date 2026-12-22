@@ -18,7 +18,7 @@ import (
 // for another capture or restore of the entry to finish.
 func (s *hostService) SnapshotCreate(ctx context.Context, req *hostv1.SnapshotCreateRequest) (*hostv1.SnapshotCreateResponse, error) {
 	project := req.GetProject()
-	if err := projectname.ValidID(project); err != nil {
+	if err := projectname.ValidProjectName(project); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	meta, err := s.snapshots.create(ctx, project, req.GetEntry(), wire.SnapshotSource(req.GetSource()), false)
@@ -32,7 +32,7 @@ func (s *hostService) SnapshotCreate(ctx context.Context, req *hostv1.SnapshotCr
 // while a start of the project runs.
 func (s *hostService) SnapshotRestore(ctx context.Context, req *hostv1.SnapshotRestoreRequest) (*hostv1.SnapshotRestoreResponse, error) {
 	project := req.GetProject()
-	if err := projectname.ValidID(project); err != nil {
+	if err := projectname.ValidProjectName(project); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if s.reg.startActive(project) {
@@ -48,7 +48,7 @@ func (s *hostService) SnapshotRestore(ctx context.Context, req *hostv1.SnapshotR
 // SnapshotList lists the project's archives.
 func (s *hostService) SnapshotList(_ context.Context, req *hostv1.SnapshotListRequest) (*hostv1.SnapshotListResponse, error) {
 	project := req.GetProject()
-	if err := projectname.ValidID(project); err != nil {
+	if err := projectname.ValidProjectName(project); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	// An empty entry to the shared call means every entry; one the
@@ -71,7 +71,7 @@ func (s *hostService) SnapshotList(_ context.Context, req *hostv1.SnapshotListRe
 // entry.
 func (s *hostService) SnapshotPrune(ctx context.Context, req *hostv1.SnapshotPruneRequest) (*hostv1.SnapshotPruneResponse, error) {
 	project := req.GetProject()
-	if err := projectname.ValidID(project); err != nil {
+	if err := projectname.ValidProjectName(project); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	removed, err := s.snapshots.prune(ctx, project, req.GetEntry(), int(req.GetKeep()))
@@ -84,7 +84,7 @@ func (s *hostService) SnapshotPrune(ctx context.Context, req *hostv1.SnapshotPru
 // SnapshotShow is the meta of one archive of the project's entry.
 func (s *hostService) SnapshotShow(_ context.Context, req *hostv1.SnapshotShowRequest) (*hostv1.SnapshotShowResponse, error) {
 	project := req.GetProject()
-	if err := projectname.ValidID(project); err != nil {
+	if err := projectname.ValidProjectName(project); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	meta, err := s.snapshots.show(project, req.GetEntry(), req.GetTs())
@@ -97,7 +97,7 @@ func (s *hostService) SnapshotShow(_ context.Context, req *hostv1.SnapshotShowRe
 // SnapshotClear removes every archive of the project's entry.
 func (s *hostService) SnapshotClear(ctx context.Context, req *hostv1.SnapshotClearRequest) (*hostv1.SnapshotClearResponse, error) {
 	project := req.GetProject()
-	if err := projectname.ValidID(project); err != nil {
+	if err := projectname.ValidProjectName(project); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	removed, err := s.snapshots.clear(ctx, project, req.GetEntry())

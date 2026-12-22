@@ -20,7 +20,7 @@ func (s *hostService) ResolveProject(_ context.Context, req *hostv1.ResolveProje
 	if err := checkMacCwd(req.GetMacCwd()); err != nil {
 		return nil, err
 	}
-	if err := projectname.ValidID(req.GetProject()); err != nil {
+	if err := projectname.ValidProjectName(req.GetProject()); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	name, err := folderProject(s.runner.ident, req.GetProject(), req.GetMacCwd(), DaemonFolderSkip)

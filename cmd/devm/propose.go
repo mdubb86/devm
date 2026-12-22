@@ -69,8 +69,8 @@ func runPropose(ctx context.Context, c *client.Client, reason string) int {
 	var refusal *client.HostRefusal
 	switch {
 	case errors.As(err, &refusal):
-		// The daemon's refusal can quote the config files the guest
-		// wrote, shown as in the approve diff.
+		// The daemon's refusal can quote the config files' text,
+		// shown as in the approve diff.
 		fmt.Fprintf(os.Stderr, "propose: %s\n", termsafe.ASCII(refusal.Text))
 		return 2
 	case err != nil:

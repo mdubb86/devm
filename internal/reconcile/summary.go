@@ -3,7 +3,6 @@ package reconcile
 import (
 	"fmt"
 	"strconv"
-	"strings"
 )
 
 // Name is the kind's name in `devm reconcile --json`, e.g. "port_add".
@@ -266,11 +265,6 @@ func formatChangeValue(v any) string {
 		s = strconv.FormatBool(*t)
 	case string:
 		s = t
-	case []string:
-		if t == nil {
-			return "(unset)"
-		}
-		s = strings.Join(t, ",")
 	default:
 		s = fmt.Sprintf("%v", t)
 	}

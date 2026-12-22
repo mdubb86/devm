@@ -18,6 +18,23 @@ func writeFile(t *testing.T, dir, name, content string) {
 	assert.NoError(t, err)
 }
 
+// A key removed from a repos: or volumes: entry is refused, through the
+// whole load, with what replaced it.
+func TestLoad_RemovedNestedKeySaysWhatReplacedIt(t *testing.T) {
+	for yaml, want := range map[string]string{
+		"repos:\n  app:\n    url: https://example.com/app.git\n    primary: true\n    ignore: [node_modules]\n": "`repos.<name>.ignore` was removed",
+		"repos:\n  app:\n    url: https://example.com/app.git\n    primary: true\n    volume: true\n":           "`repos.<name>.volume` was removed",
+		"volumes:\n  data:\n    path: /var/lib/data\n    label: data\n":                                         "`volumes.<name>.label` was removed",
+		"volumes:\n  data:\n    path: /var/lib/data\n    ignore: [tmp]\n":                                       "`volumes.<name>.ignore` was removed",
+	} {
+		dir := t.TempDir()
+		writeFile(t, dir, "devm.yaml", "project:\n  name: test\n"+yaml)
+		_, err := Load(dir)
+		require.Error(t, err, yaml)
+		assert.Contains(t, err.Error(), want, yaml)
+	}
+}
+
 func TestLoadBaseOnly(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, dir, "devm.yaml", `
@@ -49,7 +66,7 @@ services:
 // $WORKSPACE from its shell env, which is populated from /etc/environment
 // (see internal/render/etc_environment.go), which is emitted from
 // cfg.Env["WORKSPACE"]. Load must set that env value to a path the guest
-// can chdir into — under mutagen-volumes the guest workspace lives at
+// can chdir into — the guest workspace lives at
 // `/home/devm/<primary-label>`, NOT the Mac cwd (the Mac project
 // folder is not shared into the guest at its Mac path).
 //
@@ -565,7 +582,7 @@ func TestReadProjectName_RejectsUnsafeNames(t *testing.T) {
 	for _, tc := range []struct{ file, name, want string }{
 		{"devm.yaml", "../escape", "not allowed"},
 		{"devm.yaml", "a b", "whitespace"},
-		{"devm.yaml", "mutagen", "devm-internal storage dir"},
+		{"devm.yaml", "secrets", "devm-internal storage dir"},
 		{"devm.me.yaml", "../escape", "not allowed"},
 	} {
 		t.Run(tc.file+"/"+tc.name, func(t *testing.T) {
@@ -685,8 +702,7 @@ func TestReadFiles_AbsentOptionalFilesAreNil(t *testing.T) {
 }
 
 // A config file that is a live symlink is refused, never read through:
-// the guest can make one through the config sync and point it at any
-// file in the project folder.
+// it could point devm at any file the user can read.
 func TestReadOptional_RefusesAnythingButARegularFile(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, ".env"), []byte("API_KEY=secret\n"), 0o600))

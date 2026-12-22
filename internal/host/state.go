@@ -54,16 +54,6 @@ type StateSnapshot struct {
 	// daemon-only paths that need the folder with no request to hand
 	// (the cache rehydrate, the folder binding, a bundle refresh).
 	MacCwd string `json:"mac_cwd,omitempty"`
-
-	// ExpectedSessionLabels is the project's complete mutagen sync-
-	// session label set, as volumeSync or a live reconcile last set
-	// the sessions up, rehydrated into cache.ProjectRow on
-	// daemon-restart adopt. Without this an
-	// adopted-running project's missing-session detection is deferred
-	// until the next `devm start` — the monitor otherwise has no way to
-	// know which labels it should be seeing. Order matches BuildEntities
-	// (config-sync label first, then every !NoMirror entity).
-	ExpectedSessionLabels []string `json:"expected_session_labels,omitempty"`
 }
 
 // ReadStateSnapshot loads the persisted snapshot (the baseline) for a

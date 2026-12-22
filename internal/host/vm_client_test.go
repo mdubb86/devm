@@ -11,7 +11,6 @@ import (
 
 	"github.com/mdubb86/devm/internal/approve"
 	"github.com/mdubb86/devm/internal/identity"
-	"github.com/mdubb86/devm/internal/mutagen/syncname"
 	"github.com/mdubb86/devm/internal/sandbox/tart"
 	"github.com/mdubb86/devm/internal/supervisor"
 	"github.com/stretchr/testify/assert"
@@ -19,18 +18,8 @@ import (
 )
 
 // newVMTestOps returns project operations on sup and tr.
-//
-// mutagenStopPhaseFn is faked to a no-op for the test's lifetime: its
-// production default runs mutagen commands, which are unrelated to
-// what these tests exercise. Tests that specifically want to assert
-// the VM stop's mutagen wiring (e.g.
-// TestVMStop_CallsMutagenStopPhaseBeforeGracefulStop) set up their own
-// operations instead.
 func newVMTestOps(t *testing.T, sup *supervisor.Supervisor, tr *tart.Tart) *ProjectOps {
 	t.Helper()
-	origMutagenStopPhaseFn := mutagenStopPhaseFn
-	mutagenStopPhaseFn = func(context.Context, identity.Config, string, bool) error { return nil }
-	t.Cleanup(func() { mutagenStopPhaseFn = origMutagenStopPhaseFn })
 	return NewProjectOps(identity.Prod, sup, tr, 0, NewProjectLocks(), nil, nil, NewStateCache(), nil)
 }
 
@@ -142,80 +131,8 @@ func TestEndProvisioning_NoSoftnetStateRequired(t *testing.T) {
 	assert.Equal(t, ModeRestricted, policyAuthority.modeFor(name))
 }
 
-// TestVolumeSync_NoEntities_Succeeds verifies volumeSync succeeds for a
-// project config with no repos or volumes —
-// SetupVolumesPhase's entity loop no-ops, but SetupConfigSync still
-// runs unconditionally (every project gets a config-sync session
-// regardless of entities), so mutagenEnsureFn must resolve to a binary
-// that answers `sync list`/`sync create` rather than a nonexistent path.
-func TestVolumeSync_NoEntities_Succeeds(t *testing.T) {
-	t.Setenv("HOME", t.TempDir()) // SetupConfigSync now writes under cfg.RuntimeDir() unconditionally
-
-	origEnsure := mutagenEnsureFn
-	bin := useFakeExec(t, fakeExecSpec{Stdout: map[string]string{
-		"sync list":   "[]\n",
-		"sync create": "Created session sess-fake\n",
-	}})
-	mutagenEnsureFn = func(string) (string, error) { return bin, nil }
-	t.Cleanup(func() { mutagenEnsureFn = origEnsure })
-
-	projDir, applied := approvedProject(t, "proj-volume-sync", "project:\n  name: proj-volume-sync\n")
-	require.NoError(t, WriteApplyingConfig(identity.Prod, "proj-volume-sync", applied))
-	labels, err := newTestOps(t).volumeSync(t.Context(), "proj-volume-sync", projDir)
-	require.NoError(t, err)
-	assert.Equal(t, []string{syncname.ConfigSyncLabel}, labels)
-}
-
-// TestVolumeSync_ExpectedLabels_SeedsCacheAndOnlyAnExistingBaseline
-// pins where volumeSync records the sessions it set up: the cache
-// always, and the baseline only when one exists. A project with no
-// baseline never finished a start, so volume sync must not create one;
-// the start records the labels it returns in the baseline it promotes.
-func TestVolumeSync_ExpectedLabels_SeedsCacheAndOnlyAnExistingBaseline(t *testing.T) {
-	for name, hasBaseline := range map[string]bool{"no baseline": false, "a baseline": true} {
-		t.Run(name, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
-
-			origEnsure := mutagenEnsureFn
-			bin := useFakeExec(t, fakeExecSpec{Stdout: map[string]string{
-				"sync list":   "[]\n",
-				"sync create": "Created session sess-fake\n",
-			}})
-			mutagenEnsureFn = func(string) (string, error) { return bin, nil }
-			t.Cleanup(func() { mutagenEnsureFn = origEnsure })
-
-			ops := newTestOps(t)
-			cache := ops.cache
-
-			const projectName = "proj-labels"
-			projDir, applied := approvedProject(t, projectName, "project:\n  name: proj-labels\n")
-			require.NoError(t, WriteApplyingConfig(identity.Prod, projectName, applied))
-			if hasBaseline {
-				require.NoError(t, WriteStateSnapshot(identity.Prod, projectName, StateSnapshot{Cfg: applied, MacCwd: projDir}))
-			}
-			cache.AddProject(projectName)
-
-			labels, err := ops.volumeSync(t.Context(), projectName, projDir)
-			require.NoError(t, err)
-			assert.Equal(t, []string{syncname.ConfigSyncLabel}, labels)
-			assert.Equal(t, []string{syncname.ConfigSyncLabel}, cache.MutagenExpectedLabels(projectName))
-
-			snap, err := ReadStateSnapshot(identity.Prod, projectName)
-			require.NoError(t, err)
-			if !hasBaseline {
-				assert.Nil(t, snap, "volume sync must not create a baseline")
-				return
-			}
-			require.NotNil(t, snap)
-			assert.Equal(t, []string{syncname.ConfigSyncLabel}, snap.ExpectedSessionLabels)
-			assert.Equal(t, projDir, snap.MacCwd, "the rest of the baseline is kept")
-		})
-	}
-}
-
 // TestRepoClone_NoEntities_Succeeds verifies repoClone succeeds for a
-// project config with no repos — SetupReposPhase's entity loop no-ops,
-// so it never needs to reach a live guest.
+// project config with no repos without reaching a guest.
 func TestRepoClone_NoEntities_Succeeds(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	projDir, applied := approvedProject(t, "proj-repo-clone", "project:\n  name: proj-repo-clone\n")
@@ -226,24 +143,22 @@ func TestRepoClone_NoEntities_Succeeds(t *testing.T) {
 // provisioningSteps are the provisioning steps that read the config
 // the start recorded, each called as the runner calls it.
 var provisioningSteps = map[string]func(ops *ProjectOps, ctx context.Context, name, macCwd string) error{
-	"volume sync": func(ops *ProjectOps, ctx context.Context, name, macCwd string) error {
-		_, err := ops.volumeSync(ctx, name, macCwd)
-		return err
+	"volumes": func(ops *ProjectOps, ctx context.Context, name, macCwd string) error {
+		return ops.mountVolumes(ctx, name, macCwd)
 	},
 	"repo clone": func(ops *ProjectOps, ctx context.Context, name, macCwd string) error {
 		return ops.repoClone(ctx, name, macCwd)
 	},
 }
 
-// TestProvisioning_FollowsTheStartNotTheWorkingCopy pins that volume
-// sync and repo clone provision the config the start recorded: a
+// TestProvisioning_FollowsTheStartNotTheWorkingCopy pins that the
+// volumes and repo clone stages provision the config the start recorded: a
 // devm.yaml edited, or a newer approval, after the start began neither
 // fails the start nor skews it.
 func TestProvisioning_FollowsTheStartNotTheWorkingCopy(t *testing.T) {
 	for step, run := range provisioningSteps {
 		t.Run(step, func(t *testing.T) {
 			t.Setenv("HOME", t.TempDir())
-			useNoopMutagen(t)
 			projDir, cfg := approvedProject(t, "proj-mid", "project:\n  name: proj-mid\n")
 			require.NoError(t, WriteApplyingConfig(identity.Prod, "proj-mid", cfg))
 			url := "https://example.com/new.git"
@@ -270,17 +185,4 @@ func TestProvisioning_RefusesWithoutAStartInProgress(t *testing.T) {
 			assert.Contains(t, err.Error(), "no start in progress")
 		})
 	}
-}
-
-// useNoopMutagen points the daemon's mutagen at a fake that answers
-// the config-sync calls every volume-sync makes.
-func useNoopMutagen(t *testing.T) {
-	t.Helper()
-	orig := mutagenEnsureFn
-	bin := useFakeExec(t, fakeExecSpec{Stdout: map[string]string{
-		"sync list":   "[]\n",
-		"sync create": "Created session sess-fake\n",
-	}})
-	mutagenEnsureFn = func(string) (string, error) { return bin, nil }
-	t.Cleanup(func() { mutagenEnsureFn = orig })
 }

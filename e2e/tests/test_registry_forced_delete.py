@@ -1,6 +1,6 @@
 """Offline test: registry.remove's forced delete of a VM a test left
-behind fails the test when the VM's mutagen sessions could not be
-terminated, after the VM is deleted."""
+behind records the leak and fails when the VM survives its delete or a
+check cannot run."""
 from __future__ import annotations
 
 import os
@@ -34,24 +34,6 @@ def stubs(tmp_path_factory) -> Path:
     return warm_stub_dir(tmp_path_factory.mktemp("stubs"), {"tart": _TART})
 
 
-def test_forced_delete_raises_when_sessions_survive(tmp_path, monkeypatch, stubs):
-    log = tmp_path / "tart.log"
-    monkeypatch.setenv("PATH", f"{stubs}:{os.environ['PATH']}")
-    monkeypatch.setenv("TART_LOG", str(log))
-    monkeypatch.setenv("TART_STATE", str(tmp_path))
-    # An e2e slot with no mutagen in it: listing the sessions fails, the
-    # way any terminate failure reports.
-    for var, value in sandbox_home_env(tmp_path).items():
-        monkeypatch.setenv(var, value)
-    monkeypatch.delenv("E2E_REGISTRY", raising=False)
-
-    survived = "mutagen sessions could not be terminated"
-    with pytest.raises(RuntimeError, match=survived) as e:
-        registry.remove("sandbox", "e2e-left-ab12")
-    assert "mutagen sync list failed" in str(e.value)
-    assert "tart delete e2e-left-ab12" in log.read_text().splitlines()
-
-
 @pytest.fixture
 def tart_env(tmp_path, monkeypatch, stubs):
     monkeypatch.setenv("PATH", f"{stubs}:{os.environ['PATH']}")
@@ -81,9 +63,9 @@ def test_a_leaked_vm_is_recorded_as_a_leak(tart_env, monkeypatch):
     reg = tart_env / "registry"
     reg.write_text("sandbox\te2e-left-ab12\n")
     monkeypatch.setenv("E2E_REGISTRY", str(reg))
-    with pytest.raises(registry.RegistryCheckError):  # no mutagen in the sandbox slot
-        registry.remove("sandbox", "e2e-left-ab12")
-    assert "leak\tvm\te2e-left-ab12" in reg.read_text().splitlines()
+    registry.remove("sandbox", "e2e-left-ab12")
+    assert reg.read_text().splitlines() == ["leak\tvm\te2e-left-ab12"]
+    assert "tart delete e2e-left-ab12" in (tart_env / "tart.log").read_text().splitlines()
 
 
 def test_a_leaked_workspace_is_recorded_and_removed(tart_env, monkeypatch):

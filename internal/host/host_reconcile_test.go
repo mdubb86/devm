@@ -25,6 +25,7 @@ import (
 	"github.com/mdubb86/devm/internal/sandbox/tart"
 	"github.com/mdubb86/devm/internal/secret"
 	"github.com/mdubb86/devm/internal/sshkeys"
+	"github.com/mdubb86/devm/internal/volimage"
 )
 
 // fakeIronProxy records the iron-proxy respawns a reconcile asks for.
@@ -207,6 +208,31 @@ func TestReconcileProject_RecreateReasonAndSessions(t *testing.T) {
 			assert.True(t, proto.Equal(&hostv1.GuestSession{Pid: 42, Comm: "bash", Tty: "pts/0", User: "devm"}, resp.GetSessions()[0]))
 			assert.Len(t, resp.GetSessions(), 2)
 			assert.False(t, apply.called, "nothing applies live")
+		})
+	}
+}
+
+// A size lowered below its image's is refused by the reconcile itself,
+// running VM or stopped, before it offers the restart whose start would
+// refuse it with the VM already down; nothing is applied.
+func TestReconcileProject_RefusesALoweredSize(t *testing.T) {
+	for name, running := range map[string]bool{"running": true, "stopped": false} {
+		t.Run(name, func(t *testing.T) {
+			hostReconcileHome(t)
+			imgs := newFakeVolumeImages()
+			imgs.images["data"] = volimage.Image{Name: "data", Path: "/imgs/data.img", UUID: "uuid-data", CapBytes: 6 * gib}
+			useFakeVolumeImages(t, imgs)
+			projDir := baselineAndApproval(t,
+				"project:\n  name: p\nvolumes:\n  data: {path: /var/lib/data, size: 6G}\n",
+				"project:\n  name: p\nenv:\n  FOO: x\nvolumes:\n  data: {path: /var/lib/data, size: 3G}\n")
+			rc, apply, ip, _ := hostReconciler(t, running)
+
+			_, err := reconcileHost(t, rc).ReconcileProject(t.Context(), reconcileReq(projDir))
+
+			requireStatus(t, err, codes.InvalidArgument, "volume data: size 3G is below the image's 6G; volumes can't shrink")
+			assert.False(t, apply.called, "nothing applies live")
+			assert.Empty(t, ip.reqs)
+			assert.Empty(t, imgs.ensured, "no image is made or grown")
 		})
 	}
 }
@@ -464,15 +490,15 @@ func TestReconcileProject_ApproveRequiredIsVerbatim(t *testing.T) {
 	requireStatus(t, err, codes.FailedPrecondition, approveRefusalMessage)
 }
 
-// A request without a folder, or with a name a session selector cannot
-// carry, is refused before anything runs.
+// A request without a folder, or with a name that would escape the
+// project's paths, is refused before anything runs.
 func TestReconcileProject_RejectsABadRequest(t *testing.T) {
 	hostReconcileHome(t)
 	rc, _, _, _ := hostReconciler(t, true)
 	hc := reconcileHost(t, rc)
 	for name, req := range map[string]*hostv1.ReconcileProjectRequest{
-		"no folder":      {Project: "p", ProjectIp: reconcileTestIP},
-		"selector chars": {Project: "p,devm-entity=app", MacCwd: t.TempDir(), ProjectIp: reconcileTestIP},
+		"no folder":         {Project: "p", ProjectIp: reconcileTestIP},
+		"escapes its paths": {Project: "../p", MacCwd: t.TempDir(), ProjectIp: reconcileTestIP},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := hc.ReconcileProject(t.Context(), req)

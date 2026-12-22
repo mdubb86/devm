@@ -39,7 +39,7 @@ func TestSource_RecordShape(t *testing.T) {
 	Install(&buf, "daemon")
 
 	Source("vm", "web").Info("booted")
-	Source("mutagen", "").Info("synced")
+	Source("helper", "").Info("synced")
 	Infof(context.Background(), "x: still the daemon")
 
 	recs := records(t, &buf)
@@ -49,7 +49,7 @@ func TestSource_RecordShape(t *testing.T) {
 	assert.Equal(t, "INFO", recs[0].Level)
 	assert.Equal(t, "booted", recs[0].Msg)
 	assert.Empty(t, recs[0].Attrs)
-	assert.Equal(t, "mutagen", recs[1].Source)
+	assert.Equal(t, "helper", recs[1].Source)
 	assert.Empty(t, recs[1].Project)
 	assert.NotContains(t, string(recs[1].Raw), `"project"`)
 	assert.Equal(t, "daemon", recs[2].Source)
@@ -62,7 +62,7 @@ func TestSource_BoundProjectWinsOverContext(t *testing.T) {
 
 	ctx := WithProject(context.Background(), "api")
 	Source("vm", "web").InfoContext(ctx, "bound wins")
-	Source("mutagen", "").InfoContext(ctx, "context fills in")
+	Source("helper", "").InfoContext(ctx, "context fills in")
 
 	recs := records(t, &buf)
 	require.Len(t, recs, 2)
@@ -80,7 +80,7 @@ func TestSource_ProjectInsideGroupIsNotBound(t *testing.T) {
 	Install(&buf, "daemon")
 
 	ctx := WithProject(context.Background(), "api")
-	Source("mutagen", "").WithGroup("g").With("project", "x").InfoContext(ctx, "grouped", "k", "v")
+	Source("helper", "").WithGroup("g").With("project", "x").InfoContext(ctx, "grouped", "k", "v")
 
 	recs := records(t, &buf)
 	require.Len(t, recs, 1)
@@ -221,7 +221,7 @@ func TestLineWriter_SplitKeepsCharactersWhole(t *testing.T) {
 	restoreLogging(t)
 	var buf bytes.Buffer
 	Install(&buf, "daemon")
-	w := LineWriter("mutagen", "")
+	w := LineWriter("helper", "")
 
 	// "é" is two bytes; the 1 MiB boundary falls between them.
 	line := strings.Repeat("a", logstore.MaxLinePiece-1) + "é" + "tail"

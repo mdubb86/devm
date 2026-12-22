@@ -245,10 +245,6 @@ func TestVMStart_BindsSSHJumpOnColdStart(t *testing.T) {
 	const project = "proj-vmstart-ssh"
 
 	// Mocks — same shape as TestVMStart_RegistersReservedHealthRoute.
-	origMutagenStopPhaseFn := mutagenStopPhaseFn
-	mutagenStopPhaseFn = func(context.Context, identity.Config, string, bool) error { return nil }
-	t.Cleanup(func() { mutagenStopPhaseFn = origMutagenStopPhaseFn })
-
 	origSpawn := ironProxySpawn
 	ironProxySpawn = fakeIronProxySpawn(t)
 	t.Cleanup(func() { ironProxySpawn = origSpawn })

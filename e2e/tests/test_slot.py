@@ -156,7 +156,6 @@ def test_a_run_that_goes_wrong_raises(monkeypatch, returncode, stdout, match):
     ("myproj-proxy", None),
     ("-proxy", None),
     ("daemon", None),
-    ("mutagen", None),
 ])
 def test_log_store_names_map_to_projects_exactly(name, project):
     assert slot.log_store_project(name) == project

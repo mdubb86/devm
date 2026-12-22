@@ -243,9 +243,9 @@ func TestHostServiceSecondStartFailedPrecondition(t *testing.T) {
 	<-f.returned // the start's call
 }
 
-// A project name a mutagen session selector cannot carry is refused
-// where the start enters, before anything is recorded or run.
-func TestHostServiceRefusesANameASelectorCannotCarry(t *testing.T) {
+// A project name CheckName refuses is refused where the start enters,
+// before anything is recorded or run.
+func TestHostServiceRefusesAnInvalidName(t *testing.T) {
 	f := newHostServiceFixture(t)
 	req := proto.Clone(f.req).(*hostv1.StartProjectRequest)
 	req.Project = "proj,devm-entity=app"

@@ -124,6 +124,7 @@ func TestServerRoutes_AreTheOneList(t *testing.T) {
 		"/project/validate",
 		"/project/vm-status",
 		"/project/volumes",
+		"/project/volumes/rm",
 		"/purge",
 		"/purge/plan",
 		"/recipes/asset/get",

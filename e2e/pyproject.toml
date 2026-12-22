@@ -22,7 +22,7 @@ testpaths = ["."]
 python_files = "test_*.py"
 markers = [
     "devm: drives `devm` as the system under test (test_NN_*.py)",
-    "contract: upstream behaviour devm relies on: tart, iron-proxy, mutagen, macOS, OpenSSH, the Debian image",
+    "contract: upstream behaviour devm relies on: tart, iron-proxy, macOS, OpenSSH, the Debian image",
     "contract_system: contract pin that changes macOS system state — keychain, /etc/resolver, launchd, socket ownership — and needs sudo. Run via `just e2e-contract-system`; `just e2e-contract` leaves these out. run.sh sweeps their leftovers (e2e/scripts/sweep.sh: purge_contract_system_leftovers) before and after every run.",
     "recipe: exercises one of devm's recipes end-to-end (installs the tool, runs a real workload, asserts the recipe's promised behavior). Slow — each recipe install is 5+ min. Requires network access. Kept separate from the devm marker so `just e2e` stays fast and hermetic. Run via `just e2e-recipe`.",
     "install: exercises devm's own install lifecycle — `devm install`, `devm uninstall`, `devm service restart`, and iron-proxy adoption across daemon restart. Mutates global system state (LaunchDaemon plist, /etc/resolver/e2e.test, system CA, tart devm-e2e-base image). Fires macOS Touch ID prompts for sudo. Semantic pair of the `devm` marker: `install` = installing devm itself; `devm` = using it. Run via `just e2e-install`; auto-applied by conftest to tests that invoke `devm install|uninstall` or `service restart`.",

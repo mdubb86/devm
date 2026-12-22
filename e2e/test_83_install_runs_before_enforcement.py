@@ -1,8 +1,8 @@
 """83: devm.sh's install() runs UNDER PASSTHROUGH MODE.
 
 install() runs with the egress authority in passthrough mode (iron-proxy
-in the path but not enforcing the allowlist), after the mutagen sync has
-hydrated the workspace it operates on.
+in the path but not enforcing the allowlist), after the repo has been
+cloned into the workspace it operates on.
 
 Iron-proxy gates the workload (agents, services), not the developer's
 provisioning. This test pins that:

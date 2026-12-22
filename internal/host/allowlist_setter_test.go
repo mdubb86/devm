@@ -70,7 +70,7 @@ func TestApplyLive_NetworkChangeKeepsTheRepoHosts(t *testing.T) {
 	require.NoError(t, WriteStateSnapshot(identity.Prod, "proj", StateSnapshot{Cfg: cfg}))
 
 	err := reconcile.ApplyLive(context.Background(), nil, "proj", []reconcile.Change{{Kind: reconcile.KindNetworkAdd, Key: "api.example.com", New: "api.example.com"}},
-		cfg, nil, t.TempDir(), t.TempDir(), nil, nil, nil, nil, nil, identity.Prod, inProcessAllowlistSetter{}, nil)
+		cfg, nil, t.TempDir(), t.TempDir(), nil, nil, nil, nil, identity.Prod, inProcessAllowlistSetter{}, nil)
 	require.NoError(t, err)
 
 	got := policyAuthority.allowlistFor("proj")

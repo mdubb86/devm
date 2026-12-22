@@ -23,7 +23,7 @@ func TestBuild_ContainsExpectedFilesWithModes(t *testing.T) {
 			"FOO": {Literal: "bar"},
 		},
 	}
-	body, err := Build(BuildInput{MutagenVersion: "0.18.1", Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
+	body, err := Build(BuildInput{Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
 	require.NoError(t, err)
 
 	entries := readTar(t, body)
@@ -48,7 +48,7 @@ func TestBuild_ContainsExpectedFilesWithModes(t *testing.T) {
 // asset flow, not the daemon-side bundle.
 func TestBuild_DoesNotIncludeGuestMd(t *testing.T) {
 	cfg := schema.Config{Project: schema.Project{Name: "p"}}
-	body, err := Build(BuildInput{MutagenVersion: "0.18.1", Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
+	body, err := Build(BuildInput{Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
 	require.NoError(t, err)
 
 	entries := readTar(t, body)
@@ -65,7 +65,7 @@ func TestBuild_DoesNotIncludeGuestMd(t *testing.T) {
 // against .test hostnames and every iron-proxy-MITM'd HTTPS site.
 func TestBuild_InstallScriptSeedsNSSTrust(t *testing.T) {
 	cfg := schema.Config{Project: schema.Project{Name: "p"}}
-	body, err := Build(BuildInput{MutagenVersion: "0.18.1", Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
+	body, err := Build(BuildInput{Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
 	require.NoError(t, err)
 
 	entries := readTar(t, body)
@@ -99,7 +99,7 @@ func TestBuild_InstallScriptSeedsNSSTrust(t *testing.T) {
 // SEC_ERROR_UNKNOWN_ISSUER.
 func TestBuild_InstallScriptDropsFirefoxPoliciesJSON(t *testing.T) {
 	cfg := schema.Config{Project: schema.Project{Name: "p"}}
-	body, err := Build(BuildInput{MutagenVersion: "0.18.1", Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
+	body, err := Build(BuildInput{Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
 	require.NoError(t, err)
 
 	entries := readTar(t, body)
@@ -122,7 +122,7 @@ func TestBuild_EnvReflectsConfig(t *testing.T) {
 			"MYVAR": {Literal: "myval"},
 		},
 	}
-	body, err := Build(BuildInput{MutagenVersion: "0.18.1", Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
+	body, err := Build(BuildInput{Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
 	require.NoError(t, err)
 
 	entries := readTar(t, body)
@@ -136,9 +136,9 @@ func TestBuild_Deterministic(t *testing.T) {
 	// required so future callers can gate re-pipe on content hash
 	// without spurious drift.
 	cfg := schema.Config{Project: schema.Project{Name: "p"}}
-	a, err := Build(BuildInput{MutagenVersion: "0.18.1", Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
+	a, err := Build(BuildInput{Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
 	require.NoError(t, err)
-	b, err := Build(BuildInput{MutagenVersion: "0.18.1", Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
+	b, err := Build(BuildInput{Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
 	require.NoError(t, err)
 	assert.Equal(t, a, b)
 }
@@ -170,7 +170,7 @@ func TestBuild_TemplatePathsAreFlatBaseNames(t *testing.T) {
 	}
 	templates, err := render.RenderTemplatesByBasename(cfg, repoRoot, rtDir, "p")
 	require.NoError(t, err)
-	body, err := Build(BuildInput{MutagenVersion: "0.18.1", Cfg: cfg, Templates: templates, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
+	body, err := Build(BuildInput{Cfg: cfg, Templates: templates, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
 	require.NoError(t, err)
 
 	entries := readTar(t, body)
@@ -197,7 +197,7 @@ type tarEntry struct {
 func TestBuild_TakesBuildInput_Compat(t *testing.T) {
 	// Same inputs as the old (cfg, repoRoot) form should yield the same tar.
 	cfg := schema.Config{Project: schema.Project{Name: "p"}}
-	in := BuildInput{MutagenVersion: "0.18.1", Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")}
+	in := BuildInput{Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")}
 	got, err := Build(in)
 	require.NoError(t, err)
 	require.NotEmpty(t, got)
@@ -226,10 +226,9 @@ func tarEntryNames(t *testing.T, blob []byte) []string {
 
 func TestBuild_TarContainsCA(t *testing.T) {
 	in := BuildInput{
-		Cfg:            schema.Config{Project: schema.Project{Name: "p"}},
-		MutagenVersion: "0.18.1",
-		CARootPEM:      []byte("-----BEGIN CERTIFICATE-----\nDUMMYDATA\n-----END CERTIFICATE-----\n"),
-		SizingConf:     []byte("swap=50%\nbuild_cache=15%\n"),
+		Cfg:        schema.Config{Project: schema.Project{Name: "p"}},
+		CARootPEM:  []byte("-----BEGIN CERTIFICATE-----\nDUMMYDATA\n-----END CERTIFICATE-----\n"),
+		SizingConf: []byte("swap=50%\nbuild_cache=15%\n"),
 	}
 	blob, err := Build(in)
 	require.NoError(t, err)
@@ -265,7 +264,7 @@ func TestBuild_TarHasNoCaddy(t *testing.T) {
 	cfg := schema.Config{Services: schema.OrderedMapOf(map[string]schema.Service{
 		"api": {Hostname: "api.test", Port: 3000},
 	})}
-	b, err := Build(BuildInput{MutagenVersion: "0.18.1", Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
+	b, err := Build(BuildInput{Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
@@ -278,9 +277,8 @@ func TestBuild_TarHasNoCaddy(t *testing.T) {
 
 func TestBuild_TarContainsDnsmasqDropIn(t *testing.T) {
 	blob, err := Build(BuildInput{
-		Cfg:            schema.Config{Project: schema.Project{Name: "p"}},
-		MutagenVersion: "0.18.1",
-		SizingConf:     []byte("swap=50%\nbuild_cache=15%\n"),
+		Cfg:        schema.Config{Project: schema.Project{Name: "p"}},
+		SizingConf: []byte("swap=50%\nbuild_cache=15%\n"),
 	})
 	require.NoError(t, err)
 	body := readTarEntry(t, blob, "dnsmasq/devm-test.conf")
@@ -294,9 +292,8 @@ func TestBuild_TarContainsDnsmasqDropIn(t *testing.T) {
 // sets Devm, but the unit itself doesn't depend on that field).
 func TestBuild_TarContainsDevmServeUnit(t *testing.T) {
 	blob, err := Build(BuildInput{
-		Cfg:            schema.Config{Project: schema.Project{Name: "p"}},
-		MutagenVersion: "0.18.1",
-		SizingConf:     []byte("swap=50%\nbuild_cache=15%\n"),
+		Cfg:        schema.Config{Project: schema.Project{Name: "p"}},
+		SizingConf: []byte("swap=50%\nbuild_cache=15%\n"),
 	})
 	require.NoError(t, err)
 	unit := readTarEntry(t, blob, "systemd/devm-serve.service")
@@ -308,10 +305,9 @@ func TestBuild_TarContainsDevmServeUnit(t *testing.T) {
 // BuildInput.TLD to the devm-serve unit renderer.
 func TestBuild_PropagatesTLDIntoDevmServeUnit(t *testing.T) {
 	blob, err := Build(BuildInput{
-		Cfg:            schema.Config{Project: schema.Project{Name: "p"}},
-		MutagenVersion: "0.18.1",
-		TLD:            "e2e.test",
-		SizingConf:     []byte("swap=50%\nbuild_cache=15%\n"),
+		Cfg:        schema.Config{Project: schema.Project{Name: "p"}},
+		TLD:        "e2e.test",
+		SizingConf: []byte("swap=50%\nbuild_cache=15%\n"),
 	})
 	require.NoError(t, err)
 	unit := readTarEntry(t, blob, "systemd/devm-serve.service")
@@ -326,7 +322,7 @@ func TestBuild_TarContainsServiceUnits(t *testing.T) {
 			"routing": {Hostname: "r.local", Port: 81}, // no Exec/Systemd — skipped
 		}),
 	}
-	blob, err := Build(BuildInput{MutagenVersion: "0.18.1", Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
+	blob, err := Build(BuildInput{Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
 	require.NoError(t, err)
 	names := tarEntryNames(t, blob)
 	assert.Contains(t, names, "systemd/web.service")
@@ -340,7 +336,7 @@ func TestBuild_TarContainsServiceWrapper_ForExecFunc(t *testing.T) {
 			"worker": {ExecFunc: "run-worker"},
 		}),
 	}
-	blob, err := Build(BuildInput{MutagenVersion: "0.18.1", Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
+	blob, err := Build(BuildInput{Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
 	require.NoError(t, err)
 
 	unit := readTarEntry(t, blob, "systemd/worker.service")
@@ -351,7 +347,7 @@ func TestBuild_TarContainsServiceWrapper_ForExecFunc(t *testing.T) {
 	require.True(t, ok, "bundle missing service-wrappers/worker.sh")
 	assert.Equal(t, int64(0o755), wrapper.mode&0o777)
 	assert.Contains(t, string(wrapper.body), "run-worker")
-	assert.Contains(t, string(wrapper.body), `source "/home/devm/devm.sh"`)
+	assert.Contains(t, string(wrapper.body), `source "/opt/devm/devm.sh"`)
 }
 
 func TestBuild_NoServiceWrapper_ForExecArgv(t *testing.T) {
@@ -361,7 +357,7 @@ func TestBuild_NoServiceWrapper_ForExecArgv(t *testing.T) {
 			"web": {ExecArgv: []string{"/bin/true"}},
 		}),
 	}
-	blob, err := Build(BuildInput{MutagenVersion: "0.18.1", Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
+	blob, err := Build(BuildInput{Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
 	require.NoError(t, err)
 	names := tarEntryNames(t, blob)
 	for _, name := range names {
@@ -399,7 +395,7 @@ func TestBuild_ServiceUnit_InheritsCfgEnv(t *testing.T) {
 			},
 		}),
 	}
-	blob, err := Build(BuildInput{MutagenVersion: "0.18.1", Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
+	blob, err := Build(BuildInput{Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
 	require.NoError(t, err)
 	unit := readTarEntry(t, blob, "systemd/web.service")
 	// Rendered unit should carry an Environment= line for GITHUB_TOKEN.
@@ -422,7 +418,7 @@ func TestBuild_ServiceUnit_PerServiceEnvOverridesCfg(t *testing.T) {
 			},
 		}),
 	}
-	blob, err := Build(BuildInput{MutagenVersion: "0.18.1", Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
+	blob, err := Build(BuildInput{Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
 	require.NoError(t, err)
 	unit := readTarEntry(t, blob, "systemd/web.service")
 	assert.Contains(t, string(unit), "svc-value")
@@ -433,7 +429,6 @@ func TestBuild_ServiceUnit_PerServiceEnvOverridesCfg(t *testing.T) {
 func TestBuild_TarContainsDockerShims_WhenDockerTrue(t *testing.T) {
 	blob, err := Build(BuildInput{
 		Cfg:            schema.Config{Project: schema.Project{Name: "p"}, Docker: &schema.DockerConfig{Enabled: true}},
-		MutagenVersion: "0.18.1",
 		DockerRuncShim: []byte("runc-shim-elf"),
 		DockerCLIShim:  []byte("docker-shim-elf"),
 		SizingConf:     []byte("swap=50%\nbuild_cache=15%\n"),
@@ -448,7 +443,6 @@ func TestBuild_TarContainsDockerShims_WhenDockerTrue(t *testing.T) {
 func TestBuild_TarOmitsDockerShims_WhenDockerFalse(t *testing.T) {
 	blob, err := Build(BuildInput{
 		Cfg:            schema.Config{Project: schema.Project{Name: "p"}},
-		MutagenVersion: "0.18.1",
 		DockerRuncShim: []byte("runc-shim-elf"),
 		DockerCLIShim:  []byte("docker-shim-elf"),
 		SizingConf:     []byte("swap=50%\nbuild_cache=15%\n"),
@@ -461,10 +455,9 @@ func TestBuild_TarOmitsDockerShims_WhenDockerFalse(t *testing.T) {
 
 func TestBuild_IncludesDevmWhenPresent(t *testing.T) {
 	blob, err := Build(BuildInput{
-		Cfg:            schema.Config{Project: schema.Project{Name: "p"}},
-		MutagenVersion: "0.18.1",
-		GuestDevm:      []byte("devm-elf-bytes"),
-		SizingConf:     []byte("swap=50%\nbuild_cache=15%\n"),
+		Cfg:        schema.Config{Project: schema.Project{Name: "p"}},
+		GuestDevm:  []byte("devm-elf-bytes"),
+		SizingConf: []byte("swap=50%\nbuild_cache=15%\n"),
 	})
 	require.NoError(t, err)
 	names := tarEntryNames(t, blob)
@@ -474,9 +467,8 @@ func TestBuild_IncludesDevmWhenPresent(t *testing.T) {
 
 func TestBuild_OmitsDevmWhenAbsent(t *testing.T) {
 	blob, err := Build(BuildInput{
-		Cfg:            schema.Config{Project: schema.Project{Name: "p"}},
-		MutagenVersion: "0.18.1",
-		SizingConf:     []byte("swap=50%\nbuild_cache=15%\n"),
+		Cfg:        schema.Config{Project: schema.Project{Name: "p"}},
+		SizingConf: []byte("swap=50%\nbuild_cache=15%\n"),
 	})
 	require.NoError(t, err)
 	names := tarEntryNames(t, blob)
@@ -490,7 +482,7 @@ func TestBuild_ServiceUnitJoinsDevmTarget(t *testing.T) {
 			"web": {ExecArgv: []string{"/bin/true"}},
 		}),
 	}
-	blob, err := Build(BuildInput{MutagenVersion: "0.18.1", Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
+	blob, err := Build(BuildInput{Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
 	require.NoError(t, err)
 
 	names := tarEntryNames(t, blob)
@@ -510,8 +502,7 @@ func TestBuild_IncludesEtcProfileDevm(t *testing.T) {
 		Cfg: schema.Config{
 			Project: schema.Project{Name: "p"},
 		},
-		MutagenVersion: "0.18.1",
-		SizingConf:     []byte("swap=50%\nbuild_cache=15%\n"),
+		SizingConf: []byte("swap=50%\nbuild_cache=15%\n"),
 	})
 	require.NoError(t, err)
 	entries := readTar(t, body)
@@ -541,9 +532,8 @@ func TestBuild_IncludesEtcProfileDevm(t *testing.T) {
 // cfg.Env don't reach non-wrapper shells.
 func TestBuild_IncludesEtcEnvironment(t *testing.T) {
 	body, err := Build(BuildInput{
-		Cfg:            schema.Config{Project: schema.Project{Name: "p"}},
-		MutagenVersion: "0.18.1",
-		SizingConf:     []byte("swap=50%\nbuild_cache=15%\n"),
+		Cfg:        schema.Config{Project: schema.Project{Name: "p"}},
+		SizingConf: []byte("swap=50%\nbuild_cache=15%\n"),
 	})
 	require.NoError(t, err)
 	entries := readTar(t, body)
@@ -564,7 +554,7 @@ func TestBuild_EtcEnvironmentErrorPropagates(t *testing.T) {
 			"BAD": {Literal: "line1\nline2"},
 		},
 	}
-	_, err := Build(BuildInput{Cfg: cfg, MutagenVersion: "0.18.1", SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
+	_, err := Build(BuildInput{Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "BAD")
 }
@@ -604,7 +594,6 @@ func listTarEntries(t *testing.T, body []byte) map[string]struct {
 func TestBuild_IncludesCommandsManifestAndDevmBinary(t *testing.T) {
 	in := BuildInput{
 		Cfg:              minimalCfg(t),
-		MutagenVersion:   "0.18.1",
 		CommandsManifest: []byte(`{"repos":{}}`),
 		GuestDevm:        []byte{0x7f, 'E', 'L', 'F'}, // sentinel; real bytes come from guestbin.Devm()
 		SizingConf:       []byte("swap=50%\nbuild_cache=15%\n"),
@@ -625,9 +614,8 @@ func TestBuild_IncludesCommandsManifestAndDevmBinary(t *testing.T) {
 
 func TestBuild_OmitsDevmAndManifestWhenEmpty(t *testing.T) {
 	in := BuildInput{
-		Cfg:            minimalCfg(t),
-		MutagenVersion: "0.18.1",
-		SizingConf:     []byte("swap=50%\nbuild_cache=15%\n"),
+		Cfg:        minimalCfg(t),
+		SizingConf: []byte("swap=50%\nbuild_cache=15%\n"),
 	}
 	body, err := Build(in)
 	require.NoError(t, err)
@@ -640,7 +628,6 @@ func TestBuild_OmitsDevmAndManifestWhenEmpty(t *testing.T) {
 func TestBuild_TarContainsSSHMaterial(t *testing.T) {
 	blob, err := Build(BuildInput{
 		Cfg:                 schema.Config{Project: schema.Project{Name: "p"}},
-		MutagenVersion:      "0.18.1",
 		SSHAuthorizedPubkey: []byte("ssh-ed25519 AAAA...\n"),
 		SSHHostPriv:         []byte("-----BEGIN OPENSSH PRIVATE KEY-----\n..."),
 		SSHHostPub:          []byte("ssh-ed25519 BBBB...\n"),
@@ -653,38 +640,9 @@ func TestBuild_TarContainsSSHMaterial(t *testing.T) {
 	assert.Contains(t, names, "ssh/ssh_host_ed25519_key.pub")
 }
 
-func TestBuild_IncludesMutagenAgent(t *testing.T) {
-	in := BuildInput{
-		Cfg:                    minimalCfg(t),
-		MutagenVersion:         "0.18.1",
-		MutagenAgentLinuxArm64: []byte{0x7f, 'E', 'L', 'F', 'x', 'y', 'z'},
-		SizingConf:             []byte("swap=50%\nbuild_cache=15%\n"),
-	}
-	body, err := Build(in)
-	require.NoError(t, err)
-
-	entries := listTarEntries(t, body)
-	require.Contains(t, entries, "bin/mutagen-agent")
-	assert.Equal(t, "\x7fELFxyz", entries["bin/mutagen-agent"].body)
-	assert.Equal(t, int64(0o755), entries["bin/mutagen-agent"].mode)
-}
-
-func TestBuild_OmitsMutagenAgentWhenEmpty(t *testing.T) {
-	in := BuildInput{
-		Cfg:            minimalCfg(t),
-		MutagenVersion: "0.18.1",
-		SizingConf:     []byte("swap=50%\nbuild_cache=15%\n"),
-	}
-	body, err := Build(in)
-	require.NoError(t, err)
-	entries := listTarEntries(t, body)
-	assert.NotContains(t, entries, "bin/mutagen-agent")
-}
-
 func TestBuild_EmitsSSHClientWhenPopulated(t *testing.T) {
 	in := BuildInput{
 		Cfg:                 schema.Config{Project: schema.Project{Name: "p"}},
-		MutagenVersion:      "0.18.1",
 		SSHClientConfig:     []byte("# ssh config body\n"),
 		SSHJumpClientPriv:   []byte("-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n"),
 		SSHKnownHostsAppend: []byte("ops.example.com ssh-ed25519 AAAA...\n"),
@@ -717,9 +675,8 @@ func TestBuild_EmitsSSHClientWhenPopulated(t *testing.T) {
 
 func TestBuild_OmitsSSHClientWhenNil(t *testing.T) {
 	in := BuildInput{
-		Cfg:            schema.Config{Project: schema.Project{Name: "p"}},
-		MutagenVersion: "0.18.1",
-		SizingConf:     []byte("swap=50%\nbuild_cache=15%\n"),
+		Cfg:        schema.Config{Project: schema.Project{Name: "p"}},
+		SizingConf: []byte("swap=50%\nbuild_cache=15%\n"),
 		// leave SSHClient* fields nil
 	}
 	blob, err := Build(in)
@@ -732,36 +689,6 @@ func TestBuild_OmitsSSHClientWhenNil(t *testing.T) {
 		_, ok := entries[name]
 		assert.Falsef(t, ok, "entry %s must NOT appear when SSHClient* fields nil", name)
 	}
-}
-
-func TestBuild_RendersInstallShWithMutagenVersion(t *testing.T) {
-	in := BuildInput{
-		Cfg:            minimalCfg(t),
-		MutagenVersion: "0.18.1",
-		SizingConf:     []byte("swap=50%\nbuild_cache=15%\n"),
-	}
-	body, err := Build(in)
-	require.NoError(t, err)
-
-	entries := listTarEntries(t, body)
-	require.Contains(t, entries, "install.sh")
-	assert.Contains(t, entries["install.sh"].body,
-		"/home/devm/.mutagen/agents/0.18.1",
-		"install.sh must be rendered with mutagen version substituted")
-	assert.NotContains(t, entries["install.sh"].body,
-		"{{.MutagenVersion}}",
-		"install.sh template placeholder must not appear in output")
-}
-
-func TestBuild_ErrorsOnMissingMutagenVersion(t *testing.T) {
-	in := BuildInput{
-		Cfg:        minimalCfg(t),
-		SizingConf: []byte("swap=50%\nbuild_cache=15%\n"),
-		// MutagenVersion intentionally empty
-	}
-	_, err := Build(in)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "mutagen version")
 }
 
 func TestBundle_ShipsSnapshotUnitsPerCronEntry(t *testing.T) {
@@ -777,9 +704,8 @@ func TestBundle_ShipsSnapshotUnitsPerCronEntry(t *testing.T) {
 	// OrderedMapOf doesn't guarantee declaration order (built from a
 	// Go map), but we only assert on membership + manifest contents.
 	blob, err := Build(BuildInput{
-		MutagenVersion: "0.18.1",
-		Cfg:            cfg,
-		SizingConf:     []byte("swap=50%\nbuild_cache=15%\n"),
+		Cfg:        cfg,
+		SizingConf: []byte("swap=50%\nbuild_cache=15%\n"),
 	})
 	require.NoError(t, err)
 
@@ -810,9 +736,8 @@ func TestBundle_WritesEmptyManifestWhenNoCronEntries(t *testing.T) {
 	// never remove the stale timer.
 	cfg := schema.Config{Project: schema.Project{Name: "p"}}
 	blob, err := Build(BuildInput{
-		MutagenVersion: "0.18.1",
-		Cfg:            cfg,
-		SizingConf:     []byte("swap=50%\nbuild_cache=15%\n"),
+		Cfg:        cfg,
+		SizingConf: []byte("swap=50%\nbuild_cache=15%\n"),
 	})
 	require.NoError(t, err)
 	entries := readTar(t, blob)
@@ -831,10 +756,9 @@ func TestBundle_WritesEmptyManifestWhenNoCronEntries(t *testing.T) {
 func TestBundle_ShipsDevmShWhenPresent(t *testing.T) {
 	body := []byte("backup_appstate() { tar -cf - /var/lib/app; }\n")
 	in := BuildInput{
-		Cfg:            minimalCfg(t),
-		MutagenVersion: "0.18.1",
-		SizingConf:     []byte("swap=50%\nbuild_cache=15%\n"),
-		DevmSh:         body,
+		Cfg:        minimalCfg(t),
+		SizingConf: []byte("swap=50%\nbuild_cache=15%\n"),
+		DevmSh:     body,
 	}
 	blob, err := Build(in)
 	require.NoError(t, err)
@@ -852,10 +776,9 @@ func TestBundle_ShipsDevmShWhenPresent(t *testing.T) {
 func TestBundle_ShipsDevmMeShWhenPresent(t *testing.T) {
 	body := []byte("backup_appstate() { /usr/local/bin/my-backup; }\n")
 	in := BuildInput{
-		Cfg:            minimalCfg(t),
-		MutagenVersion: "0.18.1",
-		SizingConf:     []byte("swap=50%\nbuild_cache=15%\n"),
-		DevmMeSh:       body,
+		Cfg:        minimalCfg(t),
+		SizingConf: []byte("swap=50%\nbuild_cache=15%\n"),
+		DevmMeSh:   body,
 	}
 	blob, err := Build(in)
 	require.NoError(t, err)
@@ -871,9 +794,8 @@ func TestBundle_ShipsDevmMeShWhenPresent(t *testing.T) {
 // no devm.sh tar entry — the field is opt-in.
 func TestBundle_OmitsDevmShWhenEmpty(t *testing.T) {
 	in := BuildInput{
-		Cfg:            minimalCfg(t),
-		MutagenVersion: "0.18.1",
-		SizingConf:     []byte("swap=50%\nbuild_cache=15%\n"),
+		Cfg:        minimalCfg(t),
+		SizingConf: []byte("swap=50%\nbuild_cache=15%\n"),
 	}
 	blob, err := Build(in)
 	require.NoError(t, err)
@@ -887,9 +809,8 @@ func TestBundle_OmitsDevmShWhenEmpty(t *testing.T) {
 
 func TestBuild_IncludesSizingConf(t *testing.T) {
 	in := BuildInput{
-		Cfg:            minimalCfg(t),
-		MutagenVersion: "0.18.1",
-		SizingConf:     []byte("swap=50%\nbuild_cache=15%\n"),
+		Cfg:        minimalCfg(t),
+		SizingConf: []byte("swap=50%\nbuild_cache=15%\n"),
 	}
 	body, err := Build(in)
 	require.NoError(t, err)
@@ -912,7 +833,7 @@ func TestBuild_CronEntries(t *testing.T) {
 		Path: []string{"/opt/tools/bin"},
 		Cron: map[string]string{"b": "0 * * * *", "a": "*/5 * * * *"},
 	}
-	blob, err := Build(BuildInput{MutagenVersion: "0.18.1", Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
+	blob, err := Build(BuildInput{Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
 	require.NoError(t, err)
 
 	entries := readTar(t, blob)
@@ -938,7 +859,7 @@ func TestBuild_CronEntries(t *testing.T) {
 
 func TestBuild_CronManifestAlwaysWritten(t *testing.T) {
 	cfg := schema.Config{Project: schema.Project{Name: "p"}}
-	blob, err := Build(BuildInput{MutagenVersion: "0.18.1", Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
+	blob, err := Build(BuildInput{Cfg: cfg, SizingConf: []byte("swap=50%\nbuild_cache=15%\n")})
 	require.NoError(t, err)
 	manifest, ok := readTar(t, blob)["cron/manifest"]
 	require.True(t, ok, "cron/manifest must be present even with no cron entries")
@@ -961,11 +882,10 @@ func TestBundle_UserScriptsManifestListsTheScriptsItCarries(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			blob, err := Build(BuildInput{
-				Cfg:            minimalCfg(t),
-				MutagenVersion: "0.18.1",
-				SizingConf:     []byte("swap=50%\nbuild_cache=15%\n"),
-				DevmSh:         tc.devmSh,
-				DevmMeSh:       tc.meSh,
+				Cfg:        minimalCfg(t),
+				SizingConf: []byte("swap=50%\nbuild_cache=15%\n"),
+				DevmSh:     tc.devmSh,
+				DevmMeSh:   tc.meSh,
 			})
 			require.NoError(t, err)
 			entries := readTar(t, blob)

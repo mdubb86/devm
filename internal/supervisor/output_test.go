@@ -70,7 +70,7 @@ func (r *recordingOut) closeCount() int {
 // exactly once and was never written to after.
 func closedOnce(t *testing.T, out *recordingOut) {
 	t.Helper()
-	require.Eventually(t, func() bool { return out.closeCount() > 0 }, 5*time.Second, 10*time.Millisecond,
+	require.Eventually(t, func() bool { return out.closeCount() > 0 }, eventTimeout, 10*time.Millisecond,
 		"the spawn's output was never closed")
 	time.Sleep(200 * time.Millisecond) // room for a second close to show
 	out.mu.Lock()
@@ -89,7 +89,7 @@ func TestOutput_ClosedOnceTheSpawnIsStopped(t *testing.T) {
 	require.NoError(t, s.Spawn(context.Background(), k, exec.Command("sh", "-c", "echo hello; echo oops >&2; exec sleep 30"), nil, out))
 	require.Eventually(t, func() bool {
 		return strings.Contains(out.String(), "hello") && strings.Contains(out.String(), "oops")
-	}, 3*time.Second, 10*time.Millisecond, "the child's stdout and stderr reach the spawn's output")
+	}, eventTimeout, 10*time.Millisecond, "the child's stdout and stderr reach the spawn's output")
 	assert.Zero(t, out.closeCount(), "the output is closed while the spawn runs")
 	require.NoError(t, s.Stop(context.Background(), k))
 	closedOnce(t, out)
@@ -101,14 +101,16 @@ func TestOutput_ARestartKeepsTheSpawnsOutput(t *testing.T) {
 	s := New()
 	defer func() { _ = s.pm.Stop() }()
 	k := Key{ProjectID: "p", Role: RoleVM}
-	counter := filepath.Join(t.TempDir(), "starts")
+	tmp := t.TempDir()
+	counter, crash := filepath.Join(tmp, "starts"), filepath.Join(tmp, "crash")
 	out := &recordingOut{}
 	require.NoError(t, s.Spawn(context.Background(), k,
-		exec.Command("sh", "-c", "echo start >> "+counter+"; echo ran; sleep 0.3; exit 1"), nil, out))
+		exec.Command("sh", "-c", "echo start >> "+counter+"; echo ran; "+untilExists(crash)+"; exit 1"), nil, out))
+	create(t, crash)
 	require.Eventually(t, func() bool {
 		b, _ := os.ReadFile(counter)
-		return strings.Count(string(b), "start") == 2
-	}, 3*time.Second, 10*time.Millisecond)
+		return strings.Count(string(b), "start") >= 2
+	}, eventTimeout, 10*time.Millisecond)
 	assert.Zero(t, out.closeCount(), "a restart closed the spawn's output")
 	require.NoError(t, s.Stop(context.Background(), k))
 	closedOnce(t, out)
@@ -122,8 +124,10 @@ func TestOutput_ClosedWhenTheExitHandlerDeclinesTheRestart(t *testing.T) {
 	defer func() { _ = s.pm.Stop() }()
 	k := Key{ProjectID: "p", Role: RoleVM}
 	out := &recordingOut{}
+	exit := filepath.Join(t.TempDir(), "exit")
 	require.NoError(t, s.Spawn(context.Background(), k,
-		exec.Command("sh", "-c", "sleep 0.3; echo last words; exit 1"), func() bool { return false }, out))
+		exec.Command("sh", "-c", untilExists(exit)+"; echo last words; exit 1"), func() bool { return false }, out))
+	create(t, exit)
 	closedOnce(t, out)
 	assert.Contains(t, out.String(), "last words")
 }

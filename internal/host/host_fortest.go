@@ -149,7 +149,7 @@ func (f *StopOpsForTest) destroyProjectSteps() []stopStep {
 	var steps []stopStep
 	for _, real := range (&ProjectOps{}).destroyProjectSteps() {
 		label := real.label
-		steps = append(steps, stopStep{label: label, failLater: real.failLater, run: func(context.Context, string) error {
+		steps = append(steps, stopStep{label: label, run: func(context.Context, string) error {
 			f.record("step:" + label)
 			if label == stopVMLabel {
 				f.mu.Lock()

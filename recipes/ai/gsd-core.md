@@ -68,20 +68,16 @@ GSD's surface while keeping hand-written `.claude/commands/*.md` and
   invokes `claude plugin install ...`), GSD Core is a project-scoped
   file-install: it drops slash commands, subagents, hooks, and
   `settings.local.json` directly under the project's `.claude/`.
-- **Rehydration.** `devm teardown` deletes the workspace volume; next
-  `devm start` re-hydrates from git (which does not include the GSD
-  install), then `install-gsd-core` fires again on boot in the fresh
+- **Every boot.** `startup()` re-runs `install-gsd-core` in the
+  workspace, so the install stays current and comes back in a fresh
   clone. Nothing to remember.
-- **Runs under open egress** (`startup()` fires post-hydration, before
-  the allowlist is enforced) — the automatic boot-time install has
+- **Runs under open egress** (`startup()` fires after the repos are
+  cloned, before the allowlist is enforced) — the automatic boot-time install has
   full network access. Both npm hosts stay in `network.allow:`
   anyway, so a manual `devm run install-gsd-core` from an enforced-egress
   `devm shell` session still works.
 - **GSD's persistent state lives in `.planning/`** (workspace-tracked,
-  committed). Because it's git-tracked, it survives `devm teardown` on
-  its own: the workspace volume is deleted and rehydrated from git on
-  the next cold start, and `.planning/` comes back with it. The GSD
-  install itself is ephemeral and gets re-run.
+  committed), so it travels with the repo like any other tracked file.
 - **User-scope install** (`--profile default`) lands in `~/.claude/`,
   riding the volume from `tool/ai/claude` — that's a legitimate choice.
   The local + gitignore shape here is preferred when the project wants

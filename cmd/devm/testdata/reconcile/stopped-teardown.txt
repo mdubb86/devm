@@ -8,4 +8,4 @@ Sandbox stopped.
   ~ docker
 
 Teardown + recreate sandbox? On approval reconcile deletes the VM and starts a fresh one,
-which WIPES installed packages and everything outside synced repos and volumes, then re-runs install.
+which WIPES installed packages and everything on its disk outside its repos and volumes, then re-runs install.

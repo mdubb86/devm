@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestEntryDir_SiblingToVolumesMirror(t *testing.T) {
+func TestEntryDir_BesideTheVolumeImages(t *testing.T) {
 	ident := identity.Config{Name: "devm-test"}
 	got, err := EntryDir(ident, "proj-xyz", "pg-data")
 	require.NoError(t, err)

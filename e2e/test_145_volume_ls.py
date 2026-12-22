@@ -1,83 +1,89 @@
-"""145: `devm volume ls` lists this project's declared volumes.
+"""145: `devm volume ls` shows each repo and volume with its size cap
+and the space its image uses on the Mac.
 
-Small end-to-end test: declare two volumes, cold-start (populates
-one with content, leaves one empty), run `devm volume ls` and check
-the output includes both names, paths, and non-zero size on the
-populated one. Also asserts the auto-managed PRIMARY workspace volume
-(the fixture's default `repos.main`) is listed
-alongside the declared ones.
+Declare a 2G volume and a volume with no size, start, write 100 MB into
+the first, and list. Each declared entry is a row with its kind, guest
+path, cap (the image's length) and use (the image's allocated blocks),
+attached; the 100 MB written shows in the use. Once the project is
+stopped each is declared, no longer attached.
+
+If USED is under 100M: the listing reports the image's length or the
+wrong image, or the guest's writes did not reach the image. If SIZE is
+not the cap: the listing does not read the image's length.
 """
 from __future__ import annotations
 
-import re
 import subprocess
 
 import pytest
 
 pytestmark = pytest.mark.devm
 
+_UNITS = {"B": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
 
-@pytest.mark.timeout(600)
+
+def _bytes(human: str) -> int:
+    """Bytes of a size `devm volume ls` prints (du units, e.g. 101.2M)."""
+    return int(float(human[:-1]) * _UNITS[human[-1]]) if human[-1] != "B" else int(human[:-1])
+
+
+def _rows(out: str) -> dict[str, list[str]]:
+    lines = out.splitlines()
+    assert lines and lines[0].split() == ["NAME", "KIND", "GUEST", "PATH", "SIZE", "USED", "STATE"], out
+    return {line.split()[0]: line.split() for line in lines[1:]}
+
+
+@pytest.mark.timeout(900)
 @pytest.mark.slow
 def test_volume_ls(devm, workspace, sandbox_name):
     workspace.write_devmyaml(
+        no_repo=True,
         volumes={
-            "data":  "/var/lib/data",
-            "cache": "/var/lib/cache",
+            "data": {"path": "/home/devm/data", "size": "2G"},
+            "cache": "/home/devm/cache",
         },
-    )
-    workspace.write_devm_sh(
-        "#!/usr/bin/env bash\n"
-        "set -eo pipefail\n"
-        "install() {\n"
-        "  sudo mkdir -p /var/lib/data /var/lib/cache && sudo sh -c 'echo x > /var/lib/data/sentinel'\n"
-        "}\n"
     )
     devm.approve()
     r = subprocess.run(
         [devm.path, "start"],
+        cwd=str(workspace.path), capture_output=True, timeout=600,
+    )
+    assert r.returncode == 0, f"start failed:\n{r.stderr.decode()}"
+
+    r = subprocess.run(
+        [devm.path, "exec", "bash", "-c",
+         "dd if=/dev/urandom of=/home/devm/data/blob bs=1M count=100 status=none && sync"],
         cwd=str(workspace.path), capture_output=True, timeout=300,
     )
-    assert r.returncode == 0, f"cold-start failed:\n{r.stderr.decode()}"
+    assert r.returncode == 0, f"write 100 MB failed:\n{r.stderr.decode()}"
 
     r = subprocess.run(
         [devm.path, "volume", "ls"],
-        cwd=str(workspace.path), capture_output=True, timeout=15,
+        cwd=str(workspace.path), capture_output=True, timeout=30,
     )
     assert r.returncode == 0, f"volume ls failed:\n{r.stderr.decode()}"
     out = r.stdout.decode()
+    rows = _rows(out)
+    assert list(rows) == ["cache", "data"], f"rows not the declared volumes by name:\n{out}"
 
-    # Header present.
-    assert "NAME" in out and "GUEST PATH" in out and "MAC PATH" in out and "SIZE" in out
+    data = rows["data"]
+    assert data[1:3] == ["volume", "/home/devm/data"], out
+    assert data[3] == "2.0G", f"SIZE is not data's 2G cap:\n{out}"
+    assert _bytes(data[4]) >= 100 * (1 << 20), f"USED is under the 100 MB written:\n{out}"
+    assert data[5] == "attached", out
 
-    # Both volumes listed, sorted by name (cache < data).
-    i_cache = out.find("cache")
-    i_data = out.find("data")
-    assert i_cache != -1 and i_data != -1, f"missing volume(s):\n{out}"
-    assert i_cache < i_data, f"volumes not sorted by name:\n{out}"
+    cache = rows["cache"]
+    assert cache[1:4] == ["volume", "/home/devm/cache", "10.0G"], f"cache is not the default 10G:\n{out}"
+    assert _bytes(cache[4]) < 100 * (1 << 20), f"the empty volume uses as much as data:\n{out}"
+    assert cache[5] == "attached", out
 
-    # Guest paths.
-    assert "/var/lib/data" in out
-    assert "/var/lib/cache" in out
-
-    # Sizes: data has one file (~2 bytes), cache is empty.
-    # Regex is lenient about padding.
-    assert re.search(r"data.+\d+\s?B", out), f"data size not shown as bytes:\n{out}"
-    assert re.search(r"cache.+0\s?B", out), f"cache should be 0B:\n{out}"
-
-    # The auto-managed primary workspace volume is also listed: one
-    # row named after its repos key, kind `repo`, guest path
-    # /home/devm/<label>, backed by the project's Mac-side mirror.
-    label = workspace.bare_repo_label()
-    primary_cols = ["main", label, "repo", f"/home/devm/{label}", str(workspace.volume_path())]
-    primary_rows = [
-        line for line in out.splitlines()
-        if line.split()[:3] == primary_cols[:3]
-    ]
-    assert len(primary_rows) == 1, (
-        f"expected exactly one primary repo row {primary_cols[:3]!r}:\n{out}"
+    # Stopped, the VM has no disks attached: each entry is declared.
+    devm.stop(timeout=120)
+    r = subprocess.run(
+        [devm.path, "volume", "ls"],
+        cwd=str(workspace.path), capture_output=True, timeout=30,
     )
-    for col in primary_cols[3:]:
-        assert col in primary_rows[0], (
-            f"primary repo row missing {col!r}: {primary_rows[0]!r}\n{out}"
-        )
+    assert r.returncode == 0, f"volume ls failed:\n{r.stderr.decode()}"
+    out = r.stdout.decode()
+    rows = _rows(out)
+    assert rows["data"][5] == "declared" and rows["cache"][5] == "declared", out

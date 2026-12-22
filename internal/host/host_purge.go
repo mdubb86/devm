@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -155,8 +157,11 @@ func (p *purger) plan(ctx context.Context) ([]*hostv1.PurgeItem, error) {
 		item := &hostv1.PurgeItem{Project: project}
 		if reason != "" {
 			item.Reason = proto.String(reason)
-		} else if item.Bytes, item.SizeError, err = sizeOf(ctx, projectMirrorRoot(p.ident, project)); err != nil {
-			return nil, err
+		} else {
+			if item.Bytes, item.SizeError, err = sizeOf(ctx, projectRuntimeDir(p.ident, project)); err != nil {
+				return nil, err
+			}
+			item.Images, item.ImagesError = p.imagesOf(daemonlog.WithProject(ctx, project), project)
 		}
 		items = append(items, item)
 	}
@@ -182,7 +187,7 @@ func (p *purger) purge(ctx context.Context, projects []string) ([]string, error)
 	}
 	refusals := map[string]string{}
 	for _, project := range projects {
-		info, err := os.Stat(projectMirrorRoot(p.ident, project))
+		info, err := os.Stat(projectRuntimeDir(p.ident, project))
 		switch {
 		case errors.Is(err, os.ErrNotExist) || (err == nil && !info.IsDir()):
 			refusals[project] = fmt.Sprintf("'%s' has no directory", project)
@@ -227,7 +232,7 @@ func (p *purger) purge(ctx context.Context, projects []string) ([]string, error)
 	var purged, failed []string
 	for _, project := range projects {
 		ctx := daemonlog.WithProject(ctx, project)
-		if err := os.RemoveAll(projectMirrorRoot(p.ident, project)); err != nil {
+		if err := os.RemoveAll(projectRuntimeDir(p.ident, project)); err != nil {
 			daemonlog.Errorf(ctx, "purge: delete %s: %v", project, err)
 			failed = append(failed, fmt.Sprintf("%s: %v", project, err))
 			continue
@@ -243,4 +248,89 @@ func (p *purger) purge(ctx context.Context, projects []string) ([]string, error)
 		return nil, fmt.Errorf("could not delete %s (deleted: %s)", strings.Join(failed, "; "), deleted)
 	}
 	return purged, nil
+}
+
+// imagesOf lists the repo and volume images a purge of project deletes,
+// by name, or, when they cannot be listed, why (logged): the prompt
+// names what it deletes.
+func (p *purger) imagesOf(ctx context.Context, project string) ([]*hostv1.PurgeImage, *string) {
+	imgs, err := findVolumeImagesFn(p.ident, project)
+	if err != nil || imgs == nil {
+		return nil, imagesError(ctx, err)
+	}
+	list, err := imgs.List()
+	if err != nil {
+		return nil, imagesError(ctx, err)
+	}
+	out := make([]*hostv1.PurgeImage, len(list))
+	for i, img := range list {
+		out[i] = &hostv1.PurgeImage{Name: img.Name, AllocatedBytes: img.AllocatedBytes}
+	}
+	return out, nil
+}
+
+// imagesError is a failed image listing as the purge plan reports it,
+// logged; nil for none.
+func imagesError(ctx context.Context, err error) *string {
+	if err == nil {
+		return nil
+	}
+	daemonlog.Errorf(ctx, "purge: list the volume images: %v (reporting them unknown)", err)
+	return proto.String(err.Error())
+}
+
+// sizeOf is the disk space dir takes, or, when it cannot be told, why
+// (logged): a size short of a part that could not be read would
+// understate what a purge frees. err is only ctx ending, which ends the
+// caller's call.
+func sizeOf(ctx context.Context, dir string) (bytes *int64, sizeErr *string, err error) {
+	n, err := dirSize(ctx, dir)
+	if ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
+	if err != nil {
+		daemonlog.Errorf(ctx, "size: %s: %v (reporting the size unknown)", dir, err)
+		return nil, proto.String(err.Error()), nil
+	}
+	return proto.Int64(n), nil, nil
+}
+
+// dirSize is the disk space the files under path take: their allocated
+// blocks, so a sparse volume image counts what it holds, not its
+// length. It is 0 when path does not exist. Symlinks are not followed.
+// A file or directory that goes away during the walk is left out. Any
+// other part that cannot be read fails it, as does ctx ending.
+func dirSize(ctx context.Context, path string) (int64, error) {
+	var total int64
+	err := filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return fmt.Errorf("%s: no block count (%T)", p, info.Sys())
+		}
+		total += st.Blocks * 512
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return total, nil
 }

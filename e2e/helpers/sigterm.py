@@ -3,9 +3,9 @@
 run.sh stops pytest with SIGTERM (then SIGKILL after --term-grace).
 Python's default SIGTERM exits without running `finally` blocks or
 fixture teardowns, so an interrupted test would skip the workspace
-fixture's `devm teardown` and leave its VM, iron-proxy and mutagen
-sessions behind. As KeyboardInterrupt, pytest stops the run and tears
-down every active fixture at session finish.
+fixture's `devm teardown` and leave its VM and iron-proxy behind. As
+KeyboardInterrupt, pytest stops the run and tears down every active
+fixture at session finish.
 """
 from __future__ import annotations
 

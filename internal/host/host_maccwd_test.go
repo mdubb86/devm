@@ -54,7 +54,7 @@ func TestEveryMacCwdCallRefusesARelativePath(t *testing.T) {
 			assert.Equal(t, `mac_cwd "proj" is not an absolute path`, status.Convert(err).Message())
 		})
 	}
-	assert.Equal(t, 9, checked, "the calls that take a mac_cwd")
+	assert.Equal(t, 10, checked, "the calls that take a mac_cwd")
 }
 
 // callError is the error a reflected host client call ended with: its

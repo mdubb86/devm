@@ -34,7 +34,7 @@ just e2e-install
 just e2e-recipe
 ```
 
-Upstream contract pins (`contract` marker: tart, iron-proxy, mutagen, macOS, OpenSSH, the Debian image; no devm daemon), and the ones that change macOS system state and need sudo (`contract_system`):
+Upstream contract pins (`contract` marker: tart, iron-proxy, macOS, OpenSSH, the Debian image; no devm daemon), and the ones that change macOS system state and need sudo (`contract_system`):
 
 ```
 just e2e-contract
@@ -66,7 +66,7 @@ just e2e-clean
 - `helpers/` — Python modules wrapping devm / tart / iron-proxy / pexpect.
 - `scripts/run.sh` — bash wrapper that owns the registry file + signal escalation + pytest invocation.
 - `test_NN_*.py` — devm-driver scenarios (one file per scenario).
-- `test_*contract*.py` — upstream contract pins (no devm): tart, iron-proxy, mutagen, macOS, OpenSSH, loopback, the Debian image.
+- `test_*contract*.py` — upstream contract pins (no devm): tart, iron-proxy, macOS, OpenSSH, loopback, the Debian image.
 - `tests/` — offline selftests of the harness (no tart, no devm).
 
 ## Conventions

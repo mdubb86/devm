@@ -27,17 +27,16 @@ type Actor struct {
 // API it serves (Service) and its goroutines (Actors). Only the host
 // API reaches it from the operator.
 type Host struct {
-	life       context.Context
-	cfg        identity.Config
-	tr         *tart.Tart
-	cache      *StateCache
-	locks      *ProjectLocks
-	starts     *StartStopRegistry
-	proxy      *ProxyServer
-	ntp        *NTPServer
-	sw         *StateWatchdog
-	mutagenBin string
-	svc        *hostService
+	life   context.Context
+	cfg    identity.Config
+	tr     *tart.Tart
+	cache  *StateCache
+	locks  *ProjectLocks
+	starts *StartStopRegistry
+	proxy  *ProxyServer
+	ntp    *NTPServer
+	sw     *StateWatchdog
+	svc    *hostService
 }
 
 // NewHost builds the host half of the daemon for identity cfg and build
@@ -124,39 +123,6 @@ func NewHost(ctx context.Context, cfg identity.Config, build wire.Build, watchdo
 		return nil, fmt.Errorf("start ntp responder: %w", err)
 	}
 
-	// Install the tart-mutagen-ssh shim before the mutagen daemon starts —
-	// SpawnMutagen points MUTAGEN_SSH_PATH at this directory, so it must
-	// exist before AdoptMutagenDaemon spawns or respawns the daemon
-	// below. Not best-effort: the mutagen daemon can't reach the guest
-	// over the tart transport without it.
-	sshDir, err := EnsureTartMutagenSSH(cfg)
-	if err != nil {
-		return nil, fmt.Errorf("mutagen ssh shim: %w", err)
-	}
-	daemonlog.Infof(ctx, "mutagen: shim installed at %s", sshDir)
-
-	// Adopt (or spawn) the mutagen daemon. Unlike iron-proxy, mutagen is
-	// a single daemon-wide process, not per-project — it's adopted here,
-	// ahead of the host's per-project adopt, since no project state
-	// depends on it. Best-effort: a failure (e.g. lsof missing)
-	// shouldn't block daemon startup; the watchdog actor retries.
-	//
-	// The cache is not passed: the host adopt's synchronous warmup pass
-	// reconciles the PID this adopt sets, so the cache is warm before
-	// the HTTP server accepts its first connection either way.
-	if err := AdoptMutagenDaemon(ctx, cfg, sup, nil); err != nil {
-		daemonlog.Errorf(ctx, "mutagen adopt: %v (continuing)", err)
-	}
-
-	// mutagen binary for the mutagen-monitor actor. Calling
-	// mutagenEnsureFn again here is cheap — it's idempotent and the
-	// adopt pass above may not have reached it if AdoptMutagenDaemon
-	// failed.
-	mutagenBin, err := mutagenEnsureFn(cfg.RuntimeDir())
-	if err != nil {
-		return nil, fmt.Errorf("mutagen: extract binary for monitor: %w", err)
-	}
-
 	// A guest's /pop goes to the operator on the host's Watch stream.
 	pops := newPopRequests(hub)
 	ops := NewProjectOps(cfg, sup, tr, ntp.Port(), locks, proxy, routes, cache, pops)
@@ -217,7 +183,7 @@ func NewHost(ctx context.Context, cfg identity.Config, build wire.Build, watchdo
 	}
 	return &Host{
 		life: ctx, cfg: cfg, tr: tr, cache: cache, locks: locks, starts: ops.starts,
-		proxy: proxy, ntp: ntp, sw: sw, mutagenBin: mutagenBin, svc: svc,
+		proxy: proxy, ntp: ntp, sw: sw, svc: svc,
 	}, nil
 }
 
@@ -246,24 +212,17 @@ func catchUpActor(life context.Context, sweep func(context.Context)) Actor {
 }
 
 // Actors are the host's goroutines: the SNTP responder, the state
-// watchdog, the mutagen monitor and the bundle drift catchup. Each
-// stops when the host's lifetime ends or it is interrupted.
+// watchdog and the bundle drift catchup. Each stops when the host's
+// lifetime ends or it is interrupted.
 func (h *Host) Actors() []Actor {
 	// SNTP responder actor. The listener is already bound in NewNTPServer
 	// so startVM could read the port immediately; here we start the read
 	// loop.
 	ntpCtx, cancelNTP := context.WithCancel(h.life)
 	// State watchdog: reconciles the daemon's state cache against ground
-	// truth every watchdog interval, respawning subsystems (iron-proxy, mutagen) whose
+	// truth every watchdog interval, respawning iron-proxy when its
 	// repair policy calls for it. See watchdog_check_*.go for each check.
 	wCtx, cancelWatchdog := context.WithCancel(h.life)
-	// Mutagen monitor subscriber: streams `mutagen sync monitor` and
-	// reflects each session's real state into cache.MutagenHealth
-	// within its own redraw cadence (seconds), rather than waiting for
-	// the mutagen watchdog check's tick — which, after this actor
-	// exists, only validates the daemon's own PID (see
-	// watchdog_check_mutagen.go).
-	monitorCtx, cancelMonitor := context.WithCancel(h.life)
 	return []Actor{
 		catchUpActor(h.life, func(ctx context.Context) {
 			BundleDriftCatchup(ctx, h.cfg, h.cache, h.tr, h.locks, h.starts)
@@ -275,13 +234,6 @@ func (h *Host) Actors() []Actor {
 		{
 			Run:       func() error { return h.sw.Run(wCtx) },
 			Interrupt: func(error) { cancelWatchdog() },
-		},
-		{
-			Run: func() error {
-				subscribeMutagenMonitor(monitorCtx, h.mutagenBin, h.cfg, h.cache)
-				return nil
-			},
-			Interrupt: func(error) { cancelMonitor() },
 		},
 	}
 }

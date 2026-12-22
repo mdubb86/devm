@@ -56,7 +56,7 @@ func TestApproveReview_SnapshotEqualReportsNotDiverged(t *testing.T) {
 func TestApproveReview_RequiresProject(t *testing.T) {
 	cfg, _, macCwd, _ := approveTestSetup(t, "proj-1", "project:\n  name: p\n", "")
 	_, err := approveHost(t, cfg, NewStateCache()).ApproveReview(t.Context(), &hostv1.ApproveReviewRequest{MacCwd: macCwd})
-	requireStatus(t, err, codes.InvalidArgument, `invalid project id ""`)
+	requireStatus(t, err, codes.InvalidArgument, `invalid project name "": a name is required`)
 }
 
 func TestApprove_AdvancesSnapshotToCurrentBytes(t *testing.T) {
@@ -124,7 +124,7 @@ func TestApprove_RequiresProject(t *testing.T) {
 	cfg, cache, macCwd, _ := approveTestSetup(t, "proj-1", "project:\n  name: p\n", "")
 	req := reviewedRequest(t, "", macCwd)
 	_, err := approveHost(t, cfg, cache).Approve(t.Context(), req)
-	requireStatus(t, err, codes.InvalidArgument, `invalid project id ""`)
+	requireStatus(t, err, codes.InvalidArgument, `invalid project name "": a name is required`)
 }
 
 // approve has no folder to approve without the one the CLI sends.
@@ -205,7 +205,6 @@ func TestApprove_ClearsProposalOnSuccess(t *testing.T) {
 		Cwd:       "/x",
 		Reason:    "x",
 		Timestamp: "2026-09-14T00:00:00Z",
-		Source:    "guest",
 		Kinds:     []string{"devm.yaml"},
 	}))
 

@@ -26,7 +26,6 @@ import (
 
 	"github.com/mdubb86/devm/internal/daemonlog"
 	"github.com/mdubb86/devm/internal/identity"
-	"github.com/mdubb86/devm/internal/repohelpers"
 )
 
 // PopRequest is the on-wire body of POST /pop. Guest-side devm pop
@@ -107,16 +106,4 @@ func popTargetURL(cfg identity.Config, projectName, guestPath string, isDir, isH
 		u.Path = "/view" + guestPath
 	}
 	return u.String()
-}
-
-// toPopPathEntries narrows a []WorkspaceEntry down to the minimal
-// shape repohelpers.TranslateGuestPath needs. Avoids an import cycle
-// between host and repohelpers while giving callers a stable
-// shape for guest-to-Mac path translation.
-func toPopPathEntries(reg []WorkspaceEntry) []repohelpers.WorkspacePathEntry {
-	out := make([]repohelpers.WorkspacePathEntry, len(reg))
-	for i, w := range reg {
-		out[i] = repohelpers.WorkspacePathEntry{GuestPath: w.GuestPath, StoragePath: w.StoragePath}
-	}
-	return out
 }

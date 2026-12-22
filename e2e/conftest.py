@@ -217,8 +217,8 @@ def workspace(request, devm_path, sandbox_name) -> Iterator[Workspace]:
     # workspace.path (CLAUDE_CONFIG_DIR, $WORKSPACE, …) trips on the
     # symlink. Linux is a no-op (mkdtemp already canonical).
     # A repo with no `label:` takes this dir's name as its label, which
-    # devm refuses if it holds a '_' (a mutagen session name can't), and
-    # mkdtemp's random suffix can: the suffix is hex instead.
+    # devm refuses if it holds a '_', and mkdtemp's random suffix can:
+    # the suffix is hex instead.
     path = Path(tempfile.gettempdir(), f"devm-e2e-{slug}-{secrets.token_hex(4)}")
     path.mkdir(mode=0o700)
     path = path.resolve()
@@ -258,11 +258,11 @@ def workspace(request, devm_path, sandbox_name) -> Iterator[Workspace]:
         # the case of a test whose devm.yaml has no readable, valid
         # project.name, or declares snapshots while failing validation;
         # teardown refuses both. Whatever the exit code, if its tart
-        # VM, state file, iron-proxy or a mutagen session is still
-        # present (daemon down mid-test, teardown error), the test's
-        # teardown fails after the rest of this cleanup runs. Only a
-        # teardown that left none of those removes the files devm keeps
-        # by design (helpers/project_teardown.py).
+        # VM, state file or iron-proxy is still present (daemon down
+        # mid-test, teardown error), the test's teardown fails after the
+        # rest of this cleanup runs. Only a teardown that left none of
+        # those removes the files devm keeps by design
+        # (helpers/project_teardown.py).
         try:
             if ws is not None:
                 try:

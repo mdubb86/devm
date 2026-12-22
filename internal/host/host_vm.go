@@ -31,14 +31,14 @@ var _ vmReporter = (*ProjectOps)(nil)
 // that differ from its approval, and answers what it recorded.
 func (s *hostService) Propose(ctx context.Context, req *hostv1.ProposeRequest) (*hostv1.ProposeResponse, error) {
 	project := req.GetProject()
-	if err := projectname.ValidID(project); err != nil {
+	if err := projectname.ValidProjectName(project); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if err := checkMacCwd(req.GetMacCwd()); err != nil {
 		return nil, err
 	}
 	// A failure's text carries its error, and the relay logs it.
-	code, text, _ := recordProposal(ctx, s.proposals.ident, s.proposals.cache, project, proposeFromMac, proposeRequest{
+	code, text, _ := recordProposal(ctx, s.proposals.ident, s.proposals.cache, project, proposeRequest{
 		Cwd:    req.GetMacCwd(),
 		Branch: req.GetBranch(),
 		Reason: req.GetReason(),
@@ -59,7 +59,7 @@ func (s *hostService) Propose(ctx context.Context, req *hostv1.ProposeRequest) (
 // provisioning, and while it runs its address and softnet drift.
 func (s *hostService) VMStatus(ctx context.Context, req *hostv1.VMStatusRequest) (*hostv1.VMStatusResponse, error) {
 	project := req.GetProject()
-	if err := projectname.ValidID(project); err != nil {
+	if err := projectname.ValidProjectName(project); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	st, err := s.vms.vmStatus(ctx, project)

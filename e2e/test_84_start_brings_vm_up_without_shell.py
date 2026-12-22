@@ -90,8 +90,8 @@ def test_start_then_exec_then_stop_fails_exec(workspace, devm, sandbox_name):
     # trailing whitespace / echo lines a caller might have set.
     lines = [ln for ln in p.stdout.decode().splitlines() if ln.strip()]
     got = lines[-1] if lines else ""
-    # Guest workspace lives at `/home/devm/<label>` (mutagen-synced
-    # mirror). auto-cd via with-devm-env lands in that path; we don't
+    # Guest workspace lives at `/home/devm/<label>` (the primary repo's
+    # volume). auto-cd via with-devm-env lands in that path; we don't
     # pin the exact label — the default fixture repo is `Hello-World`,
     # but the invariant that matters is "landed under /home/devm".
     assert got.startswith("/home/devm/"), (

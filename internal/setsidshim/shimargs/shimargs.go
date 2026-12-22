@@ -14,12 +14,9 @@ const (
 )
 
 // Args is the shim's argument list for running child with its output
-// written to the log store at store, as records under source and, when
-// it is not empty, project.
+// written to the log store at store, as records under source and
+// project.
 func Args(store, source, project string, child []string) []string {
-	args := []string{"--" + LogStore, store, "--" + Source, source}
-	if project != "" {
-		args = append(args, "--"+Project, project)
-	}
-	return append(append(args, "--"), child...)
+	args := []string{"--" + LogStore, store, "--" + Source, source, "--" + Project, project, "--"}
+	return append(args, child...)
 }

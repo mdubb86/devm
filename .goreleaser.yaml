@@ -13,15 +13,6 @@ before:
   hooks:
     - go mod tidy
     - sh -c 'IRON_PROXY_VERSION="${IRON_PROXY_VERSION:-v0.45.0}" && ver="$(echo "$IRON_PROXY_VERSION" | sed "s/^v//")" && mkdir -p internal/ironproxy/embed && curl -fsSL -o /tmp/iron-proxy.tar.gz "https://github.com/paradigmxyz/iron-proxy/releases/download/${IRON_PROXY_VERSION}/iron-proxy_${ver}_darwin_arm64.tar.gz" && tar -xzf /tmp/iron-proxy.tar.gz -C /tmp iron-proxy && gzip -n -c /tmp/iron-proxy > internal/ironproxy/embed/iron-proxy.gz && rm /tmp/iron-proxy.tar.gz /tmp/iron-proxy'
-    # Fetch the pinned mutagen binary, its agents tarball and the
-    # guest's linux_arm64 agent from it into the embed dir. The
-    # //go:embed pragmas in internal/mutagen/embed.go need them on disk
-    # at compile time. MUTAGEN_VERSION mirrors the
-    # justfile fetch-mutagen recipe (v0.18.1). Ships mutagen (and its
-    # per-guest-platform agents) INSIDE the devm binary same as iron-
-    # proxy above — no risk of a self-update leaving a devm+mutagen
-    # version skew on the user's disk.
-    - sh -c 'MUTAGEN_VERSION="${MUTAGEN_VERSION:-v0.18.1}" && tmp="$(mktemp -d)" && mkdir -p internal/mutagen/embed && curl -fsSL -o "$tmp/mutagen.tar.gz" "https://github.com/mutagen-io/mutagen/releases/download/${MUTAGEN_VERSION}/mutagen_darwin_arm64_${MUTAGEN_VERSION}.tar.gz" && tar -xzf "$tmp/mutagen.tar.gz" -C "$tmp" mutagen mutagen-agents.tar.gz && gzip -n -c "$tmp/mutagen" > internal/mutagen/embed/mutagen.gz && cp "$tmp/mutagen-agents.tar.gz" internal/mutagen/embed/mutagen-agents.tar.gz && tar -xzf "$tmp/mutagen-agents.tar.gz" -C "$tmp" linux_arm64 && gzip -n -c "$tmp/linux_arm64" > internal/mutagen/embed/mutagen-agent-linux-arm64.gz && rm -rf "$tmp"'
     - sh -c 'mkdir -p internal/docker/embed && GOOS=linux GOARCH=arm64 go build -o internal/docker/embed/devm-runc-shim ./cmd/devm-runc-shim'
     - sh -c 'mkdir -p internal/docker/embed && GOOS=linux GOARCH=arm64 go build -o internal/docker/embed/devm-docker-shim ./cmd/devm-docker-shim'
     # Compile devm-helper for darwin_arm64 and gzip into the embed dir.
@@ -40,9 +31,6 @@ before:
     # the just _build-guest-devm-embed recipe. Single binary, pop/propose/run
     # subcommands. Uncompressed embed, static (no cgo).
     - sh -c 'mkdir -p internal/guestbin/embed && GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o internal/guestbin/embed/devm ./cmd/gdevm'
-    # Compile the Mac-side tart-mutagen-ssh shim for darwin_arm64. Mirrors
-    # the just _build-tart-mutagen-ssh-embed recipe. Static (no cgo).
-    - sh -c 'mkdir -p internal/tartmutagenssh/embed && GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -o internal/tartmutagenssh/embed/tart-mutagen-ssh ./cmd/tart-mutagen-ssh'
     # Build the signed menu-bar app bundle at bin/devm.app so the
     # archives step below can package it alongside the daemon binary.
     - just mac-build

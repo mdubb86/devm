@@ -41,7 +41,7 @@ func (s *hostService) SecretGet(_ context.Context, req *hostv1.SecretGetRequest)
 
 // SecretList answers the names of a project's secrets.
 func (s *hostService) SecretList(_ context.Context, req *hostv1.SecretListRequest) (*hostv1.SecretListResponse, error) {
-	if err := projectname.ValidID(req.GetProject()); err != nil {
+	if err := projectname.ValidProjectName(req.GetProject()); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	names, err := s.secrets.List(req.GetProject())
@@ -67,7 +67,7 @@ func (s *hostService) SecretDelete(ctx context.Context, req *hostv1.SecretDelete
 // secretAccount is the store's account for project's secret name, or
 // InvalidArgument when either is one the store will not use.
 func secretAccount(project, name string) (string, error) {
-	if err := projectname.ValidID(project); err != nil {
+	if err := projectname.ValidProjectName(project); err != nil {
 		return "", status.Error(codes.InvalidArgument, err.Error())
 	}
 	account, err := secret.Account(project, name)

@@ -7,7 +7,7 @@ description: Configure and edit devm.yaml — a Mac+Tart-VM dev workspace tool w
 
 ## What devm is
 
-devm is a brew-installed CLI for macOS Apple Silicon that provisions a per-project Tart VM as your development environment. The workspace inside the VM is hydrated via `git clone` from the repo(s) declared by `repos:` in `devm.yaml` — not a live bind mount of your Mac checkout. Each repo lands at `/home/devm/<name>` in the guest (where `<name>` is the volume name from `devm volume ls`, which is the authoritative source for guest paths — never guess from the Mac-side absolute path), kept in sync with the Mac side by a mutagen sync session. From inside the guest, use `devm pop <path>` to open a file on the Mac side as a filestash URL in the Mac's browser, or `devm resolve <path>` to print its Mac-side mirror path. All outbound network traffic from the VM is gated through an iron-proxy daemon running on the Mac, so the VM cannot reach the internet except through an explicit allowlist. Configuration lives in `devm.yaml` at the project root.
+devm is a brew-installed CLI for macOS Apple Silicon that provisions a per-project Tart VM as your development environment. The workspace inside the VM is a `git clone` of each repo declared by `repos:` in `devm.yaml` — its own checkout, not your Mac checkout. Each repo and each volume is its own disk image on the Mac, attached to the VM and kept through `devm teardown`. A repo is mounted at `/home/devm/<label>` in the guest; `devm volume ls` lists every repo and volume with its guest path, so never guess one from the Mac-side path. From inside the guest, use `devm pop <path>` to open a file as a filestash URL in the Mac's browser. All outbound network traffic from the VM is gated through an iron-proxy daemon running on the Mac, so the VM cannot reach the internet except through an explicit allowlist. Configuration lives in `devm.yaml` at the project root.
 
 ## Three-process model
 
@@ -39,7 +39,7 @@ devm shell                                  # attaches, drops you in
 
 ## CLAUDE.md — host/guest split
 
-A project's `CLAUDE.md` is git-tracked, so Mac and guest see the same content — each is its own clone of the same repo. Per-machine advice — anything Mac-only or guest-only — belongs in `CLAUDE.local.md` at the project root: Claude Code reads it alongside `CLAUDE.md`, and by convention it is gitignored per-user memory. devm's default mutagen sync excludes `CLAUDE.local.md`, so the Mac and guest carry independent copies.
+A project's `CLAUDE.md` is git-tracked, so Mac and guest see the same content — each is its own clone of the same repo. Per-machine advice — anything Mac-only or guest-only — belongs in `CLAUDE.local.md` at the project root: Claude Code reads it alongside `CLAUDE.md`, and by convention it is gitignored per-user memory, so the guest's clone does not carry the Mac's copy: each side keeps its own.
 
 Guest-specific setup — the `CLAUDE.local.md` stanza that tells Claude Code it is running in a devm guest, plus a set of guest-side skills that teach it how the environment works — ships as assets on the `tool/ai/claude` recipe. Run `devm recipes get tool/ai/claude` and follow its "Setup" section.
 
@@ -47,19 +47,10 @@ Guest-specific setup — the `CLAUDE.local.md` stanza that tells Claude Code it 
 
 Inside the guest, `devm run <name>` looks up `<name>` in the containing repo's `commands:` block (walks up from `$PWD` to find its repo) and runs it from the repo root. Two repos can define the same name; cwd picks the right one. `commands:` is just a list of function names, defined in the project's `devm.sh` (or `devm.me.sh`) — nothing fires automatically at cold-start on its own. To run something at cold-start, call it from `startup()` (every boot that opens the provisioning window) or `install()` (first boot only) in `devm.sh`.
 
-### Mutagen transport
-
-Mutagen syncs the workspace between Mac and guest via a Mac-side shim
-(`cmd/tart-mutagen-ssh`, installed to `<daemon-runtime-dir>/mutagen-ssh-dir/ssh`)
-that dispatches through `tart exec` (Tart's gRPC-over-vsock control
-channel). No sshd is involved in the sync path. sshd remains for
-interactive `ssh devm-<name>` and VS Code Remote-SSH.
-
 ### `devm` in the guest
 
-`devm` inside the VM is the guest side of devm, the only devm-owned binary there. It shares the Mac CLI's name but has its own verbs; `$DEVM_SIDE` says which side a shell is on. It reaches the Mac-side daemon over softnet.
+`devm` inside the VM is the guest side of devm, the only devm-owned binary there. It shares the Mac CLI's name but has its own verbs; `$DEVM_SIDE` says which side a shell is on. It reaches the Mac-side daemon over softnet. Config is not edited in the guest: the guest's `devm propose` refuses (see **Propose channel** below).
 
-- `devm propose [--reason <text>]` — signal that a `devm.yaml` / `devm.me.yaml` / `devm.sh` / `devm.me.sh` edit is ready for Mac-side review.
 - `devm run <name>` — invoke a named function from the project's guest command manifest (see the dispatcher section above).
 - `devm passthrough <duration> --reason <text>` — request a supervised egress passthrough window of at most 1h; a human on the Mac authorizes it with `devm passthrough approve` (or `deny`).
 - `devm upgrade` — pull the daemon's current `devm` binary, env template, and commands manifest into this VM. It is refused, to be retried, while a `devm` command on the project is working on it from the Mac (a `devm start`'s provisioning included); an open `devm shell` or `devm exec` does not count once it has attached, and `devm status` never does.
@@ -67,13 +58,13 @@ interactive `ssh devm-<name>` and VS Code Remote-SSH.
 
 ## Propose channel
 
-**Propose channel.** `devm propose` runs on either the Mac or the
-guest; it signals the daemon that a human-approved config file has
-been edited and is ready for review. Four files carry this contract:
-`devm.yaml`, `devm.me.yaml`, `devm.sh`, `devm.me.sh`. Each lives on the
-Mac under `~/Library/Application Support/devm/<name>/` and is synced
-bidirectionally to the same filename under `/home/devm/` in the guest.
-The approve gate refuses
+**Propose channel.** Four files carry the approval contract:
+`devm.yaml`, `devm.me.yaml`, `devm.sh`, `devm.me.sh`. They live at the
+project root on the Mac and are edited there. `devm propose` on the Mac
+signals the daemon that one of them has been edited and is ready for
+review; `devm reconcile` is run there too. The guest holds only the
+approved `devm.sh` and `devm.me.sh`, at `/opt/devm/`, so its
+`devm propose` refuses and points at the Mac. The approve gate refuses
 `devm reconcile`/`devm start` when any of the four has changed since
 the last approval, until the human approves the change.
 
@@ -96,6 +87,5 @@ The guest side of this flow (agent-authored `devm passthrough <duration> --reaso
 - `devm skills get routing` — how port declarations, routes, and `*.test` hostnames work on the Mac and inside the VM.
 - `devm skills get secrets` — storing credentials in the on-disk secret store and referencing them with `!secret` in `devm.yaml`.
 - `devm skills get errors` — reading supervision error blocks and where logs live.
-- `devm pop <path>` — open `<path>` on the Mac from inside the guest. Opens `<path>` in the Mac's browser via the project's bundled filestash service (`https://files.<project>.<tld>/files/local<path>`); any guest path is served, no mirror needed. `<path>` can be absolute or relative to the current guest directory. On the Mac itself use `open <path>` directly — `pop` only exists on the guest.
-- `devm resolve <path>` — print the Mac-side mirror path for a guest path (read-only registry lookup). Exits 2 if `<path>` is not inside any known workspace.
+- `devm pop <path>` — open `<path>` on the Mac from inside the guest. Opens `<path>` in the Mac's browser via the project's bundled filestash service (`https://files.<project>.<tld>/files/local<path>`); any guest path is served. `<path>` can be absolute or relative to the current guest directory. On the Mac itself use `open <path>` directly — `pop` only exists on the guest.
 - `devm recipes get tool/service/docker` — docker is a built-in (`docker.enabled: true`), not a recipe you install, but the recipe covers the intricacies: the two egress paths (why `docker run` works with no config but `docker build` needs a Dockerfile RUN block), and the exact block to add for build-time HTTPS to survive iron-proxy's MITM.

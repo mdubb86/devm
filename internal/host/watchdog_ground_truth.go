@@ -12,7 +12,6 @@ import (
 
 	"github.com/mdubb86/devm/internal/daemonlog"
 	"github.com/mdubb86/devm/internal/identity"
-	"github.com/mdubb86/devm/internal/mutagen"
 	"github.com/mdubb86/devm/internal/route"
 	"github.com/mdubb86/devm/internal/sandbox/tart"
 	"github.com/mdubb86/devm/internal/supervisor"
@@ -26,31 +25,7 @@ type GroundTruth interface {
 	IronProxyHealth(ctx context.Context, projectID string) wire.ProxyHealth
 	RespawnIronProxy(ctx context.Context, projectID string) (respawned bool, err error)
 	LockProject(projectID string) (unlock func())
-	// TryLockProject takes projectID's lock if it is free, without
-	// waiting.
-	TryLockProject(projectID string) (unlock func(), ok bool)
-
-	MutagenLockPID(dataDir string) (int, error)
-	RespawnMutagenDaemon(ctx context.Context) error
-	MutagenDataDir() string
 	KnownProjectNames() []string
-
-	// MutagenSessions lists the sessions selector selects (every session
-	// when it is empty).
-	MutagenSessions(ctx context.Context, selector string) ([]mutagen.SyncSession, error)
-	PauseMutagenSession(ctx context.Context, id string) error
-	TerminateMutagenSession(ctx context.Context, id string) error
-	// AppliedSessionEntities returns the entities projectID's sessions
-	// were last set up for, config-sync among them: what the start or
-	// live reconcile that last set them up applied.
-	AppliedSessionEntities(projectID string) ([]string, error)
-	// StartInFlight reports whether a start is provisioning projectID
-	// now: it holds the project from before it sets the sessions up
-	// until it has written the baseline.
-	StartInFlight(projectID string) bool
-	// VMRestartsOnExit reports whether the supervisor runs projectID's
-	// VM again on its own when it stops (supervisor.RestartsOnExit).
-	VMRestartsOnExit(projectID string) bool
 
 	TartList(ctx context.Context) ([]tart.VM, error)
 
@@ -93,92 +68,6 @@ func (g *RealGroundTruth) RespawnIronProxy(ctx context.Context, projectID string
 
 func (g *RealGroundTruth) LockProject(projectID string) func() {
 	return g.Locks.Lock(projectID)
-}
-
-func (g *RealGroundTruth) TryLockProject(projectID string) (func(), bool) {
-	return g.Locks.TryLock(projectID)
-}
-
-func (g *RealGroundTruth) mutagenCLI() (*mutagen.CLI, error) {
-	bin, err := mutagenEnsureFn(g.Cfg.RuntimeDir())
-	if err != nil {
-		return nil, fmt.Errorf("mutagen: extract binary: %w", err)
-	}
-	return NewMutagenCLI(g.Cfg, bin, nil), nil
-}
-
-func (g *RealGroundTruth) MutagenSessions(ctx context.Context, selector string) ([]mutagen.SyncSession, error) {
-	cli, err := g.mutagenCLI()
-	if err != nil {
-		return nil, err
-	}
-	return cli.SyncList(ctx, selector)
-}
-
-func (g *RealGroundTruth) PauseMutagenSession(ctx context.Context, id string) error {
-	cli, err := g.mutagenCLI()
-	if err != nil {
-		return err
-	}
-	return cli.SyncPause(ctx, id)
-}
-
-func (g *RealGroundTruth) TerminateMutagenSession(ctx context.Context, id string) error {
-	cli, err := g.mutagenCLI()
-	if err != nil {
-		return err
-	}
-	return cli.SyncTerminate(ctx, id)
-}
-
-func (g *RealGroundTruth) VMRestartsOnExit(projectID string) bool {
-	return g.Sup.RestartsOnExit(supervisor.Key{ProjectID: projectID, Role: supervisor.RoleVM})
-}
-
-// AppliedSessionEntities reads the entities from projectID's baseline
-// (StateSnapshot.ExpectedSessionLabels), which volumeSync and a
-// live reconcile update, under the project lock, as they set the
-// sessions up. A project with no baseline, or one that records no
-// entities, is a *NoAppliedSessionEntitiesError.
-func (g *RealGroundTruth) AppliedSessionEntities(projectID string) ([]string, error) {
-	snap, err := ReadStateSnapshot(g.Cfg, projectID)
-	if err != nil {
-		return nil, err
-	}
-	if snap == nil {
-		return nil, &NoAppliedSessionEntitiesError{Project: projectID, Reason: "it has no baseline"}
-	}
-	if snap.ExpectedSessionLabels == nil {
-		return nil, &NoAppliedSessionEntitiesError{Project: projectID, Reason: "its baseline records no session entities"}
-	}
-	return snap.ExpectedSessionLabels, nil
-}
-
-func (g *RealGroundTruth) StartInFlight(projectID string) bool {
-	return g.Starts.startActive(projectID)
-}
-
-// NoAppliedSessionEntitiesError is a project whose applied session
-// entities the daemon does not hold.
-type NoAppliedSessionEntitiesError struct {
-	Project string
-	Reason  string
-}
-
-func (e *NoAppliedSessionEntitiesError) Error() string {
-	return fmt.Sprintf("project %s's applied session entities are unknown: %s", e.Project, e.Reason)
-}
-
-func (g *RealGroundTruth) MutagenLockPID(dataDir string) (int, error) {
-	return MutagenLockPIDForWatchdog(dataDir)
-}
-
-func (g *RealGroundTruth) RespawnMutagenDaemon(ctx context.Context) error {
-	return RespawnMutagenForWatchdog(ctx, g.Cfg, g.Sup)
-}
-
-func (g *RealGroundTruth) MutagenDataDir() string {
-	return MutagenDataDirForWatchdog(g.Cfg)
 }
 
 func (g *RealGroundTruth) KnownProjectNames() []string {

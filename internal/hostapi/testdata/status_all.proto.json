@@ -14,20 +14,6 @@
       "macCwd": "/Users/dev/alpha",
       "approveDiverged": true,
       "proxyListenerHealth": true,
-      "mutagenHealth": {
-        "state": "degraded",
-        "sessions": {
-          "code": {
-            "state": "degraded",
-            "reason": "conflicts",
-            "conflicts": 2
-          },
-          "config-sync": {
-            "state": "ok"
-          }
-        },
-        "hint": "run `mutagen sync list devm-alpha-code` to review"
-      },
       "lastStart": {
         "state": "failed",
         "stage": "provision",

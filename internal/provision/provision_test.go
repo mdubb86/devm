@@ -93,11 +93,10 @@ func scriptAt(t *testing.T, f *fakeStreamGuest, i int) string {
 
 func baseProvisioner(f *fakeStreamGuest, cfg schema.Config) *Provisioner {
 	return &Provisioner{
-		Guest:           f,
-		VMName:          "myproj-sbx",
-		Cfg:             cfg,
-		CARootPEM:       []byte("-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----\n"),
-		WorkspaceVMPath: "/Users/test/myproj",
+		Guest:     f,
+		VMName:    "myproj-sbx",
+		Cfg:       cfg,
+		CARootPEM: []byte("-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----\n"),
 	}
 }
 
@@ -442,7 +441,6 @@ func TestRunBundle_SucceedsWithTemplatesDeclared(t *testing.T) {
 			"svc": {ExecArgv: []string{"/bin/true"}, Templates: []schema.Template{{Source: "x", Output: "/tmp/y"}}},
 		}),
 	})
-	p.WorkspaceVMPath = repoRoot
 	require.NoError(t, p.RunBundle(context.Background(), nil))
 }
 
@@ -570,7 +568,7 @@ func TestScriptInput_InstallFunctionRendersWrapperBody(t *testing.T) {
 	}
 	in, err := p.scriptInput(context.Background())
 	require.NoError(t, err)
-	assert.Contains(t, in.InstallWrapperBody, `source "/home/devm/devm.sh"`)
+	assert.Contains(t, in.InstallWrapperBody, `source "/opt/devm/devm.sh"`)
 	assert.Contains(t, in.InstallWrapperBody, "install")
 	assert.Contains(t, in.InstallWrapperBody, `export FOO="bar"`)
 	assert.Equal(t, "", in.StartupWrapperBody, "startup not declared ⇒ empty body")

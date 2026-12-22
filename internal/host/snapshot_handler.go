@@ -150,7 +150,7 @@ type snapshotCalls struct {
 // (GuestFacingConfig: the config a start is provisioning, so an
 // install() hook can restore, else the provisioned baseline) — the same
 // source the guest gates read. The working-copy devm.yaml is never
-// read: the guest can write it through the config sync. No record means
+// read: it may hold edits nobody approved. No record means
 // the project was never started on this daemon, and the call is
 // refused.
 func (c *snapshotCalls) appliedConfig(project string) (*schema.Config, error) {

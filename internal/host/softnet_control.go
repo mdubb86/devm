@@ -28,8 +28,8 @@ type Endpoint struct {
 
 	// GuestAPI is the Mac-side host:port softnet forwards guest TCP
 	// destined for 192.168.127.1:81 to — the daemon's per-project API
-	// listener. One listener serves /pop, /propose, /passthrough,
-	// /refresh-bundle, /recipes/* under one mux.
+	// listener. One listener serves /pop, /passthrough,
+	// /refresh-bundle, /recipes/*, /snapshot/* under one mux.
 	GuestAPI string `json:"guest_api,omitempty"`
 
 	// MacPorts is the set of Mac loopback ports this VM is allowed to

@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"github.com/mdubb86/devm/internal/guestpath"
 )
 
 type manifest struct {
@@ -189,13 +191,12 @@ func registered(commands []string, name string) bool {
 	return false
 }
 
-// guestDevmShPath / guestDevmMeShPath are the on-guest rc files
-// sourced before the named function runs. Package vars so tests
-// can swap them for fixtures on hosts without /home/devm. Prod
-// values match the historical hardcoded paths.
+// guestDevmShPath / guestDevmMeShPath are the approved config scripts
+// sourced before the named function runs. Package vars so tests can
+// swap them for fixtures on hosts without /opt/devm.
 var (
-	guestDevmShPath   = "/home/devm/devm.sh"
-	guestDevmMeShPath = "/home/devm/devm.me.sh"
+	guestDevmShPath   = guestpath.DevmScript
+	guestDevmMeShPath = guestpath.DevmMeScript
 )
 
 // buildRunScript returns the bash -c body that sources devm.sh (+

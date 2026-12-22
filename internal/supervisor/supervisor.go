@@ -1,6 +1,6 @@
 // Package supervisor manages the daemon's long-lived child processes:
-// each project's Tart VM and iron-proxy, and the mutagen daemon. It
-// wraps go.viam.com/utils/pexec for the core lifecycle.
+// each project's Tart VM and iron-proxy. It wraps go.viam.com/utils/pexec
+// for the core lifecycle.
 package supervisor
 
 import (
@@ -39,9 +39,11 @@ const adoptedStopGrace = 10 * time.Second
 const sigkillGrace = 2 * time.Second
 
 // shimChildTimeout bounds how long a run started behind a shim waits
-// for the shim to start its child. The shim starts it first thing, so
-// this only runs out when the shim is broken.
-const shimChildTimeout = 2 * time.Second
+// for the shim to start its child. The shim starts it first thing,
+// about 0.1 s after its exec at normal priority, but a loaded Mac at
+// background priority has taken over 2 s; this bound is for a shim
+// that is broken, not slow.
+const shimChildTimeout = 10 * time.Second
 
 // ErrNotFound is returned by Stop/Status when the key isn't registered.
 var ErrNotFound = errors.New("supervisor: key not found")
@@ -59,9 +61,8 @@ var ErrPresent = errors.New("supervisor: key already present")
 type Role string
 
 const (
-	RoleVM      Role = "vm"
-	RoleProxy   Role = "proxy" // iron-proxy
-	RoleMutagen Role = "mutagen"
+	RoleVM    Role = "vm"
+	RoleProxy Role = "proxy" // iron-proxy
 )
 
 // Key is the registry key: one process per (project_id, role).
@@ -77,7 +78,7 @@ func (k Key) String() string {
 
 // logContext is what the supervisor logs about k's process with: its
 // exits and restarts happen long after any request, so the context
-// carries only k's project (none for the mutagen daemon's key).
+// carries only k's project.
 func (k Key) logContext() context.Context {
 	return daemonlog.WithProject(context.Background(), k.ProjectID)
 }
@@ -268,7 +269,7 @@ func (s *Supervisor) OnAdoptedExit(h func(Key)) {
 //
 // Each watch blocks one OS thread in a kevent or poll call for as long
 // as the process runs. Adopted processes are one iron-proxy per running
-// project and the mutagen daemon, so that is a handful of threads; a
+// project, so that is a handful of threads; a
 // supervisor adopting many more would share one kqueue instead.
 func (s *Supervisor) watchAdopted(k Key, p procid.Process) {
 	if err := waitExitFn(p); err != nil {
@@ -373,8 +374,7 @@ func (s *Supervisor) Spawn(ctx context.Context, k Key, cmd *exec.Cmd, onUnexpect
 }
 
 // ShimStore is the log store a shim writes its child's output to, and
-// the source and project its records carry. Project is empty for a
-// child that belongs to no project.
+// the source and project its records carry. Every field is required.
 type ShimStore struct {
 	Dir, Source, Project string
 }
@@ -387,8 +387,8 @@ type ShimStore struct {
 // each of its lines is an ERROR record under the store's source and
 // project.
 func (s *Supervisor) SpawnBehindShim(ctx context.Context, k Key, cmd *exec.Cmd, onUnexpectedExit func() (restart bool), store ShimStore) error {
-	if store.Dir == "" || store.Source == "" {
-		return fmt.Errorf("supervisor.SpawnBehindShim(%s): store %+v needs a Dir and a Source", k, store)
+	if store.Dir == "" || store.Source == "" || store.Project == "" {
+		return fmt.Errorf("supervisor.SpawnBehindShim(%s): store %+v needs a Dir, a Source and a Project", k, store)
 	}
 	args := append([]string{cmd.Args[0]}, shimargs.Args(store.Dir, store.Source, store.Project, cmd.Args[1:])...)
 	shimmed := &exec.Cmd{Path: cmd.Path, Args: args, Dir: cmd.Dir, Env: cmd.Env}
@@ -404,7 +404,7 @@ func (s *Supervisor) spawn(ctx context.Context, k Key, cmd *exec.Cmd, shim bool,
 		return fmt.Errorf("supervisor.Spawn(%s): %w", k, err)
 	}
 
-	backoff := NewRestartBackoff().b
+	backoff, sleep := NewRestartBackoff().b, restartSleep
 	m := &managedRun{shim: shim, out: out, settled: make(chan struct{})}
 	m.cfg = pexec.ProcessConfig{
 		ID:          k.String(),
@@ -433,7 +433,7 @@ func (s *Supervisor) spawn(ctx context.Context, k Key, cmd *exec.Cmd, shim bool,
 			}
 			delay := backoff.next()
 			daemonlog.Infof(k.logContext(), "supervisor: %s: exited unexpectedly (code %d); running again in %s", k, exitCode, delay)
-			time.Sleep(delay)
+			sleep(delay)
 			m.restart.Store(true)
 			return false // the watcher runs it again
 		},
@@ -460,6 +460,12 @@ func (s *Supervisor) firstRun(ctx context.Context, k Key, m *managedRun) error {
 
 // lookupProcess is procid.Lookup; a test replaces it.
 var lookupProcess = procid.Lookup
+
+// restartSleep is time.Sleep for the restart backoff; a test replaces
+// it to hold a backoff open until it has acted during it. Each spawn
+// reads it once, as it starts, so a backoff still under way when a
+// test ends never reads it while the next test replaces it.
+var restartSleep = time.Sleep
 
 // startRun starts a fresh managed process for m, records it, its PID
 // and, behind a shim, the shim's child, and watches it. The caller

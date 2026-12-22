@@ -66,8 +66,8 @@ The workspace lives at `/home/devm/<label>` on the guest — where
 `<label>` is the repo's explicit `label:` (if set) or defaults to the
 leaf of the Mac project directory. For a Mac project at
 `/Users/<you>/workspace/shelfmates`, the guest path is
-`/home/devm/shelfmates`. It's a devm-managed volume (its own git
-clone, hydrated via `repos:`), not a live mirror of the Mac checkout.
+`/home/devm/shelfmates`. It's the repo's own git clone on a devm-managed
+volume, not the Mac checkout.
 In Orca's "add remote project → Browse remote filesystem" picker,
 navigate to:
 

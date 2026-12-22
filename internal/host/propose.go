@@ -1,30 +1,20 @@
-// propose is the daemon-side entry point for "propose" requests — a
-// signal that <macCwd>/<kind> changed, carrying attribution only. The
-// actual bytes reach the daemon through the project's mutagen sync
-// session (see devm.yaml/devm.me.yaml sync setup in vm.go); this
-// handler never reads or writes the config file itself. It optionally
-// re-validates the file already on disk at <macCwd>/<kind> (macCwd
-// resolved from the state cache's ProjectRow) — schema.CheckUnknownKeys
-// + a strict (KnownFields) decode + schema.Config.Validate, the same
-// checks internal/config.Load applies to devm.yaml — and always
-// records attribution to <RuntimeDir>/<projectID>/last-proposal.json.
-// The Approve gate (Piece 1) fires on the next gated command as if a
-// human had edited the file.
+// propose records the Mac's `devm propose`: it scans the project's
+// config files at <macCwd> against the last-approved snapshot,
+// validates devm.yaml with the same checks internal/config.Load
+// applies (schema.CheckUnknownKeys, a strict decode,
+// schema.Config.Validate), and writes the changed files' attribution to
+// <RuntimeDir>/<projectID>/last-proposal.json. It never writes a config
+// file. The Approve gate fires on the next gated command as if a human
+// had edited the file. The host call Propose (host_vm.go) is its one
+// caller.
 //
-// Two callers share the recorder below (recordProposal), each passing
-// the source it stands for — the request never names one:
-//
-//   - A per-project HTTP listener (spawned at startVM) serves
-//     POST /propose for the guest. Softnet forwards guest TCP
-//     192.168.127.1:81 to this listener — see internal/softnet/egress.go's
-//     Propose branch and ProjectOps.startVM.
-//   - The host call Propose (host_vm.go) serves the Mac CLI.
+// The file also holds the per-project guest-API listener
+// (serveGuestAPIListener).
 package host
 
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -38,63 +28,38 @@ import (
 	"github.com/mdubb86/devm/internal/config"
 	"github.com/mdubb86/devm/internal/daemonlog"
 	"github.com/mdubb86/devm/internal/identity"
+	"github.com/mdubb86/devm/internal/render"
 	"github.com/mdubb86/devm/internal/route"
 	"github.com/mdubb86/devm/internal/sandbox/tart"
 	"github.com/mdubb86/devm/internal/schema"
 	"gopkg.in/yaml.v3"
 )
 
-// maxProposeBodyBytes caps a propose request body. Bodies are
-// metadata-only JSON now that bytes flow through mutagen sync; 1 MiB
-// is generous headroom against a runaway or malicious caller.
-const maxProposeBodyBytes = 1 << 20 // 1 MiB
-
-// proposeRequest carries attribution only. Which side issued the
-// signal is never read from the body: it is fixed by the caller that
-// received the request (see proposeSource).
+// proposeRequest is the attribution a proposal records.
 type proposeRequest struct {
 	Cwd    string `json:"cwd"`
 	Branch string `json:"branch"`
 	Reason string `json:"reason"`
 }
 
-// proposeSource is the side a proposal came from, decided by the
-// caller: the per-project guest-API listener is the guest, the host call
-// the CLI reaches over the daemon's user-permission-gated Unix socket is
-// the Mac.
-type proposeSource string
-
-const (
-	proposeFromGuest proposeSource = "guest"
-	proposeFromMac   proposeSource = "mac"
-)
-
-// proposableKinds is the ordered list of files a proposal can attribute
-// to. The daemon scans every one against its last-approved snapshot on
-// each propose call — the caller does not name a file.
-var proposableKinds = []string{"devm.yaml", "devm.me.yaml", "devm.sh", "devm.me.sh"}
-
-// recordProposal scans every proposable file at the project's macCwd
-// (resolved from cache) against the last-approved snapshot. Files that
-// diverged are attributed on last-proposal.json via WriteLastProposal;
-// nothing to attribute means "no changes since last approval". If
-// devm.yaml is among the changed files it's validated first — a
-// malformed devm.yaml surfaces as a 400 that names the file and error,
-// even when other files also changed. Missing files (mutagen sync
-// hasn't landed them) are simply not in the changed set — the signal
-// still records for whatever HAS landed. Returns the HTTP status +
-// body callers should write, and any internal (non-4xx) error for the
+// recordProposal scans every config file (render.ConfigFileNames) at the
+// project's macCwd (resolved from cache) against the last-approved
+// snapshot. Files that diverged are attributed on last-proposal.json
+// via WriteLastProposal; nothing to attribute means "no changes since
+// last approval". If devm.yaml is among the changed files it's
+// validated first — a malformed devm.yaml surfaces as a 400 that names
+// the file and error, even when other files also changed. A missing
+// file is not in the changed set. Returns the HTTP status + body
+// callers should write, and any internal (non-4xx) error for the
 // caller to log.
-func recordProposal(ctx context.Context, cfg identity.Config, cache *StateCache, projectName string, source proposeSource, req proposeRequest) (statusCode int, body string, err error) {
+func recordProposal(ctx context.Context, cfg identity.Config, cache *StateCache, projectName string, req proposeRequest) (statusCode int, body string, err error) {
 	row, _ := cache.ProjectRow(projectName)
 	macCwd := row.MacCwd
-	if macCwd == "" && source == proposeFromMac && req.Cwd != "" {
-		// Mac-side propose may run before startVM (the cache's
-		// MacCwd is empty until then). The CLI walked up cwd to find
-		// devm.yaml and passes that path in req.Cwd — trust it. The
-		// Unix socket is user-permission gated, so this isn't
-		// arbitrary network input. A guest's req.Cwd is a guest path
-		// and attribution only.
+	if macCwd == "" && req.Cwd != "" {
+		// Propose may run before startVM (the cache's MacCwd is empty
+		// until then). The CLI walked up cwd to find devm.yaml and
+		// passes that path in req.Cwd — trust it. The Unix socket is
+		// user-permission gated, so this isn't arbitrary network input.
 		macCwd = req.Cwd
 	}
 	if macCwd == "" {
@@ -103,32 +68,14 @@ func recordProposal(ctx context.Context, cfg identity.Config, cache *StateCache,
 			nil
 	}
 
-	// Guest-source propose is gated by `guest.propose:` in the applied
-	// config. Refuse with 403 if the gate is off or the applied config
-	// cannot be loaded to check it — same behavior regardless of which
-	// files the scan below finds to be changed.
-	if source == proposeFromGuest {
-		applied, gerr := loadGuestGates(cfg, projectName)
-		if gerr != nil {
-			return http.StatusForbidden, guestGateUnreadableMsg("propose", gerr),
-				fmt.Errorf("guest.propose gate for %s: refusing, applied config unreadable: %w", projectName, gerr)
-		}
-		if !applied.GuestProposeAllowed() {
-			return http.StatusForbidden,
-				"propose: guest.propose is disabled in the applied devm.yaml — the Mac side is not accepting proposal signals from the guest",
-				nil
-		}
-	}
-
-	// Load the on-disk bytes for each kind once. A file missing from
-	// the sync isn't an error — it just can't be in the changed set.
-	onDisk := make(map[string][]byte, len(proposableKinds))
-	for _, kind := range proposableKinds {
+	// Load the on-disk bytes for each kind once. A missing file isn't
+	// an error — it just can't be in the changed set.
+	onDisk := make(map[string][]byte, len(render.ConfigFileNames))
+	for _, kind := range render.ConfigFileNames {
 		b, present, readErr := config.ReadOptional(filepath.Join(macCwd, kind))
 		switch {
 		case errors.Is(readErr, config.ErrRefusedConfigFile):
-			// The message names the Mac path; the guest gets the file's
-			// name only.
+			// The error names the full path; the answer names the file.
 			return http.StatusConflict, fmt.Sprintf("propose: devm will not read %s (not a regular file, or over %d bytes); replace it", kind, config.MaxConfigFileBytes), nil
 		case readErr != nil:
 			return http.StatusInternalServerError,
@@ -137,8 +84,7 @@ func recordProposal(ctx context.Context, cfg identity.Config, cache *StateCache,
 		case present:
 			onDisk[kind] = b
 		default:
-			// Not on disk yet — sync may not have landed. Skip it
-			// silently; the signal still records any other changes.
+			// An optional file the project does not have.
 		}
 	}
 
@@ -172,8 +118,8 @@ func recordProposal(ctx context.Context, cfg identity.Config, cache *StateCache,
 
 	// Diff each on-disk file against the approved snapshot. Kinds
 	// that diverged make up the attribution set.
-	changed := make([]string, 0, len(proposableKinds))
-	for _, kind := range proposableKinds {
+	changed := make([]string, 0, len(render.ConfigFileNames))
+	for _, kind := range render.ConfigFileNames {
 		bytesOnDisk, ok := onDisk[kind]
 		if !ok {
 			continue
@@ -198,13 +144,12 @@ func recordProposal(ctx context.Context, cfg identity.Config, cache *StateCache,
 		Branch:    req.Branch,
 		Reason:    req.Reason,
 		Timestamp: time.Now().UTC().Format(time.RFC3339),
-		Source:    string(source),
 		Kinds:     changed,
 	}); werr != nil {
 		return http.StatusInternalServerError, fmt.Sprintf("propose: metadata: %v", werr),
 			fmt.Errorf("propose: metadata for %s: %w", projectName, werr)
 	}
-	daemonlog.Infof(ctx, "propose: %s: recorded a proposal from the %s (changed: %s)", projectName, source, strings.Join(changed, ", "))
+	daemonlog.Infof(ctx, "propose: %s: recorded a proposal (changed: %s)", projectName, strings.Join(changed, ", "))
 
 	return http.StatusOK, fmt.Sprintf("propose: recorded — changed: %s; approve it on the Mac with `devm approve`\n", strings.Join(changed, ", ")), nil
 }
@@ -247,53 +192,6 @@ func yamlDecodeStrict(data []byte, into any) error {
 	return dec.Decode(into)
 }
 
-// decodeProposeBody reads r's body (capped at maxProposeBodyBytes)
-// into a proposeRequest, writing a 400 to w on failure. The bool
-// return reports whether decoding succeeded — callers stop on false.
-func decodeProposeBody(w http.ResponseWriter, r *http.Request) (proposeRequest, bool) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxProposeBodyBytes)
-	var req proposeRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, fmt.Sprintf("propose: decode body: %v", err), http.StatusBadRequest)
-		return proposeRequest{}, false
-	}
-	return req, true
-}
-
-// writeProposalResult applies recordProposal's outcome to w, logging
-// any internal error through daemonlog.Errorf first.
-func writeProposalResult(ctx context.Context, w http.ResponseWriter, statusCode int, body string, err error) {
-	if err != nil {
-		daemonlog.Errorf(ctx, "host: %v", err)
-	}
-	switch statusCode {
-	case http.StatusOK:
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.WriteHeader(statusCode)
-		_, _ = w.Write([]byte(body))
-	default:
-		http.Error(w, body, statusCode)
-	}
-}
-
-// handleProposeForProject returns the per-project POST /propose
-// handler serving the guest side. Route registered by vm.go's
-// startVM wiring, on the project's softnet listener.
-func handleProposeForProject(cfg identity.Config, cache *StateCache, projectName string) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "propose: POST only", http.StatusMethodNotAllowed)
-			return
-		}
-		req, ok := decodeProposeBody(w, r)
-		if !ok {
-			return
-		}
-		statusCode, body, err := recordProposal(r.Context(), cfg, cache, projectName, proposeFromGuest, req)
-		writeProposalResult(r.Context(), w, statusCode, body, err)
-	})
-}
-
 // guestAPIListeners tracks each running project's per-project guest-API
 // HTTP listener so stopVM can close it by project name.
 var guestAPIListeners sync.Map // projectName -> net.Listener
@@ -304,9 +202,6 @@ var guestAPIListeners sync.Map // projectName -> net.Listener
 // selects the handler:
 //   - POST /pop                 — open a file on the Mac (filestash
 //     URL, or the preview server for HTML files).
-//   - POST /resolve             — translate a guest path to its
-//     Mac-side mirror path.
-//   - POST /propose             — edit signal.
 //   - POST /passthrough         — passthrough-window request pending
 //     human approval.
 //   - POST /refresh-bundle      — devm upgrade: rebuild and re-ship
@@ -324,10 +219,6 @@ func serveGuestAPIListener(ln net.Listener, cfg identity.Config, cache *StateCac
 	mux.HandleFunc("/pop", func(w http.ResponseWriter, r *http.Request) {
 		handlePop(w, r, cfg, pops, projectName)
 	})
-	mux.HandleFunc("/resolve", func(w http.ResponseWriter, r *http.Request) {
-		handleResolve(w, r, cfg, projectName)
-	})
-	mux.Handle("/propose", handleProposeForProject(cfg, cache, projectName))
 	mux.Handle("/passthrough", handlePassthroughRequestForProject(cfg, cache, projectName))
 	mux.Handle("/refresh-bundle", handleRefreshBundleForProject(cfg, cache, tr, locks, starts, projectName))
 	registerRecipesRoutes(mux, rc.open)

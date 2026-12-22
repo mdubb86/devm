@@ -4,14 +4,16 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/mdubb86/devm/internal/guestpath"
 )
 
 // WrapperInput drives RenderWrapper. FunctionName is required; the
 // zero value of every other field is a valid "no op" (no env exports,
 // no PATH prepend, no cd). DevmShPath / DevmMeShPath default to the
-// guest install paths when empty, so guest callers don't need to set
-// them; host-side callers pass the Mac project root's devm.sh /
-// devm.me.sh instead. ScriptsDirArg, when set, takes both from the
+// approved copies the bundle installs in the guest (/opt/devm) when
+// empty, so guest callers don't need to set them; host-side callers
+// pass the Mac project root's devm.sh / devm.me.sh instead. ScriptsDirArg, when set, takes both from the
 // directory the script's first argument names instead, shifting it off
 // before the function's: a script rendered on one machine and run on
 // another names no path on either.
@@ -30,11 +32,6 @@ type WrapperInput struct {
 const (
 	DevmSH   = "devm.sh"
 	DevmMeSH = "devm.me.sh"
-)
-
-const (
-	guestDevmSH   = "/home/devm/" + DevmSH
-	guestDevmMeSH = "/home/devm/" + DevmMeSH
 )
 
 // RenderWrapper produces a bash script body that sources the project's
@@ -71,11 +68,11 @@ func RenderWrapper(in WrapperInput) (string, error) {
 	} else {
 		devmSh := in.DevmShPath
 		if devmSh == "" {
-			devmSh = guestDevmSH
+			devmSh = guestpath.DevmScript
 		}
 		devmMeSh := in.DevmMeShPath
 		if devmMeSh == "" {
-			devmMeSh = guestDevmMeSH
+			devmMeSh = guestpath.DevmMeScript
 		}
 		fmt.Fprintf(&b, "source \"%s\"\n", bashEscape(devmSh))
 		fmt.Fprintf(&b, "[ -f \"%[1]s\" ] && source \"%[1]s\"\n", bashEscape(devmMeSh))

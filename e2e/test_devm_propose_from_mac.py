@@ -35,5 +35,4 @@ def test_mac_side_propose_records_metadata(workspace, devm, sandbox_name):
     )
     assert meta_path.exists(), f"no last-proposal.json at {meta_path}"
     meta = json.loads(meta_path.read_text())
-    assert meta["source"] == "mac", meta
     assert meta["reason"] == "add x", meta

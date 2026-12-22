@@ -51,7 +51,7 @@ func (pc *projectConfigs) validate(macCwd string) *hostv1.ValidateProjectRespons
 // RunFunction answers what `devm run` runs on the Mac (projectConfigs.
 // runFunction), saying first when it waits for the project's lock.
 func (s *hostService) RunFunction(req *hostv1.RunFunctionRequest, stream hostv1.HostService_RunFunctionServer) error {
-	if err := projectname.ValidID(req.GetProject()); err != nil {
+	if err := projectname.ValidProjectName(req.GetProject()); err != nil {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
 	if req.GetFunction() == "" {

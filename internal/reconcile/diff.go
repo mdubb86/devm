@@ -167,19 +167,17 @@ const (
 	// between old and new config. One Change per changed volume per
 	// field: Op=OpAdd/OpRemove for whole-entry add/remove (Key=volume
 	// name, Old/New=guest path), Op=OpMutate per changed field on a
-	// volume present in both (Field="path"/"label"/"ignore").
-	// Bucket: BucketLive — volumes hydrate via mutagen sync against an
-	// already-provisioned guest directory, no VM cycle needed.
+	// volume present in both (Field="path"/"size").
+	// Bucket: BucketRestartVM — a volume is a disk image attached at
+	// `tart run` and mounted by the start's volumes stage.
 	KindVolumeChange
 	// KindRepoChange fires when Config.Repos differs between old and
 	// new config. One Change per changed repo entry per field:
 	// Op=OpAdd/OpRemove for whole-entry add/remove (Key=repo name),
 	// Op=OpMutate per changed field on a repo present in both
-	// (Field="URL"/"Secret"/"Label"/"Volume"/"Primary"/"Ignore").
-	// Bucket: BucketRestartVM for URL/Secret (iron-proxy clones the
-	// repo at VM boot using these values); BucketLive for every other
-	// field (label/ignore/volume/primary only affect the mutagen
-	// session, not the clone). See Change.Bucket().
+	// (Field="URL"/"Secret"/"Label"/"Primary"/"Size").
+	// Bucket: BucketRestartVM — a repo is a disk image attached at
+	// `tart run`, mounted and cloned into by the start's stages.
 	KindRepoChange
 	// KindCommandsChange fires when a repo's `commands:` list differs
 	// between old and new config. One Change per added/removed function
@@ -196,7 +194,7 @@ const (
 	// earlier daemon build and routes through the same live bundle-pipe
 	// path a config-derived change would take.
 	KindBundleRefresh
-	// KindGuestGateChange fires once per guest: gate (Key = "propose" or
+	// KindGuestGateChange fires once per guest: gate (Key =
 	// "passthrough") whose effective value differs. Nothing runs in the
 	// guest: the daemon's guest-request gates read the applied config,
 	// so recording the change in the snapshot is the whole apply.
@@ -303,11 +301,8 @@ var changeBucket = map[ChangeKind]Bucket{
 	// Synthetic heal signal — same bucket as the rest of the
 	// egress-restart family since it's applied the same way.
 	KindIronProxyDown: BucketEgressRestart,
-	// Volumes hydrate via mutagen sync against an already-provisioned
-	// guest directory — no VM cycle needed. Repo URL/Secret overrides
-	// this default; see Change.Bucket().
-	KindVolumeChange: BucketLive,
-	KindRepoChange:   BucketLive,
+	KindVolumeChange:  BucketRestartVM,
+	KindRepoChange:    BucketRestartVM,
 	// Commands are declarative dispatch metadata (the run <name>
 	// manifest), not a boot-time script — a live bundle rebuild
 	// carries the change, no VM cycle needed.
@@ -337,64 +332,31 @@ type Change struct {
 	New     string // formatted new value; empty for removes
 	Detail  string // freeform extra info for the formatter
 
-	// Op, Field, OldValue, and NewValue are populated on KindRepoChange
-	// and KindVolumeChange entries: Op categorizes the entry as an
-	// add/remove of a whole map key or a mutation of one field on a key
-	// present in both old and new; Field names that field (e.g. "URL",
-	// "path"); OldValue/NewValue carry the typed field value (not the
-	// formatted Old/New strings) for consumers that need the raw data
-	// (e.g. apply-live's mutagen/repo-clone handling).
+	// Op, OldValue and NewValue are populated on KindRepoChange,
+	// KindVolumeChange and KindCommandsChange entries, Field on
+	// KindRepoChange and KindVolumeChange only: Op categorizes the entry
+	// as an add/remove of a whole map key (or command name) or a
+	// mutation of one field on a key present in both old and new; Field
+	// names that field (e.g. "URL", "path"); OldValue/NewValue carry the
+	// typed value (not the formatted Old/New strings) — the entry, the
+	// field's value, or the command name.
 	Op                 Op
 	Field              string
 	OldValue, NewValue any
 
-	// RepoBefore/RepoAfter and VolumeBefore/VolumeAfter carry the whole
-	// repos.<name>/volumes.<name> entry (not just the one field named by
-	// Field) on OpMutate KindRepoChange/KindVolumeChange entries.
-	// apply-live's session management needs the full entry — Path,
-	// Label, Ignore, URL, Secret — to resolve a session's name and
-	// mirror path regardless of which single field triggered the diff
-	// (e.g. an Ignore-only mutation still needs Label/Path to name the
-	// session it recreates). RepoBefore is also set on KindOriginChange,
+	// RepoBefore is set on KindOriginChange: old's repos.<name> entry,
 	// naming the checkout whose origin changes. nil for every other
-	// ChangeKind and for OpAdd/OpRemove, which already carry the whole
-	// entry via OldValue/NewValue.
-	RepoBefore, RepoAfter     *schema.RepoConfig
-	VolumeBefore, VolumeAfter *schema.Volume
+	// ChangeKind.
+	RepoBefore *schema.RepoConfig
 
 	// Repo names the owning repo on a KindCommandsChange entry (paired
 	// with Key, the command name); empty for every other ChangeKind.
 	Repo string
-
-	// PrimaryRepo marks a KindRepoChange to the repo that is primary
-	// (schema.PrimaryRepoName) in the old or the new config.
-	PrimaryRepo bool
 }
 
-// Bucket returns the bucket this Change belongs to. Most kinds route
-// solely on Kind (see changeBucket); KindRepoChange is the one
-// exception — a URL or Secret mutation requires an iron-proxy /
-// VM-boot re-clone (BucketRestartVM) while every other repo field only
-// affects the live mutagen session (BucketLive, changeBucket's
-// default for KindRepoChange).
-func (c Change) Bucket() Bucket {
-	if c.Kind == KindRepoChange && (c.Field == "URL" || c.Field == "Secret") {
-		return BucketRestartVM
-	}
-	if c.Kind == KindRepoChange && c.touchesPrimaryWorkspace() {
-		return BucketRestartVM
-	}
-	return c.Kind.Bucket()
-}
-
-// touchesPrimaryWorkspace reports whether c adds, removes or changes
-// the primary repo (any field), or toggles `primary:` on any repo. The
-// primary is the guest workspace ($WORKSPACE); a live apply refuses a
-// URL-less repo and does not move the workspace, so a restart
-// provisions the change.
-func (c Change) touchesPrimaryWorkspace() bool {
-	return c.PrimaryRepo || c.Field == "Primary"
-}
+// Bucket returns the bucket this Change belongs to (its Kind's; see
+// changeBucket).
+func (c Change) Bucket() Bucket { return c.Kind.Bucket() }
 
 // FlavorKind names the recreate flavor required to apply a set of changes.
 type FlavorKind int
@@ -551,7 +513,6 @@ func computeGuestGateChanges(old, new schema.Config) []Change {
 		key      string
 		old, new bool
 	}{
-		{"propose", old.GuestProposeAllowed(), new.GuestProposeAllowed()},
 		{"passthrough", old.GuestPassthroughAllowed(), new.GuestPassthroughAllowed()},
 	} {
 		if g.old != g.new {
@@ -801,8 +762,8 @@ func computePackagesChange(old, new schema.Config) []Change {
 // computeVolumeChanges emits one KindVolumeChange per changed
 // Config.Volumes entry. A key present in exactly one of old/new emits
 // a single OpAdd/OpRemove Change; a key present in both emits one
-// OpMutate Change per changed field (path, label, ignore). Sorted by
-// name for deterministic output.
+// OpMutate Change per changed field (path, size). Sorted by name for
+// deterministic output.
 func computeVolumeChanges(old, new schema.Config) []Change {
 	var out []Change
 	for _, n := range unionVolumeNames(old.Volumes, new.Volumes) {
@@ -828,20 +789,12 @@ func volumeFieldChanges(name string, o, n schema.Volume) []Change {
 	var out []Change
 	if o.Path != n.Path {
 		out = append(out, Change{Kind: KindVolumeChange, Op: OpMutate, Key: name, Field: "path",
-			Old: o.Path, New: n.Path, OldValue: o.Path, NewValue: n.Path,
-			VolumeBefore: &o, VolumeAfter: &n})
+			Old: o.Path, New: n.Path, OldValue: o.Path, NewValue: n.Path})
 	}
-	if !stringPtrEqual(o.Label, n.Label) {
-		out = append(out, Change{Kind: KindVolumeChange, Op: OpMutate, Key: name, Field: "label",
-			Old: formatStringPtr(o.Label), New: formatStringPtr(n.Label),
-			OldValue: o.Label, NewValue: n.Label,
-			VolumeBefore: &o, VolumeAfter: &n})
-	}
-	if !stringSliceEqual(o.Ignore, n.Ignore) {
-		out = append(out, Change{Kind: KindVolumeChange, Op: OpMutate, Key: name, Field: "ignore",
-			Old: strings.Join(o.Ignore, ","), New: strings.Join(n.Ignore, ","),
-			OldValue: o.Ignore, NewValue: n.Ignore,
-			VolumeBefore: &o, VolumeAfter: &n})
+	if o.CapBytes() != n.CapBytes() {
+		out = append(out, Change{Kind: KindVolumeChange, Op: OpMutate, Key: name, Field: "size",
+			Old: formatStringPtr(o.Size), New: formatStringPtr(n.Size),
+			OldValue: o.Size, NewValue: n.Size})
 	}
 	return out
 }
@@ -849,72 +802,53 @@ func volumeFieldChanges(name string, o, n schema.Volume) []Change {
 // computeRepoChanges emits one KindRepoChange per changed
 // Config.Repos entry. A key present in exactly one of old/new emits a
 // single OpAdd/OpRemove Change; a key present in both emits one
-// OpMutate Change per changed field (URL, Secret, Label, Volume,
-// Primary, Ignore). Sorted by name for deterministic output.
+// OpMutate Change per changed field (URL, Secret, Label, Primary,
+// Size). Sorted by name for deterministic output.
 func computeRepoChanges(old, new schema.Config) []Change {
 	var out []Change
-	oldPrimary, newPrimary := schema.PrimaryRepoName(old.Repos), schema.PrimaryRepoName(new.Repos)
 	for _, n := range unionRepoNames(old.Repos, new.Repos) {
 		oldRepo, oldOk := old.Repos[n]
 		newRepo, newOk := new.Repos[n]
-		var changes []Change
 		switch {
 		case !oldOk && newOk:
-			changes = []Change{{Kind: KindRepoChange, Op: OpAdd, Key: n, NewValue: newRepo}}
+			out = append(out, Change{Kind: KindRepoChange, Op: OpAdd, Key: n, NewValue: newRepo})
 		case oldOk && !newOk:
-			changes = []Change{{Kind: KindRepoChange, Op: OpRemove, Key: n, OldValue: oldRepo}}
+			out = append(out, Change{Kind: KindRepoChange, Op: OpRemove, Key: n, OldValue: oldRepo})
 		default:
-			changes = repoFieldChanges(n, oldRepo, newRepo)
+			out = append(out, repoFieldChanges(n, oldRepo, newRepo)...)
 		}
-		for i := range changes {
-			changes[i].PrimaryRepo = n == oldPrimary || n == newPrimary
-		}
-		out = append(out, changes...)
 	}
 	return out
 }
 
 // repoFieldChanges diffs a single repo present in both old and new,
 // emitting one OpMutate Change per field that differs. Field names
-// match the RepoConfig Go field names (not the yaml tags) so
-// Change.Bucket()'s URL/Secret check and any downstream apply-live
-// switch can compare against them directly.
+// match the RepoConfig Go field names (not the yaml tags).
 func repoFieldChanges(name string, o, n schema.RepoConfig) []Change {
 	var out []Change
 	if !stringPtrEqual(o.URL, n.URL) {
 		out = append(out, Change{Kind: KindRepoChange, Op: OpMutate, Key: name, Field: "URL",
 			Old: formatStringPtr(o.URL), New: formatStringPtr(n.URL),
-			OldValue: o.URL, NewValue: n.URL,
-			RepoBefore: &o, RepoAfter: &n})
+			OldValue: o.URL, NewValue: n.URL})
 	}
 	if o.Secret != n.Secret {
 		out = append(out, Change{Kind: KindRepoChange, Op: OpMutate, Key: name, Field: "Secret",
-			Old: o.Secret, New: n.Secret, OldValue: o.Secret, NewValue: n.Secret,
-			RepoBefore: &o, RepoAfter: &n})
+			Old: o.Secret, New: n.Secret, OldValue: o.Secret, NewValue: n.Secret})
 	}
 	if !stringPtrEqual(o.Label, n.Label) {
 		out = append(out, Change{Kind: KindRepoChange, Op: OpMutate, Key: name, Field: "Label",
 			Old: formatStringPtr(o.Label), New: formatStringPtr(n.Label),
-			OldValue: o.Label, NewValue: n.Label,
-			RepoBefore: &o, RepoAfter: &n})
-	}
-	if !boolPtrEqual(o.Volume, n.Volume) {
-		out = append(out, Change{Kind: KindRepoChange, Op: OpMutate, Key: name, Field: "Volume",
-			Old: formatBoolPtr(o.Volume), New: formatBoolPtr(n.Volume),
-			OldValue: o.Volume, NewValue: n.Volume,
-			RepoBefore: &o, RepoAfter: &n})
+			OldValue: o.Label, NewValue: n.Label})
 	}
 	if !boolPtrEqual(o.Primary, n.Primary) {
 		out = append(out, Change{Kind: KindRepoChange, Op: OpMutate, Key: name, Field: "Primary",
 			Old: formatBoolPtr(o.Primary), New: formatBoolPtr(n.Primary),
-			OldValue: o.Primary, NewValue: n.Primary,
-			RepoBefore: &o, RepoAfter: &n})
+			OldValue: o.Primary, NewValue: n.Primary})
 	}
-	if !stringSliceEqual(o.Ignore, n.Ignore) {
-		out = append(out, Change{Kind: KindRepoChange, Op: OpMutate, Key: name, Field: "Ignore",
-			Old: strings.Join(o.Ignore, ","), New: strings.Join(n.Ignore, ","),
-			OldValue: o.Ignore, NewValue: n.Ignore,
-			RepoBefore: &o, RepoAfter: &n})
+	if o.CapBytes() != n.CapBytes() {
+		out = append(out, Change{Kind: KindRepoChange, Op: OpMutate, Key: name, Field: "Size",
+			Old: formatStringPtr(o.Size), New: formatStringPtr(n.Size),
+			OldValue: o.Size, NewValue: n.Size})
 	}
 	return out
 }

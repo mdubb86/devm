@@ -66,9 +66,7 @@ func (s *hostService) StartProject(req *hostv1.StartProjectRequest, stream hostv
 	project := req.GetProject()
 	// A refusal carries the settle revision as the result does: the
 	// start did no work, and the operator decides on the address.
-	// The name reaches mutagen session selectors (volume sync, repo
-	// clone), where a ',' or '=' would widen what they match.
-	if err := projectname.ValidSessionProject(project); err != nil {
+	if err := projectname.ValidProjectName(project); err != nil {
 		return s.watch.settledStatus(status.Error(codes.InvalidArgument, err.Error()))
 	}
 	if err := checkMacCwd(req.GetMacCwd()); err != nil {
@@ -283,6 +281,9 @@ func (q *eventQueue[E]) take() []E {
 // start's stream carries the CANCELLED result once its cleanup is done.
 func (s *hostService) CancelStart(ctx context.Context, req *hostv1.CancelStartRequest) (*hostv1.CancelStartResponse, error) {
 	project := req.GetProject()
+	if err := projectname.ValidProjectName(project); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 	if !s.reg.cancelStart(project) {
 		return nil, status.Errorf(codes.NotFound, "no start is running for %s", project)
 	}

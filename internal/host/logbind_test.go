@@ -92,7 +92,7 @@ func TestStartProject_RecordsCarryTheProject(t *testing.T) {
 	records := captureRecords(t)
 	f := newHostServiceFixture(t)
 	f.guest.onScript = failRunUser
-	f.ops.teardownFlushErr = errors.New("flush boom")
+	f.ops.deleteErr = errors.New("delete boom")
 
 	stream, err := f.client.StartProject(t.Context(), f.req)
 	require.NoError(t, err)
@@ -100,7 +100,7 @@ func TestStartProject_RecordsCarryTheProject(t *testing.T) {
 	<-f.returned
 
 	assertAllAbout(t, records, startTestProject, "start: "+startTestProject+": provisioning")
-	assert.Equal(t, []string{startTestProject}, projectsOf(t, records(), "flush sessions before teardown"))
+	assert.Equal(t, []string{startTestProject}, projectsOf(t, records(), "delete boom"))
 	assert.NotEmpty(t, projectsOf(t, records(), "rolling back"))
 }
 

@@ -150,10 +150,9 @@ func (m Meta) EffectiveMode() wire.SnapshotMode {
 	return m.Mode
 }
 
-// EntryDir returns the per-entry snapshot directory, sibling to the
-// project's volumes mirror. The path matches the volumes mirror
-// layout — <RuntimeDir>/<projectID>/... — with no interposed
-// "projects/" segment.
+// EntryDir returns the per-entry snapshot directory, beside the
+// project's volume images in <RuntimeDir>/<projectID>/, with no
+// interposed "projects/" segment.
 //
 // Both names become path segments, so each must be exactly one segment
 // that stays put: entryName follows schema.CheckSnapshotName, and

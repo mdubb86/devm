@@ -1,20 +1,16 @@
-"""174: a plain scratch `volumes:` entry coexists with a repo-hydrated
-`repos:` secondary (`volume: true`).
+"""174: a plain scratch `volumes:` entry coexists with a `repos:`
+secondary.
 
-A repo secondary that wants its own Mac mirror lives in the `repos:`
-map with `volume: true` (schema.Volume has no Repo field). This pins
-that both coexist correctly in one project: the scratch volume stays
-empty in the guest on cold-start and persists a guest-written sentinel
-across a teardown + restart cycle (via its Mac mirror, not VM disk
-persistence), while the repo secondary is cloned in the guest and its
-own mirror holds the clone content.
+Each lives on its own volume image. This pins that both coexist
+correctly in one project: the scratch volume is empty in the guest on
+cold-start and keeps a guest-written sentinel across a teardown +
+restart cycle, while the repo secondary is cloned in the guest and its
+clone survives the same cycle.
 """
 from __future__ import annotations
 import subprocess
 
 import pytest
-
-from helpers.mutagen_e2e import flush_all, mirror_path
 
 pytestmark = pytest.mark.devm
 
@@ -35,7 +31,6 @@ def test_scratch_and_repo_volumes_coexist(devm, workspace):
             },
             "secondary": {
                 "url": SECONDARY_URL,
-                "volume": True,
             },
         },
         volumes={"scratch": "/var/lib/scratch"},
@@ -48,7 +43,8 @@ def test_scratch_and_repo_volumes_coexist(devm, workspace):
     )
     assert r.returncode == 0, f"cold-start failed:\n{r.stderr.decode()}"
 
-    # Scratch volume: empty on cold-start (never hydrated).
+    # Scratch volume: empty on cold-start; the mount script removes an
+    # empty lost+found.
     r = subprocess.run(
         [devm.path, "shell", "--", "ls", "/var/lib/scratch"],
         cwd=str(workspace.path), capture_output=True, timeout=60,
@@ -68,18 +64,13 @@ def test_scratch_and_repo_volumes_coexist(devm, workspace):
         f"secondary Spoon-Knife tree missing index.html; got:\n{r.stdout.decode()}"
     )
 
-    # Write a sentinel into scratch, flush all sessions to their
-    # Mac mirrors, then teardown + restart.
+    # Write a sentinel into scratch, then teardown + restart.
     r = subprocess.run(
         [devm.path, "shell", "--", "sudo", "sh", "-c",
          "echo hi > /var/lib/scratch/sentinel"],
         cwd=str(workspace.path), capture_output=True, timeout=60,
     )
     assert r.returncode == 0, r.stderr.decode()
-
-    flush_all(workspace.vm_name)
-    assert (mirror_path(workspace.vm_name, "scratch") / "sentinel").exists()
-    assert (mirror_path(workspace.vm_name, secondary_label) / "index.html").exists()
 
     devm.teardown(yes=True, timeout=60)
 
@@ -89,8 +80,6 @@ def test_scratch_and_repo_volumes_coexist(devm, workspace):
     )
     assert r.returncode == 0, f"restart cold-start failed:\n{r.stderr.decode()}"
 
-    flush_all(workspace.vm_name)
-
     # Scratch persisted the sentinel and nothing else appeared.
     r = subprocess.run(
         [devm.path, "shell", "--", "ls", "/var/lib/scratch"],
@@ -99,8 +88,7 @@ def test_scratch_and_repo_volumes_coexist(devm, workspace):
     assert r.returncode == 0, r.stderr.decode()
     assert r.stdout.decode().strip() == "sentinel"
 
-    # Repo secondary's clone survived too (re-synced from its Mac
-    # mirror, never re-cloned or wiped).
+    # Repo secondary's clone survived too.
     r = subprocess.run(
         [devm.path, "shell", "--", "ls", f"/home/devm/{secondary_label}"],
         cwd=str(workspace.path), capture_output=True, timeout=60,

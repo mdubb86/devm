@@ -134,21 +134,31 @@ func TestBuildRunScript_ForwardsArgsViaAtSign(t *testing.T) {
 	assert.Contains(t, got, "cd \"/home/devm/jirav\"")
 }
 
+// TestBuildRunScript_SourcesOptDevm pins that a run sources the approved
+// config scripts the provisioning bundle writes under /opt/devm; the
+// guest has no other copy of devm.sh.
+func TestBuildRunScript_SourcesOptDevm(t *testing.T) {
+	got := buildRunScript("/home/devm/jirav", "run_tests")
+	assert.Contains(t, got, "source \"/opt/devm/devm.sh\"\n")
+	assert.Contains(t, got, "[ -f \"/opt/devm/devm.me.sh\" ] && source \"/opt/devm/devm.me.sh\"\n")
+	assert.NotContains(t, got, "/home/devm/devm")
+}
+
 // TestRun_ForwardsArgsToFunction is the end-to-end proof that bash
 // receives the extra argv elements as $1..$N and the embedded `"$@"`
 // hands them to the user function. We stub devm.sh with a function
 // that echoes its args and point devm's sourcing path at the stub
 // via a bash -c front-end — the test does NOT exec the real
-// /home/devm/devm.sh (which doesn't exist on the Mac test host).
+// /opt/devm/devm.sh (which doesn't exist on the Mac test host).
 func TestRun_ForwardsArgsToFunction(t *testing.T) {
 	base := resolvedTempDir(t)
 	repoDir := filepath.Join(base, "repo")
 	require.NoError(t, os.MkdirAll(repoDir, 0o755))
 
-	// Shadow /home/devm/devm.sh resolution by writing a bash wrapper
+	// Shadow /opt/devm/devm.sh resolution by writing a bash wrapper
 	// that re-execs /bin/bash with an overlay script replacing the
 	// sourced path. Simpler: build devm, write a devm.sh fixture,
-	// and have the test override the hardcoded /home/devm path by
+	// and have the test override the hardcoded /opt/devm path by
 	// symlinking it in a chroot — too much. Instead unit-test the
 	// script-building here and rely on this subprocess test only to
 	// cover arg plumbing through syscall.Exec.

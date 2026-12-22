@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/mdubb86/devm/internal/identity"
-	"github.com/mdubb86/devm/internal/mutagen"
 	"github.com/mdubb86/devm/internal/sandbox/tart"
 	"github.com/mdubb86/devm/internal/schema"
 	"github.com/mdubb86/devm/internal/wire"
@@ -91,14 +90,11 @@ func TestStateWatchdog_Warmup_RepairsIronProxyForRunningVM(t *testing.T) {
 	withNoProxyListenerRetryDelay(t)
 
 	cache := NewStateCache()
-	cache.SetMutagenDaemonPID(1234)
 	seedCacheRows(identity.Prod, cache)
 
 	var vmStateAtRepair *VMState
 	fake := &fakeGroundTruth{
-		Projects:     KnownProjectNamesForWatchdog(identity.Prod),
-		DataDir:      "/tmp/mutagen-data",
-		MutagenPIDFn: func(string) (int, error) { return 1234, nil },
+		Projects: KnownProjectNamesForWatchdog(identity.Prod),
 		TartListFn: func(context.Context) ([]tart.VM, error) {
 			return []tart.VM{{Name: "p", Running: true}}, nil
 		},
@@ -111,7 +107,6 @@ func TestStateWatchdog_Warmup_RepairsIronProxyForRunningVM(t *testing.T) {
 			return true, nil
 		},
 		ProxyListenerHealthFn: func(context.Context, string) bool { return true },
-		MutagenSessionsFn:     func(context.Context, string) ([]mutagen.SyncSession, error) { return nil, nil },
 	}
 	require.Equal(t, []string{"p"}, fake.Projects)
 

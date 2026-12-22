@@ -34,15 +34,11 @@ func NewStateWatchdog(cache *StateCache, gt GroundTruth, checks []Check, tick ti
 // newStateWatchdogChecks returns the daemon's check set in run order.
 // The vm check runs first so the iron-proxy repair, which only respawns
 // for a project whose cached VMState is running, sees this pass's VM
-// state — at boot the seeded rows have none yet. The mutagen-sessions
-// check runs after the mutagen check, which records whether the mutagen
-// daemon is up this pass.
+// state — at boot the seeded rows have none yet.
 func newStateWatchdogChecks() []Check {
 	return []Check{
 		NewVMCheck(),
 		NewIronProxyCheck(),
-		NewMutagenCheck(),
-		NewMutagenSessionsCheck(),
 		NewApproveCheck(),
 		NewProxyListenerCheck(),
 	}

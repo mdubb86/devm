@@ -1,6 +1,7 @@
 package reconcile
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -1118,7 +1119,7 @@ func TestComputeAllChanges_SnapshotFieldDeltas(t *testing.T) {
 func TestComputeAllChanges_GuestGateChange(t *testing.T) {
 	off, on := false, true
 	old := schema.Config{Project: schema.Project{Name: "p"}, Guest: schema.Guest{Passthrough: &off}}
-	new := schema.Config{Project: schema.Project{Name: "p"}, Guest: schema.Guest{Propose: &on, Passthrough: &on}}
+	new := schema.Config{Project: schema.Project{Name: "p"}, Guest: schema.Guest{Passthrough: &on}}
 
 	changes, err := ComputeAllChanges(old, new, t.TempDir(), t.TempDir(), nil, nil, nil, "", "")
 	require.NoError(t, err)
@@ -1271,4 +1272,64 @@ func filterKind(changes []Change, k ChangeKind) []Change {
 		}
 	}
 	return out
+}
+
+// Repos and volumes live on disk images attached at `tart run`, so
+// every change to their storage applies at the next start.
+func TestBucket_VolumeAndRepoChangesRestart(t *testing.T) {
+	url := "git@example.com:a/lib.git"
+	vol := func(path string, size *string) schema.Config {
+		return schema.Config{Volumes: map[string]schema.Volume{"data": {Path: path, Size: size}}}
+	}
+	repo := func(r schema.RepoConfig) schema.Config {
+		return schema.Config{Repos: map[string]schema.RepoConfig{"lib": r}}
+	}
+	cases := map[string][2]schema.Config{
+		"volume add":    {{}, vol("/data", nil)},
+		"volume remove": {vol("/data", nil), {}},
+		"volume path":   {vol("/data", nil), vol("/srv/data", nil)},
+		"volume size":   {vol("/data", nil), vol("/data", strPtr("20G"))},
+		"repo add":      {{}, repo(schema.RepoConfig{URL: &url})},
+		"repo remove":   {repo(schema.RepoConfig{URL: &url}), {}},
+		"repo label":    {repo(schema.RepoConfig{URL: &url}), repo(schema.RepoConfig{URL: &url, Label: strPtr("libx")})},
+		"repo size":     {repo(schema.RepoConfig{URL: &url}), repo(schema.RepoConfig{URL: &url, Size: strPtr("20G")})},
+	}
+	for name, pair := range cases {
+		t.Run(name, func(t *testing.T) {
+			changes := append(computeVolumeChanges(pair[0], pair[1]), computeRepoChanges(pair[0], pair[1])...)
+			require.Len(t, changes, 1)
+			assert.Equal(t, BucketRestartVM, changes[0].Bucket())
+			assert.Equal(t, FlavorRestartVM, RecreateFlavor(changes))
+		})
+	}
+}
+
+func TestVolumeFieldChanges_Size(t *testing.T) {
+	changes := volumeFieldChanges("data",
+		schema.Volume{Path: "/data", Size: strPtr("10G")},
+		schema.Volume{Path: "/data", Size: strPtr("20G")})
+	require.Len(t, changes, 1)
+	assert.Equal(t, Change{Kind: KindVolumeChange, Op: OpMutate, Key: "data", Field: "size",
+		Old: "10G", New: "20G", OldValue: strPtr("10G"), NewValue: strPtr("20G")}, changes[0])
+}
+
+// The size diff compares the image size each entry gets: an unset size
+// is the default, so spelling the default out changes nothing.
+func TestFieldChanges_SizeComparesTheEffectiveCap(t *testing.T) {
+	def := strPtr(fmt.Sprintf("%dG", schema.DefaultVolumeSizeGiB))
+	assert.Empty(t, volumeFieldChanges("data", schema.Volume{Path: "/data"}, schema.Volume{Path: "/data", Size: def}))
+	assert.Empty(t, volumeFieldChanges("data", schema.Volume{Path: "/data", Size: def}, schema.Volume{Path: "/data"}))
+	assert.Empty(t, repoFieldChanges("lib", schema.RepoConfig{}, schema.RepoConfig{Size: def}))
+	assert.Empty(t, repoFieldChanges("lib", schema.RepoConfig{Size: def}, schema.RepoConfig{}))
+	assert.Len(t, repoFieldChanges("lib", schema.RepoConfig{Size: strPtr("10G")}, schema.RepoConfig{Size: strPtr("20G")}), 1)
+}
+
+func TestRepoFieldChanges_Size(t *testing.T) {
+	url := "git@example.com:a/lib.git"
+	changes := repoFieldChanges("lib",
+		schema.RepoConfig{URL: &url},
+		schema.RepoConfig{URL: &url, Size: strPtr("20G")})
+	require.Len(t, changes, 1)
+	assert.Equal(t, Change{Kind: KindRepoChange, Op: OpMutate, Key: "lib", Field: "Size",
+		Old: "", New: "20G", OldValue: (*string)(nil), NewValue: strPtr("20G")}, changes[0])
 }

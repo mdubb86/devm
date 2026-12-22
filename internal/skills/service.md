@@ -69,7 +69,7 @@ devm logs --since 30m    # the last 30 minutes
 devm logs -f             # keep printing new records
 ```
 
-It merges every source by time: the daemon (`daemon`), each VM (`vm`, and `softnet` for its network), each project's iron-proxy (`iron-proxy`), mutagen (`mutagen`) and the root helper (`helper`). `--source` picks sources and `--project` picks a project, e.g. `devm logs --source iron-proxy --project <name>`.
+It merges every source by time: the daemon (`daemon`), each VM (`vm`, and `softnet` for its network), each project's iron-proxy (`iron-proxy`) and the root helper (`helper`). `--source` picks sources and `--project` picks a project, e.g. `devm logs --source iron-proxy --project <name>`.
 
 `~/Library/Logs/com.devm.service.err.log` holds what the daemon cannot put in that log: a crash or panic, a failure from before the log opens, and a line the log failed to take.
 

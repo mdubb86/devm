@@ -212,12 +212,12 @@ func renderOneTemplate(t *testing.T, root, src string, files schema.ConfigFiles)
 	return "", nil
 }
 
-// A template whose source is one of the four config files the guest
-// syncs renders from the config's own bytes (the approval), never the
-// working copy the guest rewrote after it.
-func TestRenderTemplates_SyncedSourceRendersFromTheConfigsBytes(t *testing.T) {
+// A template whose source is one of the four config files renders from
+// the config's own bytes (the approval), never the working copy edited
+// after it.
+func TestRenderTemplates_ConfigFileSourceRendersFromTheConfigsBytes(t *testing.T) {
 	root := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(root, "devm.sh"), []byte("guest wrote {{.Project.Name}}\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "devm.sh"), []byte("working copy {{.Project.Name}}\n"), 0o644))
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "tmpl"), 0o755))
 	require.NoError(t, os.Symlink(filepath.Join(root, "devm.sh"), filepath.Join(root, "tmpl", "conf.tmpl")))
 	files := schema.ConfigFiles{DevmSH: []byte("approved {{.Project.Name}}\n")}
@@ -226,31 +226,19 @@ func TestRenderTemplates_SyncedSourceRendersFromTheConfigsBytes(t *testing.T) {
 		got, err := renderOneTemplate(t, root, src, files)
 		require.NoError(t, err, src)
 		assert.Contains(t, got, "approved myapp", src)
-		assert.NotContains(t, got, "guest wrote", src)
+		assert.NotContains(t, got, "working copy", src)
 	}
 }
 
-// A synced file the approval does not have cannot be a template
-// source: what is in the folder is the guest's.
-func TestRenderTemplates_SyncedSourceAbsentFromTheApprovalIsRefused(t *testing.T) {
+// A config file the approval does not have cannot be a template
+// source: what is in the folder is unapproved.
+func TestRenderTemplates_ConfigFileSourceAbsentFromTheApprovalIsRefused(t *testing.T) {
 	root := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(root, "devm.me.sh"), []byte("guest wrote\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "devm.me.sh"), []byte("working copy\n"), 0o644))
 	_, err := renderOneTemplate(t, root, "devm.me.sh", schema.ConfigFiles{DevmYAML: []byte("project: {name: myapp}\n")})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "devm.me.sh")
 	assert.Contains(t, err.Error(), "not in the approved config")
-}
-
-// The config sync carries a file with one of the four names at any
-// depth, and none but the top-level ones is approved: such a source is
-// refused.
-func TestRenderTemplates_NestedSyncedNameIsRefused(t *testing.T) {
-	root := t.TempDir()
-	require.NoError(t, os.MkdirAll(filepath.Join(root, "sub"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(root, "sub", "devm.yaml"), []byte("guest wrote\n"), 0o644))
-	_, err := renderOneTemplate(t, root, "sub/devm.yaml", schema.ConfigFiles{})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "the guest can write it")
 }
 
 // A template that calls itself, directly or through another, is

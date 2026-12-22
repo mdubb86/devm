@@ -137,7 +137,7 @@ startup() {
   marketplaces from other owners need their own `/<owner>/*` entry.
 - If you also need Node for other reasons, install Node via the Node
   recipe — Claude Code's native installer doesn't depend on it.
-- **Guest briefing.** `devm-guest.md` covers the guest, config proposals,
+- **Guest briefing.** `devm-guest.md` covers the guest, config changes,
   egress, and `devm`. Only the import line is added to
   `~/.claude/CLAUDE.md`; the rest of that file is yours.
 

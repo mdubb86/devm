@@ -47,8 +47,8 @@ type ServiceData struct {
 // their content and basename are consumed. Template sources are read
 // from repoRoot, the project's Mac-side directory.
 //
-// A source that is one of the four config files the guest syncs
-// (devm.yaml, devm.me.yaml, devm.sh, devm.me.sh) is read from cfg.Files,
+// A source that is one of the four config files (devm.yaml,
+// devm.me.yaml, devm.sh, devm.me.sh) is read from cfg.Files,
 // the bytes cfg was parsed from, and never from repoRoot; see
 // templateSource. A template that calls itself is refused.
 //
@@ -148,13 +148,11 @@ func renderOne(repoRoot string, files schema.ConfigFiles, svc string, tmpl schem
 	return rendered, nil
 }
 
-// SyncedConfigFiles are the names the config sync carries between the
-// project folder and the guest (the host's configSyncIgnores is built
-// from this list). Its negations match at any depth, so the guest can
-// write a file with one of these names anywhere in the folder.
-var SyncedConfigFiles = []string{"devm.yaml", "devm.me.yaml", "devm.sh", "devm.me.sh"}
+// ConfigFileNames are the names of a project's four config files, which
+// an approval covers; schema.ConfigFiles holds their bytes.
+var ConfigFileNames = []string{"devm.yaml", "devm.me.yaml", "devm.sh", "devm.me.sh"}
 
-// approvedBytes is files' copy of the synced config file name.
+// approvedBytes is files' copy of the config file name.
 func approvedBytes(files schema.ConfigFiles, name string) []byte {
 	switch name {
 	case "devm.yaml":
@@ -170,11 +168,9 @@ func approvedBytes(files schema.ConfigFiles, name string) []byte {
 
 // templateSource reads tmpl's source from repoRoot, refusing a path
 // that resolves outside it. A source that is (or links to) one of the
-// four top-level config files comes from files instead: the guest can
-// rewrite the working copy after the approval. One with a synced name
-// below the top level is refused, since the guest can write it and no
-// approval covers it. Names compare without case, as the Mac's
-// filesystem does.
+// four top-level config files comes from files instead: the working
+// copy can be edited after the approval. Names compare without case, as
+// the Mac's filesystem does.
 func templateSource(repoRoot string, files schema.ConfigFiles, tmpl schema.Template) ([]byte, error) {
 	srcAbs := filepath.Join(repoRoot, tmpl.Source)
 	cleaned, err := filepath.Abs(srcAbs)
@@ -193,7 +189,7 @@ func templateSource(repoRoot string, files schema.ConfigFiles, tmpl schema.Templ
 	if err != nil {
 		return nil, fmt.Errorf("eval symlinks for repoRoot %q: %w", repoRoot, err)
 	}
-	if name, ok := syncedName(rootAbs, cleaned); ok {
+	if name, ok := configFileName(rootAbs, cleaned); ok {
 		return approvedSource(files, tmpl.Source, name)
 	}
 	resolvedSrc, err := filepath.EvalSymlinks(cleaned)
@@ -203,7 +199,7 @@ func templateSource(repoRoot string, files schema.ConfigFiles, tmpl schema.Templ
 	if !strings.HasPrefix(resolvedSrc, resolvedRoot+string(filepath.Separator)) && resolvedSrc != resolvedRoot {
 		return nil, fmt.Errorf("source %q resolves outside project root", tmpl.Source)
 	}
-	if name, ok := syncedName(resolvedRoot, resolvedSrc); ok {
+	if name, ok := configFileName(resolvedRoot, resolvedSrc); ok {
 		return approvedSource(files, tmpl.Source, name)
 	}
 	raw, err := os.ReadFile(resolvedSrc)
@@ -213,31 +209,24 @@ func templateSource(repoRoot string, files schema.ConfigFiles, tmpl schema.Templ
 	return raw, nil
 }
 
-// syncedName reports whether path, under root, has a synced config
-// file's name, and which; name is "" for one below the top level.
-func syncedName(root, path string) (name string, ok bool) {
+// configFileName reports whether path is one of the config files at
+// the top level of root, and which.
+func configFileName(root, path string) (name string, ok bool) {
 	rel, err := filepath.Rel(root, path)
 	if err != nil {
 		return "", false
 	}
-	base := filepath.Base(rel)
-	for _, n := range SyncedConfigFiles {
-		if strings.EqualFold(base, n) {
-			if rel == base {
-				return n, true
-			}
-			return "", true
+	for _, n := range ConfigFileNames {
+		if strings.EqualFold(rel, n) {
+			return n, true
 		}
 	}
 	return "", false
 }
 
-// approvedSource is the approved bytes of synced config file name, for
-// a template whose source names it; name "" is a nested one.
+// approvedSource is the approved bytes of config file name, for a
+// template whose source names it.
 func approvedSource(files schema.ConfigFiles, source, name string) ([]byte, error) {
-	if name == "" {
-		return nil, fmt.Errorf("source %q has the name of a config file the guest syncs, below the top level, so the guest can write it and no approval covers it", source)
-	}
 	raw := approvedBytes(files, name)
 	if raw == nil {
 		return nil, fmt.Errorf("source %q is %s, which is not in the approved config", source, name)

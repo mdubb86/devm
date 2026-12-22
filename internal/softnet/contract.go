@@ -71,8 +71,8 @@ type ForwardTargets struct {
 	// GuestAPI is the Mac-side host:port where softnet forwards guest
 	// TCP traffic destined for 192.168.127.1:81. One per-project HTTP
 	// listener on the Mac serves every guest-originated daemon-API
-	// call under one mux: /pop, /propose, /passthrough, /refresh-bundle,
-	// /recipes/*. The in-guest `devm` CLI is the sole client.
+	// call under one mux: /pop, /passthrough, /refresh-bundle,
+	// /recipes/*, /snapshot/*. The in-guest `devm` CLI is the sole client.
 	//
 	// Omitted from setPolicy payloads when unset (projects whose
 	// listener couldn't be bound).

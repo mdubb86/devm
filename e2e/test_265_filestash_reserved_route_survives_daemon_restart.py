@@ -1,7 +1,6 @@
 """265: after devm daemon restart, the files.<project>.e2e.test reserved
-route is re-registered by recoverProjectState — same shape as the
-_devm.<project>.e2e.test recover test we already have (test_204's
-mutagen-session sibling), verified here with a real Mac-side HTTPS
+route is re-registered by recoverProjectState, verified here with a
+real Mac-side HTTPS
 probe against the bundled filestash service (test_260 proved the
 guest-internal side; this proves the Mac-side route survives restart).
 

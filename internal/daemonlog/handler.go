@@ -73,8 +73,6 @@ const (
 	SourceSoftnet = "softnet"
 	// SourceIronProxy is a project's iron-proxy output.
 	SourceIronProxy = "iron-proxy"
-	// SourceMutagen is the mutagen daemon's output.
-	SourceMutagen = "mutagen"
 	// SourceHelper is the root helper's records. They are the only
 	// records in its store, which `devm logs` reads only when it may
 	// want them.

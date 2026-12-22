@@ -36,9 +36,7 @@ type tartHookRunner struct {
 // hookShell wraps a devm.sh function reference in the same preamble
 // `devm shell` uses so backup_<name> / restore_<name> see the same
 // $WORKSPACE, $PATH, and helper functions a user shell sees. Sourced
-// from /opt/devm/ (bundle-local) rather than /home/devm/ (the mutagen-
-// synced copy used by scriptfile/`devm run`) because on_stop/
-// on_teardown hooks run while mutagen may already be torn down.
+// from /opt/devm/, the approved copy the provisioning bundle writes.
 func hookShell(fn string) []string {
 	return hookShellWithEnv(fn, nil)
 }

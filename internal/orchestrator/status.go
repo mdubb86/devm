@@ -113,14 +113,11 @@ func RunStatus(ident identity.Config, vmName, repoRoot, cliFingerprint string) (
 			res.ProxyError = fmt.Sprintf("proxy listener unhealthy for: %s", strings.Join(unhealthy, ", "))
 		}
 
-		// Mutagen health and the last start, this project only — the
-		// mutagen monitor subscriber writes ProjectRow.MutagenHealth in
-		// near-real-time (see mutagen_monitor.go), and /status/all is
-		// already fetched above for the proxy aggregate, so reuse it
-		// rather than a second round trip.
+		// The last start, this project only — /status/all is already
+		// fetched above for the proxy aggregate, so reuse it rather than
+		// a second round trip.
 		for _, row := range rows {
 			if row.Name == vmName {
-				res.MutagenHealth = row.MutagenHealth
 				res.LastStart = row.LastStart
 				break
 			}

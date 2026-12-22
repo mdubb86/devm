@@ -8,9 +8,8 @@ import (
 
 // TestSkillsDocs_NoPopNativeMention fails if any shipped doc mentions
 // `--native` within ~120 chars of `pop`. There is no `pop --native`:
-// `devm pop` is default-only (filestash URL), and the Mac-side path
-// lookup is a separate read-only subcommand (`devm resolve`). A doc
-// that still says otherwise sends agents to a flag that no longer exists.
+// `devm pop` is default-only (filestash URL). A doc that still says
+// otherwise sends agents to a flag that does not exist.
 func TestSkillsDocs_NoPopNativeMention(t *testing.T) {
 	files := []string{
 		"devm.md",
@@ -40,7 +39,7 @@ func TestSkillsDocs_NoPopNativeMention(t *testing.T) {
 				hi = len(s)
 			}
 			if strings.Contains(s[lo:hi], "pop") {
-				t.Errorf("%s:%d: stray `--native` near `pop` — pop is default-only now; use `devm resolve` for the Mac-side path",
+				t.Errorf("%s:%d: stray `--native` near `pop` — pop has no --native flag",
 					f, abs)
 			}
 			i = abs + len("--native")

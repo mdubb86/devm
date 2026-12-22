@@ -4,7 +4,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mdubb86/devm/internal/schema"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSummary_Template(t *testing.T) {
@@ -112,13 +114,14 @@ func TestSummary_KindVolumeChange_Remove(t *testing.T) {
 	assert.Equal(t, "- volume old-name", ch.Summary())
 }
 
-func TestSummary_KindVolumeChange_LabelMutate(t *testing.T) {
-	oldLabel, newLabel := "old-label", "new-label"
-	ch := Change{
-		Kind: KindVolumeChange, Op: OpMutate, Key: "claude", Field: "label",
-		OldValue: &oldLabel, NewValue: &newLabel,
-	}
-	assert.Equal(t, `~ volume claude.label: "old-label" → "new-label"`, ch.Summary())
+func TestSummary_SizeMutate(t *testing.T) {
+	vol := volumeFieldChanges("claude", schema.Volume{Path: "/c"}, schema.Volume{Path: "/c", Size: strPtr("20G")})
+	require.Len(t, vol, 1)
+	assert.Equal(t, `~ volume claude.size: (unset) → "20G"`, vol[0].Summary())
+
+	repo := repoFieldChanges("main", schema.RepoConfig{Size: strPtr("10G")}, schema.RepoConfig{Size: strPtr("30G")})
+	require.Len(t, repo, 1)
+	assert.Equal(t, `~ repo main.Size: "10G" → "30G"`, repo[0].Summary())
 }
 
 func TestSummary_KindCommandsChange(t *testing.T) {
@@ -217,15 +220,6 @@ func TestSummary_Origin(t *testing.T) {
 func TestSummary_BundleRefreshAndPath(t *testing.T) {
 	assert.Equal(t, "~ bundle: refreshed (daemon fingerprint updated)", Change{Kind: KindBundleRefresh}.Summary())
 	assert.Equal(t, `~ path: "/old" → "/new"`, Change{Kind: KindPathChange, Old: "/old", New: "/new"}.Summary())
-}
-
-// An ignore list renders joined; a list that is not set renders as
-// such.
-func TestSummary_IgnoreList(t *testing.T) {
-	set := Change{Kind: KindVolumeChange, Op: OpMutate, Key: "data", Field: "ignore", OldValue: []string(nil), NewValue: []string{"a", "b"}}
-	assert.Equal(t, `~ volume data.ignore: (unset) → "a,b"`, set.Summary())
-	unset := Change{Kind: KindRepoChange, Op: OpMutate, Key: "main", Field: "Ignore", OldValue: []string{"a"}, NewValue: []string(nil)}
-	assert.Equal(t, `~ repo main.Ignore: "a" → (unset)`, unset.Summary())
 }
 
 // A secret change a stopped VM lists as pending has a line of its own.

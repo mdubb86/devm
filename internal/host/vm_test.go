@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -67,62 +68,27 @@ func TestIsSoftnetAlreadyGone_BenignErrors(t *testing.T) {
 	})
 }
 
-// TestVMStop_CallsMutagenStopPhaseBeforeGracefulStop verifies that
-// stopping the VM flushes and pauses the project's mutagen sessions
-// (via mutagenStopPhaseFn) BEFORE gracefulStopVM powers the guest off —
-// mutagen's transport is tart exec (cmd/tart-mutagen-ssh), which needs the
-// guest running, and the poweroff ends that.
-//
-// mutagenStopPhaseFn is faked to append a marker into the same log file
-// the fake tart binary writes every invocation into, so both events
-// land on one ordered timeline — this pins sequencing, not StopPhase's
-// own behavior (covered by mutagen_sessions_test.go).
+// A stop that keeps the VM keeps the project's cache row and marks its
+// VM stopped and its iron-proxy missing.
 //
 // The fake tart binary reports the VM absent on `list` so
 // gracefulStopVM's poll returns on its very first check instead of
 // waiting out the real 45s grace timeout.
-func TestVMStop_CallsMutagenStopPhaseBeforeGracefulStop(t *testing.T) {
-	orig := mutagenStopPhaseFn
-	defer func() { mutagenStopPhaseFn = orig }()
-
+func TestVMStop_KeepsTheRowAndMarksItStopped(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	repoRoot := t.TempDir()
-	logPath := filepath.Join(repoRoot, "order.log")
-
-	binPath := filepath.Join(repoRoot, "tart-fake")
-	script := fmt.Sprintf(`#!/bin/sh
-echo "$*" >> %q
-case "$1" in
-  list)
-    if grep -q MUTAGEN-STOP %[1]q; then echo '[]'; else echo '[{"Name":"proj-stop","State":"running"}]'; fi ;;
-esac
-exit 0
-`, logPath)
-	require.NoError(t, os.WriteFile(binPath, []byte(script), 0o755))
+	binPath := filepath.Join(t.TempDir(), "tart-fake")
+	require.NoError(t, os.WriteFile(binPath, []byte("#!/bin/sh\ncase \"$1\" in\n  list) echo '[]' ;;\nesac\nexit 0\n"), 0o755))
 	tr := tart.New()
 	tr.Path = binPath
-
-	var stopArgs []string
-	mutagenStopPhaseFn = func(_ context.Context, cfg identity.Config, projectID string, _ bool) error {
-		fh, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-		require.NoError(t, err)
-		defer fh.Close()
-		_, err = fmt.Fprintln(fh, "MUTAGEN-STOP "+projectID)
-		require.NoError(t, err)
-		stopArgs = append(stopArgs, projectID)
-		return nil
-	}
 
 	ironProxyState.put("proj-stop", projectInfo{})
 	t.Cleanup(func() { ironProxyState.del("proj-stop") })
 
-	locks := NewProjectLocks()
-	sup := supervisor.New()
 	cache := NewStateCache()
 	cache.AddProject("proj-stop")
 	cache.SetVMState("proj-stop", VMRunning)
 	cache.SetIronProxyHealth("proj-stop", wire.ProxyHealth{Status: wire.ProxyOK})
-	ops := NewProjectOps(identity.Prod, sup, tr, 0, locks, nil, nil, cache, nil)
+	ops := NewProjectOps(identity.Prod, supervisor.New(), tr, 0, NewProjectLocks(), nil, nil, cache, nil)
 
 	require.NoError(t, ops.stopVM(t.Context(), "proj-stop", false))
 
@@ -130,25 +96,6 @@ exit 0
 	require.True(t, ok, "a non-destroy stop must keep the project's cache row")
 	assert.Equal(t, VMStopped, row.VMState, "cache must reflect the VM as stopped")
 	assert.Equal(t, wire.ProxyMissing, row.IronProxyHealth.Status, "cache must reflect iron-proxy as torn down")
-
-	assert.Equal(t, []string{"proj-stop"}, stopArgs, "StopPhase must be called for the right projectID")
-
-	logBytes, err := os.ReadFile(logPath)
-	require.NoError(t, err)
-	lines := strings.Split(strings.TrimSpace(string(logBytes)), "\n")
-	stopIdx, listIdx := -1, -1
-	for i, line := range lines {
-		switch {
-		case strings.Contains(line, "MUTAGEN-STOP"):
-			stopIdx = i
-		case stopIdx >= 0 && listIdx == -1 && strings.HasPrefix(line, "list"):
-			listIdx = i
-		}
-	}
-	require.GreaterOrEqual(t, stopIdx, 0, "mutagen stop marker must be present")
-	require.GreaterOrEqual(t, listIdx, 0, "gracefulStopVM's tart list call must be present")
-	assert.Less(t, stopIdx, listIdx,
-		"mutagen sessions must be flushed+paused BEFORE the VM's guest is powered off")
 }
 
 // TestVMCrashCallback_WritesVMStoppedToCache pins the onUnexpectedExit
@@ -398,10 +345,6 @@ func TestVMStart_RegistersReservedHealthRoute(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	const project = "proj-route-health"
 
-	origMutagenStopPhaseFn := mutagenStopPhaseFn
-	mutagenStopPhaseFn = func(context.Context, identity.Config, string, bool) error { return nil }
-	t.Cleanup(func() { mutagenStopPhaseFn = origMutagenStopPhaseFn })
-
 	origSpawn := ironProxySpawn
 	ironProxySpawn = fakeIronProxySpawn(t)
 	t.Cleanup(func() { ironProxySpawn = origSpawn })
@@ -541,10 +484,6 @@ func startVMForTest(t *testing.T, project, macCwd string, cache *StateCache) (VM
 func vmStartOpsForTest(t *testing.T, project string, cache *StateCache, sup *supervisor.Supervisor) *ProjectOps {
 	t.Helper()
 
-	origMutagenStopPhaseFn := mutagenStopPhaseFn
-	mutagenStopPhaseFn = func(context.Context, identity.Config, string, bool) error { return nil }
-	t.Cleanup(func() { mutagenStopPhaseFn = origMutagenStopPhaseFn })
-
 	origSpawn := ironProxySpawn
 	ironProxySpawn = fakeIronProxySpawn(t)
 	t.Cleanup(func() { ironProxySpawn = origSpawn })
@@ -559,7 +498,8 @@ func vmStartOpsForTest(t *testing.T, project string, cache *StateCache, sup *sup
 	binDir := t.TempDir()
 	// Every tart invocation is logged to $TART_LOG when a test sets it,
 	// and to $TART_PROBE_LOG while $TART_PROBE_PID is alive. `tart set`
-	// sleeps $TART_SET_SLEEP seconds when a test sets it. `tart run`
+	// creates $TART_SET_HOLD.entered, then waits until $TART_SET_HOLD
+	// exists, when a test sets it. `tart run`
 	// prints $TART_RUN_OUT, then the same behind softnet's prefix, when
 	// a test sets it.
 	tartScript := fmt.Sprintf(`#!/bin/sh
@@ -568,7 +508,7 @@ func vmStartOpsForTest(t *testing.T, project string, cache *StateCache, sup *sup
 case "$1" in
   list) if [ -n "$TART_NO_VM" ]; then echo '[]'; else echo '[{"Name":%q,"State":"stopped"}]'; fi ;;
   exec) exit 0 ;;
-  set) [ -n "$TART_SET_SLEEP" ] && sleep "$TART_SET_SLEEP" ;;
+  set) if [ -n "$TART_SET_HOLD" ]; then touch "$TART_SET_HOLD.entered"; while [ ! -e "$TART_SET_HOLD" ]; do sleep 0.01; done; fi ;;
   run) [ -n "$TART_RUN_OUT" ] && echo "$TART_RUN_OUT" && echo "[softnet] $TART_RUN_OUT"; sleep 30 ;;
 esac
 exit 0
@@ -767,9 +707,8 @@ func TestVMStart_StopsAPresentVMProcessBeforeSpawning(t *testing.T) {
 }
 
 // A VM process that crashed and is waiting out its backoff is never run
-// again by the supervisor once startVM has begun, even when the
-// handler's tart calls outlast the backoff: startVM boots the VM
-// itself.
+// again by the supervisor once startVM has begun, even when the backoff
+// ends while the handler's tart calls run: startVM boots the VM itself.
 func TestVMStart_ACrashedVMIsNotRunAgainDuringTheStart(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	const project = "proj-crashed-vm"
@@ -779,16 +718,43 @@ func TestVMStart_ACrashedVMIsNotRunAgainDuringTheStart(t *testing.T) {
 
 	sup := supervisor.New()
 	vmKey := supervisor.Key{ProjectID: project, Role: supervisor.RoleVM}
-	counter := filepath.Join(t.TempDir(), "starts")
-	require.NoError(t, sup.Spawn(context.Background(), vmKey, exec.Command("sh", "-c", "echo start >> "+counter+"; exit 1"), nil, discardOut()))
-	require.Eventually(t, func() bool { b, _ := os.ReadFile(counter); return len(b) > 0 && !sup.Status(vmKey).Running },
-		900*time.Millisecond, 10*time.Millisecond)
-	// Each `tart set` outlasts the 1s backoff.
-	t.Setenv("TART_SET_SLEEP", "1.5")
+	tmp := t.TempDir()
+	counter, crash, setHold := filepath.Join(tmp, "starts"), filepath.Join(tmp, "crash"), filepath.Join(tmp, "set")
+	backoff := supervisor.HoldRestartBackoffsForTest(t)
+	out := newCloseSignal()
+	require.NoError(t, sup.Spawn(context.Background(), vmKey,
+		exec.Command("sh", "-c", "echo start >> "+counter+"; "+untilExists(crash)+"; exit 1"), nil, out))
+	create(t, crash)
+	backoff.WaitEntered(t)
+	t.Setenv("TART_SET_HOLD", setHold)
+	t.Cleanup(func() { _ = os.WriteFile(setHold, nil, 0o600) })
 	ops := vmStartOpsForTest(t, project, NewStateCache(), sup)
 
-	_, err := ops.startVM(t.Context(), VMStartRequest{Name: project, MacCwd: macCwd, ProjectIP: vmTestIP})
-	require.NoError(t, err)
+	// Long enough that only a defect runs it out, on a loaded machine
+	// too.
+	const eventTimeout = 15 * time.Second
+	started := make(chan error, 1)
+	go func() {
+		_, err := ops.startVM(t.Context(), VMStartRequest{Name: project, MacCwd: macCwd, ProjectIP: vmTestIP})
+		started <- err
+	}()
+	require.Eventually(t, func() bool { _, err := os.Stat(setHold + ".entered"); return err == nil },
+		eventTimeout, 10*time.Millisecond, "startVM never ran tart set")
+	// The backoff ends while tart set runs; tart set returns only once
+	// the supervisor has either run the crashed VM again or closed its
+	// output, which it does once it will not.
+	backoff.Release()
+	require.Eventually(t, func() bool {
+		select {
+		case <-out.closed:
+			return true
+		default:
+		}
+		b, _ := os.ReadFile(counter)
+		return strings.Count(string(b), "start") > 1
+	}, eventTimeout, 10*time.Millisecond, "the supervisor neither ran the crashed VM again nor gave it up")
+	create(t, setHold)
+	require.NoError(t, <-started)
 	b, err := os.ReadFile(counter)
 	require.NoError(t, err)
 	assert.Equal(t, 1, strings.Count(string(b), "start"), "the supervisor ran the crashed VM process again during startVM")
@@ -986,7 +952,7 @@ func TestVMResources_UnsetIsNil(t *testing.T) {
 
 // TestVMStart_RefusesRenamedProjectInBoundFolder pins that a folder is
 // bound to the project its first start used: a start under another
-// project.name — a guest can rewrite the synced devm.yaml — is refused
+// project.name — devm.yaml edited to another name — is refused
 // before anything is approved or cloned, as a user error.
 func TestVMStart_RefusesRenamedProjectInBoundFolder(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
@@ -1360,9 +1326,6 @@ func intPtr(i int) *int { return &i }
 // may still be running, and the teardown must not go on to delete its
 // disk.
 func TestVMStop_SupervisorStopFailureFailsTheStop(t *testing.T) {
-	orig := mutagenStopPhaseFn
-	t.Cleanup(func() { mutagenStopPhaseFn = orig })
-	mutagenStopPhaseFn = func(context.Context, identity.Config, string, bool) error { return nil }
 	origStop := stopVMProcessFn
 	t.Cleanup(func() { stopVMProcessFn = origStop })
 	stopVMProcessFn = func(context.Context, *supervisor.Supervisor, vmStopper, string) error {
@@ -1514,3 +1477,72 @@ func discardOut() io.WriteCloser { return nopWriteCloser{io.Discard} }
 type nopWriteCloser struct{ io.Writer }
 
 func (nopWriteCloser) Close() error { return nil }
+
+// closeSignal is a spawn's output that reports when the supervisor
+// closes it, which it does only once it will not run the spawn again.
+type closeSignal struct {
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newCloseSignal() *closeSignal { return &closeSignal{closed: make(chan struct{})} }
+
+func (c *closeSignal) Write(p []byte) (int, error) { return len(p), nil }
+
+func (c *closeSignal) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return nil
+}
+
+// untilExists is a shell loop that waits until path exists. A first run
+// that must exit waits on a file the test creates once Spawn returns:
+// one reaped before Spawn looks it up fails Spawn instead.
+func untilExists(path string) string {
+	return "while [ ! -e " + path + " ]; do sleep 0.01; done"
+}
+
+// create creates the empty file path.
+func create(t *testing.T, path string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+}
+
+// A guest script that never returns is killed at the host's deadline:
+// the tart exec carrying it ends, not only the wait on it.
+func TestTartGuestExec_KillsTheScriptAtItsDeadline(t *testing.T) {
+	binPath := filepath.Join(t.TempDir(), "tart-fake")
+	require.NoError(t, os.WriteFile(binPath, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755))
+	tr := tart.New()
+	tr.Path = binPath
+	exec := tartGuestExec(context.Background(), tart.NewGuestExec(tr), "p", 200*time.Millisecond, tart.ExecOutputLimit)
+	start := time.Now()
+	_, _, code, _ := exec("true")
+	assert.NotZero(t, code)
+	assert.Less(t, time.Since(start), 10*time.Second)
+}
+
+// A start's guest script that writes past the output limit fails with
+// the limit's error rather than growing the daemon's memory.
+func TestTartGuestExec_FailsPastTheOutputLimit(t *testing.T) {
+	binPath := filepath.Join(t.TempDir(), "tart-fake")
+	require.NoError(t, os.WriteFile(binPath, []byte("#!/bin/sh\nhead -c 100000 /dev/zero\n"), 0o755))
+	tr := tart.New()
+	tr.Path = binPath
+	_, _, code, err := tartGuestExec(context.Background(), tart.NewGuestExec(tr), "p", time.Minute, 1024)("true")
+	var over *tart.OutputLimitError
+	require.ErrorAs(t, err, &over)
+	assert.Equal(t, "stdout", over.Stream)
+	assert.Equal(t, -1, code)
+}
+
+// A start's guest scripts run as root, the script on stdin.
+func TestTartGuestExec_RunsTheScriptAsRootOnStdin(t *testing.T) {
+	binPath := filepath.Join(t.TempDir(), "tart-fake")
+	require.NoError(t, os.WriteFile(binPath, []byte("#!/bin/sh\necho \"$*\"\ncat\n"), 0o755))
+	tr := tart.New()
+	tr.Path = binPath
+	stdout, _, code, err := tartGuestExec(context.Background(), tart.NewGuestExec(tr), "p", time.Minute, 1024)("echo hi")
+	require.NoError(t, err)
+	assert.Equal(t, 0, code)
+	assert.Equal(t, "exec -i p sudo -n bash -s\necho hi", stdout)
+}

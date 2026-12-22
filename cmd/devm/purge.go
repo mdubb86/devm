@@ -7,6 +7,7 @@ import (
 	"os"
 
 	"github.com/mdubb86/devm/internal/client"
+	"github.com/mdubb86/devm/internal/termsafe"
 
 	"github.com/spf13/cobra"
 )
@@ -19,11 +20,14 @@ var (
 var purgeCmd = &cobra.Command{
 	Use:   "purge",
 	Short: "Delete state accumulated from projects that no longer exist",
-	Long: `Asks the devm daemon for the per-project mirror dirs
-(<projectID>/) under ~/Library/Application Support/devm/. For each, it
-checks whether a tart VM or state file still exists for the project. If
-neither: the project is gone and its mirrored data is orphaned — a
-candidate for deletion.
+	Long: `Asks the devm daemon for the per-project directories
+(<projectID>/) under ~/Library/Application Support/devm/, which hold
+each project's volume images and snapshots. For each, it checks whether
+a tart VM or state file still exists for the project. If neither: the
+project is gone and its data is orphaned — a candidate for deletion,
+shown with the disk space it takes and, under it, each repo and volume
+image it deletes with the space that image uses. A repo's image holds
+its checkout, uncommitted and unpushed work included.
 
 Live projects are always skipped, as are projects with a start or stop
 running. Only fully-abandoned state gets purged. Needs the daemon
@@ -66,8 +70,15 @@ func runPurge(ctx context.Context, c *client.Client, dryRun, yes bool, out io.Wr
 		verb = "candidate"
 	}
 	for _, item := range items {
-		if item.Reason == nil {
-			fmt.Fprintf(out, "%s '%s' (%s)\n", verb, item.GetProject(), mirrorSize(item.Bytes, item.SizeError))
+		if item.Reason != nil {
+			continue
+		}
+		fmt.Fprintf(out, "%s '%s' (%s)\n", verb, item.GetProject(), reportedSize(item.Bytes, item.SizeError))
+		if item.ImagesError != nil {
+			fmt.Fprintf(out, "  repo and volume images: unknown: %s\n", termsafe.String(item.GetImagesError()))
+		}
+		for _, img := range item.GetImages() {
+			fmt.Fprintf(out, "  image %s (%s used)\n", termsafe.String(img.GetName()), humanBytes(img.GetAllocatedBytes()))
 		}
 	}
 	if dryRun {

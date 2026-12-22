@@ -4,13 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/mdubb86/devm/internal/client"
-	"github.com/mdubb86/devm/internal/mutagen/syncname"
 	"github.com/mdubb86/devm/internal/route"
 	"github.com/mdubb86/devm/internal/termsafe"
 	"github.com/mdubb86/devm/internal/wire"
@@ -79,16 +77,9 @@ type StatusResult struct {
 	ProxyHealthy bool
 	ProxyError   string
 
-	// MutagenHealth is this project's structured mutagen-sync verdict,
-	// sourced from ProjectRow.MutagenHealth via /status/all — the same
-	// call ProxyHealthy aggregates from. Nil when the daemon has never
-	// recorded a verdict for this project (no sync sessions, or
-	// /status/all was unreachable).
-	MutagenHealth *wire.MutagenStatusJSON
-
-	// LastStart is this project's most recent start, from the same
-	// /status/all row as MutagenHealth. Nil when none was recorded or
-	// /status/all was unreachable.
+	// LastStart is this project's most recent start, from its
+	// /status/all row. Nil when none was recorded or /status/all was
+	// unreachable.
 	LastStart *wire.LastStart
 
 	// ProxyHealth is the daemon's per-project iron-proxy verdict (from
@@ -178,7 +169,6 @@ func FormatStatusText(r StatusResult) string {
 	for _, d := range r.Drift {
 		fmt.Fprintf(&b, "Drift: %s — %s\n", d.Kind, d.Detail)
 	}
-	b.WriteString(formatMutagenHealth(r.MutagenHealth))
 	b.WriteString(formatRouting(r.Routing, r.TLD))
 	b.WriteString(formatEgress(r.Egress, r.EgressError))
 	b.WriteString(formatDNSHealth(r))
@@ -646,59 +636,6 @@ func formatIronProxyHealth(r StatusResult) string {
 	return b.String()
 }
 
-// formatMutagenHealth renders the per-session sub-line under `devm
-// status` when the aggregate is not OK; silent otherwise. Format:
-//
-//	mutagen: <aggregate> (<label>: <cause>; ...) — <hint>
-//
-// Each non-OK session contributes one `label: cause` entry. The
-// config-sync session sorts first — an operator seeing a degraded
-// verdict reads the config-yaml drift signal ahead of alphabetized
-// repo/volume labels — and the remaining labels are alphabetical.
-func formatMutagenHealth(h *wire.MutagenStatusJSON) string {
-	if h == nil || h.State == wire.MutagenOK {
-		return ""
-	}
-	labels := make([]string, 0, len(h.Sessions))
-	for label, s := range h.Sessions {
-		if s.State == wire.MutagenOK {
-			continue
-		}
-		labels = append(labels, label)
-	}
-	sort.Slice(labels, func(i, j int) bool {
-		if labels[i] == syncname.ConfigSyncLabel {
-			return true
-		}
-		if labels[j] == syncname.ConfigSyncLabel {
-			return false
-		}
-		return labels[i] < labels[j]
-	})
-	parts := make([]string, 0, len(labels))
-	for _, label := range labels {
-		parts = append(parts, fmt.Sprintf("%s: %s", label, mutagenSessionCause(h.Sessions[label])))
-	}
-	return fmt.Sprintf("\n  mutagen: %s (%s) — %s\n", h.State, strings.Join(parts, "; "), h.Hint)
-}
-
-// mutagenSessionCause renders the cause phrase for one non-OK session
-// per spec: `N conflicts` for reason=="conflicts", `session missing`
-// for reason=="missing", `made by an older devm, without labels` for
-// MutagenReasonUnlabeled, otherwise the reason verbatim (so
-// "unknown-status", "Disconnected", "monitor-down" etc. print as-is).
-func mutagenSessionCause(s wire.MutagenSessionHealthJSON) string {
-	switch s.Reason {
-	case "conflicts":
-		return fmt.Sprintf("%d conflicts", s.Conflicts)
-	case "missing":
-		return "session missing"
-	case wire.MutagenReasonUnlabeled:
-		return "made by an older devm, without labels"
-	}
-	return s.Reason
-}
-
 // formatLANListener renders the shared LAN dispatcher's bind state —
 // daemon-scope, not per-project (see internal/host/lan.go): the
 // listener binds once, for as long as any project has at least one
@@ -925,21 +862,20 @@ func FormatStatusJSON(r StatusResult) string {
 		ApprovedConfigError *string  `json:"approved_config_error"`
 	}
 	type project struct {
-		Sandbox        string                  `json:"sandbox"`
-		State          string                  `json:"state"`
-		StateError     *string                 `json:"state_error,omitempty"`
-		Sessions       []sess                  `json:"sessions"`
-		SessionsError  *string                 `json:"sessions_error,omitempty"`
-		PendingChanges *pendingChanges         `json:"pending_changes"`
-		Drift          []drift                 `json:"drift"`
-		Routing        client.RoutingStatus    `json:"routing"`
-		Egress         *egress                 `json:"egress,omitempty"`
-		EgressError    *string                 `json:"egress_error,omitempty"`
-		IronProxy      *ironProxy              `json:"iron_proxy,omitempty"`
-		MutagenHealth  *wire.MutagenStatusJSON `json:"mutagen_health,omitempty"`
-		ApproveState   *approveState           `json:"approve_state"`
-		SoftnetDrift   *wire.SoftnetDriftInfo  `json:"softnet_drift,omitempty"`
-		LastStart      *wire.LastStart         `json:"last_start,omitempty"`
+		Sandbox        string                 `json:"sandbox"`
+		State          string                 `json:"state"`
+		StateError     *string                `json:"state_error,omitempty"`
+		Sessions       []sess                 `json:"sessions"`
+		SessionsError  *string                `json:"sessions_error,omitempty"`
+		PendingChanges *pendingChanges        `json:"pending_changes"`
+		Drift          []drift                `json:"drift"`
+		Routing        client.RoutingStatus   `json:"routing"`
+		Egress         *egress                `json:"egress,omitempty"`
+		EgressError    *string                `json:"egress_error,omitempty"`
+		IronProxy      *ironProxy             `json:"iron_proxy,omitempty"`
+		ApproveState   *approveState          `json:"approve_state"`
+		SoftnetDrift   *wire.SoftnetDriftInfo `json:"softnet_drift,omitempty"`
+		LastStart      *wire.LastStart        `json:"last_start,omitempty"`
 	}
 	type body struct {
 		Daemon  daemon   `json:"daemon"`
@@ -987,7 +923,6 @@ func FormatStatusJSON(r StatusResult) string {
 			EgressError:   r.EgressError,
 			Drift:         drifts,
 			Routing:       r.Routing,
-			MutagenHealth: r.MutagenHealth,
 			SoftnetDrift:  r.SoftnetDrift,
 			LastStart:     r.LastStart,
 		}

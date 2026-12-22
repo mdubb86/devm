@@ -118,7 +118,7 @@ func TestApproveReview_ReportsTheApprovalAndProposal(t *testing.T) {
 	require.NoError(t, store.Write("proj", []byte("project:\n  name: p\n"), nil, nil, nil, nil, "user"))
 	require.NoError(t, WriteLastProposal(cfg, "proj", ProposalMetadata{
 		Cwd: "/home/devm/proj", Branch: "feature-x", Reason: "test reason",
-		Timestamp: "2026-09-14T12:00:00Z", Source: "guest", Kinds: []string{"devm.yaml"},
+		Timestamp: "2026-09-14T12:00:00Z", Kinds: []string{"devm.yaml"},
 	}))
 
 	resp := reviewOf(t, cfg, "proj", macCwd)
@@ -135,7 +135,6 @@ func TestApproveReview_ReportsTheApprovalAndProposal(t *testing.T) {
 	assert.Equal(t, "/home/devm/proj", p.GetCwd())
 	assert.Equal(t, "feature-x", p.GetBranch())
 	assert.Equal(t, "test reason", p.GetReason())
-	assert.Equal(t, "guest", p.GetSource())
 	assert.Equal(t, []string{"devm.yaml"}, p.GetKinds())
 	assert.Equal(t, "2026-09-14T12:00:00Z", p.GetTimestamp().AsTime().Format("2006-01-02T15:04:05Z"))
 }

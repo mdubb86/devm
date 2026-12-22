@@ -172,45 +172,6 @@ func TestStatus_ProxyHealthyTrueWhenAllRunningHealthy(t *testing.T) {
 	assert.Empty(t, res.ProxyError)
 }
 
-// TestRunStatus_MutagenHealthPropagatesForCurrentProject proves
-// RunStatus picks this project's own MutagenHealth verdict out of
-// /status/all's cross-project rows (project "x"), ignoring other
-// projects' rows.
-func TestRunStatus_MutagenHealthPropagatesForCurrentProject(t *testing.T) {
-	cache := host.NewStateCache()
-	cache.AddProject("x")
-	cache.SetVMState("x", host.VMRunning)
-	cache.SetMutagenSessionHealth("x", "repo", host.MutagenSessionHealth{State: wire.MutagenDead, Reason: "missing"})
-	cache.AddProject("other-proj")
-	cache.SetVMState("other-proj", host.VMRunning)
-	cache.SetMutagenSessionHealth("other-proj", "repo", host.MutagenSessionHealth{State: wire.MutagenOK})
-	cleanup := startStatusAllDaemon(t, cache)
-	defer cleanup()
-
-	res, err := RunStatus(identity.Prod, "x", "/tmp/fake", "test-fp")
-	require.NoError(t, err)
-	require.NotNil(t, res.MutagenHealth)
-	assert.Equal(t, wire.MutagenDead, res.MutagenHealth.State)
-	require.Contains(t, res.MutagenHealth.Sessions, "repo")
-	assert.Equal(t, wire.MutagenDead, res.MutagenHealth.Sessions["repo"].State)
-	assert.Equal(t, "missing", res.MutagenHealth.Sessions["repo"].Reason)
-}
-
-// TestRunStatus_MutagenHealthNilWhenUntracked proves res.MutagenHealth
-// stays nil rather than claiming a verdict when the cache has never
-// recorded one for this project.
-func TestRunStatus_MutagenHealthNilWhenUntracked(t *testing.T) {
-	cache := host.NewStateCache()
-	cache.AddProject("x")
-	cache.SetVMState("x", host.VMRunning)
-	cleanup := startStatusAllDaemon(t, cache)
-	defer cleanup()
-
-	res, err := RunStatus(identity.Prod, "x", "/tmp/fake", "test-fp")
-	require.NoError(t, err)
-	assert.Nil(t, res.MutagenHealth)
-}
-
 // With the daemon gone, status says so: what the host knows comes only
 // from the daemon.
 func TestRunStatus_DaemonDown(t *testing.T) {

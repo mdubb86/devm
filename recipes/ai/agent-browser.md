@@ -61,7 +61,7 @@ won't load.
   postinstall. The CLI still works end-to-end afterwards (`open`,
   `snapshot`, click/fill against a page) — the postinstall is not on
   the critical path.
-- **Rehydration.** No extra step — `install()` re-runs on the next
+- **After teardown.** No extra step — `install()` re-runs on the next
   fresh VM after teardown; Playwright's own recipe re-runs `playwright
   install chromium` alongside.
 

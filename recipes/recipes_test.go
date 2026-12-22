@@ -77,6 +77,7 @@ var recipeRetiredTerms = []string{
 	"sandbox_name",
 	"kit-policy", "kit policy",
 	"anchor process", "anchor-alive",
+	"devm resolve", "synced both ways",
 }
 
 // scanRecipeForRetiredTerms returns the list of retired terms found in

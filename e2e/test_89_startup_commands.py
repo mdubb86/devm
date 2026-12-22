@@ -1,10 +1,10 @@
 """89: `startup:` runs on EVERY boot, under passthrough mode, and iron-proxy
 enforcement is still applied afterward.
 
-`startup:` sees a hydrated workspace: the primary repo is cloned and
-synced into the guest before `startup:` runs, and a file added only on
-the Mac side while the VM is stopped reaches the guest before the next
-boot's `startup:`, so a `startup:` command can rely on both.
+`startup:` sees a hydrated workspace: the primary repo is cloned into
+its volume before the first boot's `startup:` runs, and the volume is
+mounted again before every later boot's `startup:`, so a `startup:`
+command can rely on the workspace on every boot.
 
 Contrast with `install:` (test_88): `install:` is first-boot-only and
 gated by /var/lib/devm/provisioned. `startup:` has no such gate — it's
@@ -55,7 +55,6 @@ import pytest
 
 from helpers import stop_and_wait_stopped
 from helpers.exec_retry import devm_exec_with_retry
-from helpers.mutagen_e2e import mirror_path
 
 pytestmark = pytest.mark.devm
 
@@ -76,15 +75,9 @@ SVC_FETCH_FILE = "/home/devm/.svc-fetch"
 NON_ALLOWLISTED_HOST = "https://example.com"
 
 # Touched by startup() when the primary repo's README is already in the
-# guest -- the repo must be hydrated before startup: runs.
+# guest -- the repo must be hydrated before startup: runs. It lives on
+# the VM's own disk, not the repo's volume.
 HYDRATION_MARKER_FILE = "/home/devm/.startup-saw-hydration"
-
-# Touched by startup() when it sees MAC_ONLY_FILE, a file written only
-# into the primary repo's Mac mirror while the VM is stopped (an
-# untracked file in the checkout, so the repo check still passes). The
-# sync must carry it into the guest before the restart's startup: runs.
-MAC_ONLY_FILE = "mac-seeded-file"
-MAC_ONLY_MARKER_FILE = "/home/devm/.startup-saw-mac-only-file"
 
 
 @pytest.mark.slow
@@ -113,8 +106,7 @@ def test_startup_runs_every_boot_open_egress_enforced_after(workspace, devm, san
         "startup() {\n"
         f"  echo run >> {COUNT_FILE}\n"
         f"  curl -sf -m 10 {NON_ALLOWLISTED_HOST} -o {STARTUP_FETCH_FILE} || true\n"
-        f"  test -f /home/devm/{label}/README && touch {HYDRATION_MARKER_FILE}\n"
-        f"  if test -f /home/devm/{label}/{MAC_ONLY_FILE}; then touch {MAC_ONLY_MARKER_FILE}; fi\n"
+        f"  if test -f /home/devm/{label}/README; then touch {HYDRATION_MARKER_FILE}; fi\n"
         "}\n"
     )
 
@@ -195,16 +187,15 @@ def test_startup_runs_every_boot_open_egress_enforced_after(workspace, devm, san
     # ---- Every boot, part 2: devm stop + devm shell restart bumps the
     # ---- counter to 2 — startup: re-ran, unlike install: (test_88),
     # ---- which stays at 1 across a restart. ----
-    assert devm_exec_with_retry(
-        devm.path, ["test", "-e", MAC_ONLY_MARKER_FILE],
+    # Remove the hydration marker so the restart's startup: has to make
+    # it again.
+    rm = devm_exec_with_retry(
+        devm.path, ["rm", HYDRATION_MARKER_FILE],
         cwd=str(workspace.path), timeout=30,
-    ).returncode != 0, "the Mac-only file is not written yet; startup: cannot have seen it"
+    )
+    assert rm.returncode == 0, f"rm {HYDRATION_MARKER_FILE} failed: {rm.stderr.decode()!r}"
 
     stop_and_wait_stopped(devm, sandbox_name)
-    # Mac-only content, added while the VM is stopped.
-    mirror = mirror_path(workspace.vm_name, label)
-    assert (mirror / ".git").is_dir(), f"no checkout in the Mac mirror at {mirror}"
-    (mirror / MAC_ONLY_FILE).write_text("seeded\n")
     reshell = subprocess.run(
         [devm.path, "start"],
         cwd=str(workspace.path), capture_output=True, timeout=300,
@@ -213,14 +204,13 @@ def test_startup_runs_every_boot_open_egress_enforced_after(workspace, devm, san
 
     assert count() == 2, "startup: must re-run on every boot, including a stop/restart cycle"
 
-    # ---- The restart's startup: saw the file that existed only on the
-    # ---- Mac side before the boot: the sync hydrated the guest first. ----
+    # ---- The restart's startup: saw the repo: its volume was mounted
+    # ---- before startup: ran. ----
     seen = devm_exec_with_retry(
-        devm.path, ["test", "-f", MAC_ONLY_MARKER_FILE],
+        devm.path, ["test", "-f", HYDRATION_MARKER_FILE],
         cwd=str(workspace.path), timeout=30,
     )
     assert seen.returncode == 0, (
-        f"startup: did not see /home/devm/{label}/{MAC_ONLY_FILE}, written "
-        "only into the Mac mirror while the VM was stopped — the workspace "
-        "should be synced before startup: runs"
+        f"the restart's startup: did not see /home/devm/{label}/README — "
+        "the repo's volume should be mounted before startup: runs"
     )

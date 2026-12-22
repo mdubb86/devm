@@ -86,7 +86,7 @@ func TestApplyLive_CronChange_PipesBundle(t *testing.T) {
 		}
 		err := ApplyLive(context.Background(), tr, "p-vm", []Change{
 			cronChangeShape(kind),
-		}, cfg, nil, dir, dir, nil, nil, nil, nil, nil, identity.Config{}, nil, nil)
+		}, cfg, nil, dir, dir, nil, nil, nil, nil, identity.Config{}, nil, nil)
 		require.NoError(t, err, "kind=%v", kind)
 
 		_, statErr := os.Stat(filepath.Join(dir, ".devm"))

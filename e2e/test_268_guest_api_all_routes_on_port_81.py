@@ -1,7 +1,7 @@
 """268: the per-project guest-API listener on 192.168.127.1:81 serves
-EVERY devm → Mac route under one mux (/pop, /propose, /passthrough,
-/refresh-bundle, /recipes/list), and the retired port 82 is actually
-refused by softnet.
+EVERY devm → Mac route under one mux (/pop, /passthrough,
+/refresh-bundle, /recipes/list), serves no /propose or /resolve, and
+the retired port 82 is actually refused by softnet.
 
 Proof shape: raw curl from inside the guest hits each route and asserts
 the handler responded with SOMETHING (any HTTP status, even 4xx). A
@@ -11,8 +11,8 @@ Then curl port 82 and assert it IS 000 (softnet denies, the gateway:82
 hairpin is gone).
 
 This test doesn't exercise each handler's business logic (test_267 does
-that for /pop end-to-end, and the Go unit tests cover /propose etc.) —
-its job is only to prove the port collapse: one listener, five routes,
+that for /pop end-to-end, and the Go unit tests cover the rest) —
+its job is only to prove the port collapse: one listener, four routes,
 port 82 dead."""
 from __future__ import annotations
 import subprocess
@@ -59,7 +59,6 @@ def test_guest_api_all_routes_on_port_81(devm, workspace):
     # 5 s limit.
     routes = [
         ("/pop", "POST"),
-        ("/propose", "POST"),
         ("/passthrough", "POST"),
         ("/refresh-bundle", "GET"),
         ("/recipes/list", "GET"),
@@ -74,6 +73,11 @@ def test_guest_api_all_routes_on_port_81(devm, workspace):
         # Being extra pedantic — HTTP codes are 100..599; a value
         # outside that range would be a parsing failure above.
         assert 100 <= status <= 599, f"port 81 {path}: parsed garbage status {status}"
+
+    # The guest edits no config, so the listener has no route for it.
+    for path in ("/propose", "/resolve"):
+        _, status = _guest_curl(devm, workspace, f"http://192.168.127.1:81{path}", "POST")
+        assert status == 404, f"port 81 {path} answered HTTP {status}; the route should not exist"
 
     # Port 82 is the retired propose port. Softnet now denies the
     # gateway:82 hairpin, so curl should fail with no HTTP response.

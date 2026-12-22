@@ -1,92 +1,64 @@
-"""146: adding a volume while the VM is stopped is picked up on the
-next `devm start` without a manual reconcile step.
+"""146: a volume added while the VM is stopped is recorded by
+`devm reconcile` and mounted by the next `devm start`.
 
-Cold-start, stop, add a volume to devm.yaml and approve it, then
-`devm start` again. That start must create the new volume's mutagen
-session, and the session must really back the declared guest path:
-a file written there reaches the Mac mirror, survives teardown, and is
-synced back into a fresh guest on the next cold-start. This is the
-"reconcile-while-stopped is a dry-run; next start applies naturally"
-contract from the spec.
+Start without a volume, stop, add one to devm.yaml and approve it. A
+reconcile of the stopped project applies nothing and reports the volume
+as pending a start. The next start attaches the volume's disk image and
+mounts it at the declared path, writable by devm.
+
+If the reconcile fails: a volume change was not routed to the restart
+bucket, or a stopped reconcile tried to apply it. If the path is not a
+mount after the start: the start did not attach or mount the new image.
 """
 from __future__ import annotations
 
+import json
 import subprocess
 
 import pytest
 
-from helpers.mutagen_e2e import entity_sessions, flush_all, mirror_path
+from helpers import stop_and_wait_stopped
 
 pytestmark = pytest.mark.devm
 
+_PATH = "/home/devm/scratch"
 
-@pytest.mark.timeout(600)
+
+def _start(devm, workspace, what: str) -> None:
+    r = subprocess.run(
+        [devm.path, "start"], cwd=str(workspace.path),
+        capture_output=True, timeout=600,
+    )
+    assert r.returncode == 0, f"{what} failed:\n{r.stderr.decode()}"
+
+
 @pytest.mark.slow
-def test_volume_added_while_stopped_picked_up_on_next_start(devm, workspace, sandbox_name):
-    workspace.write_devmyaml()
-    workspace.write_devm_sh(
-        "#!/usr/bin/env bash\n"
-        "set -eo pipefail\n"
-        "install() {\n"
-        "  true\n"
-        "}\n"
-    )
-    scratch_mirror = mirror_path(workspace.vm_name, "scratch")
-    # Cold-start without a volume.
+@pytest.mark.timeout(1200)
+def test_volume_added_while_stopped_mounted_on_next_start(devm, workspace, sandbox_name):
+    workspace.write_devmyaml(no_repo=True)
     devm.approve()
-    r = subprocess.run(
-        [devm.path, "start"],
-        cwd=str(workspace.path), capture_output=True, timeout=300,
-    )
-    assert r.returncode == 0, f"first cold-start failed:\n{r.stderr.decode()}"
-    sessions = entity_sessions(workspace.vm_name, "scratch")
-    assert sessions == [], (
-        f"a scratch session exists before the volume is declared: {sessions}"
-    )
+    _start(devm, workspace, "first start")
+    stop_and_wait_stopped(devm, sandbox_name, timeout=60)
 
-    # Stop, preserving disk.
-    devm.stop(timeout=60)
-
-    # Add the volume declaration while stopped.
-    workspace.patch_devmyaml(
-        volumes={"scratch": "/var/lib/scratch"},
-    )
+    workspace.patch_devmyaml(volumes={"scratch": _PATH})
     devm.approve()
 
-    start = subprocess.run(
-        [devm.path, "start"], cwd=str(workspace.path),
-        capture_output=True, timeout=300,
-    )
-    assert start.returncode == 0, f"start after edit failed:\n{start.stderr.decode()}"
-    sessions = entity_sessions(workspace.vm_name, "scratch")
-    assert len(sessions) == 1, (
-        f"start did not create exactly one session for the new volume: {sessions}"
-    )
+    rec = devm.reconcile(json_out=True, timeout=120)
+    body = json.loads(rec.stdout.decode())
+    assert body["sandbox_state"] == "stopped", body
+    assert body["next_action"] == "start_required", body
+    assert not body.get("applied"), body
+    pending = [(c["kind"], c.get("key")) for c in body.get("pending") or []]
+    assert pending == [("volume_change", "scratch")], body
 
-    # Prove the session really backs /var/lib/scratch: a guest write
-    # reaches the Mac mirror, survives teardown, and comes back.
-    r = subprocess.run(
-        [devm.path, "exec", "--", "sudo", "sh", "-c",
-         "echo persist > /var/lib/scratch/sentinel"],
-        cwd=str(workspace.path), capture_output=True, timeout=60,
-    )
-    assert r.returncode == 0, f"sentinel write failed:\n{r.stderr.decode()}"
-    flush_all(workspace.vm_name)
-    assert (scratch_mirror / "sentinel").read_text().strip() == "persist", (
-        f"guest write to /var/lib/scratch did not reach {scratch_mirror}"
-    )
-
-    devm.teardown(yes=True, timeout=60)
+    _start(devm, workspace, "start after adding the volume")
 
     r = subprocess.run(
-        [devm.path, "start"], cwd=str(workspace.path),
-        capture_output=True, timeout=300,
+        [devm.path, "exec", "bash", "-c",
+         f"findmnt -n -o TARGET --target {_PATH} && whoami && touch {_PATH}/written && echo ok"],
+        cwd=str(workspace.path), capture_output=True, timeout=120,
     )
-    assert r.returncode == 0, f"cold-start after teardown failed:\n{r.stderr.decode()}"
-    flush_all(workspace.vm_name)
-    r = subprocess.run(
-        [devm.path, "exec", "--", "cat", "/var/lib/scratch/sentinel"],
-        cwd=str(workspace.path), capture_output=True, timeout=60,
+    assert r.returncode == 0, f"probe of {_PATH} failed:\n{r.stderr.decode()}"
+    assert r.stdout.decode().split() == [_PATH, "devm", "ok"], (
+        f"{_PATH} is not its own mount writable by devm:\n{r.stdout.decode()}"
     )
-    assert r.returncode == 0, f"post-teardown read failed:\n{r.stderr.decode()}"
-    assert r.stdout.decode().strip() == "persist"

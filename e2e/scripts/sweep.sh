@@ -79,46 +79,6 @@ _e2e_python() {
     (cd "$e2e_dir" && uv run --quiet python -m "$@")
 }
 
-# _e2e_mutagen runs the e2e slot's mutagen CLI against the slot's own
-# mutagen daemon. MUTAGEN_DISABLE_AUTOSTART: with no daemon running the
-# call fails instead of starting one.
-_e2e_mutagen() {
-    MUTAGEN_DATA_DIRECTORY="$E2E_RUNDIR/mutagen/data" \
-        MUTAGEN_SSH_PATH="$E2E_RUNDIR/mutagen-ssh-dir" \
-        MUTAGEN_DISABLE_AUTOSTART=1 \
-        "$E2E_RUNDIR/bin/mutagen" "$@"
-}
-
-# terminate_e2e_mutagen_sessions PROJECT... terminates every mutagen
-# session of each PROJECT in the e2e slot: devm-PROJECT-<label> per repo
-# or volume, and devm-PROJECT-config-sync. A session outlives its deleted VM
-# for good (mutagen reloads it on every restart and keeps redialing), so
-# the sweep must end it. Returns 1, naming what is left, if the list or
-# any terminate fails.
-terminate_e2e_mutagen_sessions() {
-    [ $# -gt 0 ] || return 0
-    _e2e_slot || return 1
-    local out id name p rc=0
-    if ! out=$(_e2e_mutagen sync list --template '{{range .}}{{.Identifier}} {{.Name}}{{"\n"}}{{end}}' 2>&1); then
-        echo "e2e sweep: mutagen sync list failed, sessions of $* left in place: $out" >&2
-        return 1
-    fi
-    while read -r id name; do
-        [ -z "$id" ] && continue
-        for p in "$@"; do
-            if [[ "$name" == "devm-$p-"* ]]; then
-                echo "  mutagen sync terminate $name" >&2
-                if ! out=$(_e2e_mutagen sync terminate "$id" 2>&1); then
-                    echo "e2e sweep: could not terminate mutagen session $name: $out" >&2
-                    rc=1
-                fi
-                break
-            fi
-        done
-    done <<<"$out"
-    return $rc
-}
-
 # _e2e_tart_names prints the name of every VM tart lists. Returns 1,
 # saying why, if tart list fails: a broken check never reads as "no VMs".
 _e2e_tart_names() {
@@ -141,8 +101,7 @@ _e2e_vm_exists() {
 # sweep_registry removes resources the CURRENT run registered but whose
 # fixtures never got to clean up (pytest SIGKILL, wedged worker), and
 # records as leaks the ones registry.remove found and cleaned. Returns 1
-# if a check could not run, a sandbox's mutagen sessions could not be
-# terminated, or a resource survived its removal.
+# if a check could not run or a resource survived its removal.
 sweep_registry() {
     [ -z "${E2E_REGISTRY:-}" ] && return 0
     [ -s "$E2E_REGISTRY" ] || return 0
@@ -159,7 +118,6 @@ sweep_registry() {
                 case "$exists" in
                     0)
                         _e2e_leak vm "$val"
-                        terminate_e2e_mutagen_sessions "$val" || rc=1
                         echo "  tart delete $val"
                         tart stop "$val" >/dev/null 2>&1 || true
                         tart delete "$val" >/dev/null 2>&1 || true
@@ -170,7 +128,7 @@ sweep_registry() {
                             rc=1
                         fi
                         ;;
-                    1) terminate_e2e_mutagen_sessions "$val" || rc=1 ;;
+                    1) ;;
                     *) echo "e2e sweep: could not check for tart VM $val" >&2; rc=1 ;;
                 esac
                 ;;
@@ -289,13 +247,12 @@ _e2e_softnet_sock_of() {
 }
 
 # purge_e2e_leftovers removes everything a PRIOR run (or a run that just
-# ended, cleanly or not) left in the e2e slot: e2e-* tart VMs and their
-# mutagen sessions (reap_e2e_vms), every
-# process whose argv references the e2e identity's runtime dir
-# (iron-proxy, softnet, setsid shims, mutagen ssh — the survive-daemon-
+# ended, cleanly or not) left in the e2e slot: e2e-* tart VMs
+# (reap_e2e_vms), every process whose argv references the e2e identity's
+# runtime dir (iron-proxy, softnet, setsid shims — the survive-daemon-
 # restart design means nothing else ever kills these once their
-# project's teardown is missed), then stray mutagen daemons, orphaned
-# softnet sockets, stale e2e temp dirs and e2e projects' kept files
+# project's teardown is missed), then orphaned softnet sockets, stale
+# e2e temp dirs and e2e projects' kept files
 # (purge_e2e_slot_leftovers), and expires old evidence logs
 # (expire_e2e_evidence_logs). The VMs go first, so no project whose kept
 # files are removed is still live.
@@ -308,10 +265,8 @@ _e2e_softnet_sock_of() {
 #     daemon itself (argv `$DEVM_E2E_BIN`), or the root
 #     helper.
 #   - Descendants of the currently-running `devm-e2e serve` daemon are
-#     EXCLUDED — its `mutagen sync monitor` subprocess argv matches
-#     the runtime-dir pattern but isn't a leftover, it's an in-flight
-#     child. Reaping it would just make the daemon's own subscriber
-#     reconnect a moment later and inflate the "leftover count".
+#     EXCLUDED — a child whose argv matches the runtime-dir pattern
+#     isn't a leftover, it's in flight.
 #
 # Known residue: a proxy the still-running e2e daemon tracks in live
 # state gets respawned by its watchdog within ~30s of being killed
@@ -335,10 +290,9 @@ purge_e2e_leftovers() {
     candidate_pids=$(pgrep -f "$e2e_rundir/" 2>/dev/null || true)
 
     # exclude descendants of the currently-running devm-e2e daemon: they
-    # aren't leftovers, they're its own children (mutagen sync monitor,
-    # subshells it forked, etc.). This is a POSIX ps-based ancestor
-    # walk so it works even when pgrep -P wouldn't help (multi-level
-    # descendants).
+    # aren't leftovers, they're its own children (subshells it forked,
+    # etc.). This is a POSIX ps-based ancestor walk so it works even when
+    # pgrep -P wouldn't help (multi-level descendants).
     local daemon_pid
     daemon_pid=$(pgrep -f "$DEVM_E2E_BIN serve" 2>/dev/null | head -1 || true)
 
@@ -382,12 +336,6 @@ E2E_RUN_SCOPE="${E2E_RUN_SCOPE:-}"
 
 # _e2e_slot_leftovers prints, one per line as `kind<TAB>value`, what
 # earlier runs and installs left in the e2e slot:
-#   mutagen  "<pid> <start time>" of a `mutagen daemon run` holding the
-#            slot's daemon.lock open on a file that has since been
-#            deleted. Such a daemon is left running when the slot's
-#            runtime dir is deleted under it: its lock is on the deleted
-#            file, so another daemon starts beside it. Found by its open
-#            files, since mutagen's argv names no data dir.
 #   softnet  a control socket in the e2e softnet dir no process holds.
 #   tmp      an e2e temp dir or file in $TMPDIR (workspaces, sshd
 #            dirs, old registries), except this run's registry.
@@ -400,38 +348,13 @@ E2E_RUN_SCOPE="${E2E_RUN_SCOPE:-}"
 # reads as "nothing left".
 _e2e_slot_leftovers() {
     _e2e_slot || return 1
-    local daemon_dir="$E2E_RUNDIR/mutagen/data/daemon" lock current held out rc pid f
+    local out f
 
     # Prod's softnet sockets serve the user's live projects.
     case "$(basename "$E2E_SOFTNET_DIR")" in
         devm-e2e-softnet-*) ;;
         *) echo "e2e sweep: refusing to sweep softnet sockets outside the e2e slot: $E2E_SOFTNET_DIR" >&2; return 1 ;;
     esac
-
-    # A stray holds daemon.lock open on an inode that is no longer the
-    # file at that path; the live daemon, even one starting right now,
-    # holds the current one.
-    # The lock's inode is read after every daemon's: a first daemon
-    # creating the lock meanwhile then holds the current inode, never
-    # an older one.
-    lock="$daemon_dir/daemon.lock"
-    out=$(pgrep -f '^mutagen daemon run' 2>&1); rc=$?
-    case $rc in
-        0|1) ;;
-        *) echo "e2e sweep: pgrep failed ($rc): $out" >&2; return 1 ;;
-    esac
-    local holding=()
-    for pid in $out; do
-        held=$(lsof -p "$pid" -Fin 2>/dev/null | awk -v want="n$lock" '
-            /^i/ { i = substr($0, 2) }
-            $0 == want { print i }')
-        [ -n "$held" ] && holding+=("$pid $held")
-    done
-    current=$(stat -f %i "$lock" 2>/dev/null)
-    for f in ${holding[@]+"${holding[@]}"}; do
-        [ "${f#* }" = "$current" ] && continue
-        printf 'mutagen\t%s\n' "$(_e2e_lock_owner "${f%% *}")"
-    done
 
     if [ -d "$E2E_SOFTNET_DIR" ]; then
         for f in "$E2E_SOFTNET_DIR"/*.sock; do
@@ -473,29 +396,18 @@ purge_e2e_slot_leftovers() {
     _e2e_leak_lines <<<"$found"
     while IFS=$'\t' read -r kind val; do
         case "$kind" in
-            # SIGKILL, never SIGTERM: a mutagen daemon that exits cleanly
-            # unlinks daemon.sock by path, and the path is the live
-            # daemon's socket now, which leaves the live daemon
-            # unreachable. Only the process the listing named is
-            # signalled (pid plus start time).
-            mutagen)
-                _e2e_kill_owner KILL "$val"
-                _e2e_wait_gone "${val%% *}" 5 "$val" || true
-                ;;
             softnet) rm -f "$val" ;;
             # A devm.yaml a test locked with chflags uchg, or a dir
             # without owner write or search permission (a read-only Go
-            # module cache), cannot be removed until that is cleared. What
-            # still cannot be removed fails the check below.
+            # module cache in a test's TMPDIR), cannot be removed until
+            # that is cleared. What still cannot be removed fails the
+            # check below.
             tmp)
                 chflags -R nouchg "$val" 2>/dev/null
                 chmod -R u+rwX "$val" 2>/dev/null
                 rm -rf "$val"
                 ;;
-            kept)
-                chmod -R u+rwX "$val" 2>/dev/null
-                rm -rf "$val"
-                ;;
+            kept) rm -rf "$val" ;;
             # Under the records' flock (folder_binding.go:
             # lockFolderRecords), which the daemon holds while it reads
             # them all. -k keeps the lock file.
@@ -514,9 +426,8 @@ purge_e2e_slot_leftovers() {
 }
 
 # reap_e2e_vms deletes every e2e-* tart VM (fixture naming, e2e/conftest.py
-# sandbox_name) and terminates its mutagen sessions first. Returns 1 if
-# tart list fails, any session could not be terminated, or a VM is still
-# listed after its delete; every VM is tried regardless.
+# sandbox_name). Returns 1 if tart list fails or a VM is still listed
+# after its delete; every VM is tried regardless.
 reap_e2e_vms() {
     local orphan_vms=() names name rc=0
     names=$(_e2e_tart_names) || return 1
@@ -526,7 +437,6 @@ reap_e2e_vms() {
     [ "${#orphan_vms[@]}" -gt 0 ] || return 0
     echo "=== e2e: reaping ${#orphan_vms[@]} leftover e2e-* tart VM(s) ===" >&2
     for name in "${orphan_vms[@]}"; do _e2e_leak vm "$name"; done
-    terminate_e2e_mutagen_sessions "${orphan_vms[@]}" || rc=1
     for name in "${orphan_vms[@]}"; do
         tart stop "$name" >/dev/null 2>&1 || true
         tart delete "$name" >/dev/null 2>&1 || true

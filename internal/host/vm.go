@@ -533,15 +533,14 @@ func prependPathEnv(env []string, dir string) []string {
 	return append(env, "PATH="+dir)
 }
 
-// tartGuestExec returns a RunScript that runs script inside name as
-// root through guest (`sudo -n bash -s`, script on stdin) — the
-// transport SetupVolumesPhase/SetupReposPhase need for their guest-side
-// scans, clones, and mirror-dir checks. Each script is killed at
-// timeout (reconcile.GuestExecTimeout in production), or when ctx ends,
-// and fails with a *tart.OutputLimitError past stdoutLimit bytes of
-// stdout (reconcile.GuestScriptOutputLimit in production) or
+// tartGuestExec returns a guestexec.RunScript that runs script inside
+// name as root through guest (`sudo -n bash -s`, script on stdin) — the
+// transport for a start's volume mounts and repo clones. Each script is
+// killed at timeout (reconcile.GuestExecTimeout in production), or when
+// ctx ends, and fails with a *tart.OutputLimitError past stdoutLimit
+// bytes of stdout (tart.ExecOutputLimit in production) or
 // tart.ExecOutputLimit of stderr.
-func tartGuestExec(ctx context.Context, guest guestexec.GuestExec, name string, timeout time.Duration, stdoutLimit int64) RunScript {
+func tartGuestExec(ctx context.Context, guest guestexec.GuestExec, name string, timeout time.Duration, stdoutLimit int64) guestexec.RunScript {
 	return func(script string) (stdout, stderr string, exitCode int, err error) {
 		execCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
@@ -646,8 +645,8 @@ type projectInfo struct {
 
 	// GuestAPIPort is the daemon's per-project guest-API HTTP listener
 	// — where softnet forwards guest TCP 192.168.127.1:81. One mux
-	// serves every devm → Mac call: /pop, /propose, /passthrough,
-	// /refresh-bundle, /recipes/*. In-memory only, set at startVM
+	// serves every devm → Mac call: /pop, /passthrough,
+	// /refresh-bundle, /recipes/*, /snapshot/*. In-memory only, set at startVM
 	// and cleared at stopVM via closeGuestAPIListener.
 	GuestAPIPort int
 

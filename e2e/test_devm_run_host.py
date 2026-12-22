@@ -19,8 +19,8 @@ and only those run. Proves the recipe's promises:
      rather than being eaten by bash's own option parser.
   K. `devm run --help` shows usage without erroring as "function not
      found".
-  L. A devm.sh changed since it was approved (as a guest edit synced to
-     the Mac would be) is refused with "devm approve" and runs nothing;
+  L. A devm.sh changed since it was approved (as an edit made after the
+     approval would be) is refused with "devm approve" and runs nothing;
      a project never approved is refused too.
 
 Every devm.sh change below is approved before it is run. Needs the

@@ -26,11 +26,10 @@ def test_filestash_serves_workspace(devm, workspace):
                        capture_output=True, timeout=180)
     assert r.returncode == 0, f"cold-start failed: {r.stderr.decode()!r}"
 
-    # Seed the sentinel INSIDE the guest. A no_repo project has no
-    # Mac→guest mutagen sync of arbitrary workspace files (devm.yaml
-    # is the only auto-synced bit); writing SENTINEL on the Mac
-    # would never show up at /home/devm/. `devm exec` with a shell
-    # fragment is the simplest way to drop a file at a known path.
+    # Seed the sentinel INSIDE the guest: nothing on the Mac is shared
+    # with the guest, so a SENTINEL written on the Mac would never show
+    # up at /home/devm/. `devm exec` with a shell fragment is the
+    # simplest way to drop a file at a known path.
     r = subprocess.run(
         [devm.path, "exec", "bash", "-c", "echo 'hello from e2e' > /home/devm/SENTINEL_FILE.txt"],
         cwd=str(workspace.path), capture_output=True, timeout=15,

@@ -65,9 +65,9 @@ func statusAllProtoJSON(t *testing.T, resp *hostv1.StatusAllResponse) []byte {
 }
 
 // statusAllFixture is the host state the status/all goldens are
-// captured from: a running project with mutagen sessions and a rebind
-// report, a stopped one whose iron-proxy lost a port, a start with no
-// cache row, and an orphan whose name sorts first but is listed last.
+// captured from: a running project with a rebind report, a stopped one
+// whose iron-proxy lost a port, a start with no cache row, and an orphan
+// whose name sorts first but is listed last.
 // It sets HOME. The daemon stamps a port clash in local time, while it
 // records starts in UTC; TestMain sets the local zone, testLocalZone,
 // which is not UTC.
@@ -85,8 +85,6 @@ func statusAllFixture(t *testing.T) (*StateCache, TartLister, *StartStopRegistry
 	cache.SetIronProxyHealth("alpha", wire.ProxyHealth{Status: wire.ProxyOK, Rebind: &wire.RebindReport{State: wire.RebindFailed, Attempts: 3, LastError: "bind 10.0.0.2:443: address already in use"}})
 	cache.SetProxyListenerHealth("alpha", true)
 	cache.SetApproveState("alpha", ApproveStateSummary{Diverged: true})
-	cache.SetMutagenSessionHealth("alpha", "config-sync", MutagenSessionHealth{State: wire.MutagenOK})
-	cache.SetMutagenSessionHealth("alpha", "code", MutagenSessionHealth{State: wire.MutagenDegraded, Reason: "conflicts", Conflicts: 2})
 	stage, errText := "provision", "apt-get exited 100"
 	require.NoError(t, WriteLastStart(identity.Prod, "alpha", wire.LastStart{State: "failed", Stage: &stage, Error: &errText, StartedAt: startedAt, FinishedAt: &finishedAt}))
 
@@ -147,49 +145,6 @@ func TestStatusAll_RunningWithMissingProxyAndStopped(t *testing.T) {
 	assert.True(t, got["running-proj"].GetVmRunning())
 	assert.Equal(t, string(wire.ProxyMissing), got["running-proj"].GetProxy().GetStatus())
 	assert.False(t, got["stopped-proj"].GetVmRunning())
-}
-
-// A project that never had a sync session observed carries no mutagen
-// health at all.
-func TestStatusAll_MutagenHealth_UnsetWhenNeverObserved(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	cache := NewStateCache()
-	cache.AddProject("untracked-proj")
-	cache.SetVMState("untracked-proj", VMRunning)
-
-	got := statusAllOf(t, cache, &StartStopRegistry{})
-
-	require.Contains(t, got, "untracked-proj")
-	assert.Nil(t, got["untracked-proj"].MutagenHealth)
-}
-
-// Each session carries its own state, a reason only when it has one,
-// and the project a hint naming the degraded session.
-func TestStatusAll_MutagenHealth_StructuredPerSession(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	cache := NewStateCache()
-	cache.AddProject("pieceworks")
-	cache.SetVMState("pieceworks", VMRunning)
-	cache.SetMutagenSessionHealth("pieceworks", "config-sync", MutagenSessionHealth{State: wire.MutagenOK})
-	cache.SetMutagenSessionHealth("pieceworks", "code", MutagenSessionHealth{
-		State: wire.MutagenDegraded, Reason: "conflicts", Conflicts: 3,
-	})
-
-	mh := statusAllOf(t, cache, &StartStopRegistry{})["pieceworks"].GetMutagenHealth()
-
-	require.NotNil(t, mh)
-	assert.Equal(t, string(wire.MutagenDegraded), mh.GetState())
-	assert.Equal(t, "run `mutagen sync list devm-pieceworks-code` to review", mh.GetHint())
-	ok := mh.GetSessions()["config-sync"]
-	require.NotNil(t, ok)
-	assert.Equal(t, string(wire.MutagenOK), ok.GetState())
-	assert.Nil(t, ok.Reason)
-	assert.Zero(t, ok.GetConflicts())
-	degraded := mh.GetSessions()["code"]
-	require.NotNil(t, degraded)
-	assert.Equal(t, string(wire.MutagenDegraded), degraded.GetState())
-	assert.Equal(t, "conflicts", degraded.GetReason())
-	assert.EqualValues(t, 3, degraded.GetConflicts())
 }
 
 func TestStatusAll_NoCacheRows_NoProjects(t *testing.T) {

@@ -21,7 +21,6 @@ import (
 // processStarts, with how many each has. The list only shrinks: each
 // site moves onto guestexec.GuestExec and leaves it.
 var guestEntries = map[string]int{
-	"cmd/tart-mutagen-ssh/main.go:main":                                  1,
 	"internal/image/builder.go:tartExecCleanup":                          1,
 	"internal/image/builder.go:tartExecIdentity":                         1,
 	"internal/image/builder.go:tartExecStdin":                            1,

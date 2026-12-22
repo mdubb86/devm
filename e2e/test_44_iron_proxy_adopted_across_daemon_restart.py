@@ -11,17 +11,17 @@ What this pins:
     project_id (`<runtime_dir>/iron-proxy/<slug>.yaml`).
   - `devm service restart` does NOT kill iron-proxy (same PID before
     and after).
-  - The guest-API listener (`:81`, serving /pop, /propose,
-    /passthrough, /refresh-bundle and /recipes) is reachable from
+  - The guest-API listener (`:81`, serving /pop, /passthrough,
+    /refresh-bundle, /recipes and /snapshot) is reachable from
     inside the running guest after the daemon restart — proves the
     adopt path re-binds it and re-pushes softnet's forward-targets so
     guest-initiated flows survive a restart. Without this, every devm
     command from the guest hits `connection refused` on the stale port
     the pre-restart daemon had bound.
-  - `devm propose` succeeds end-to-end from inside the guest after
+  - `devm passthrough` succeeds end-to-end from inside the guest after
     the daemon restart — proves the adopt path rehydrates
     `cache.MacCwd` from the persisted StateSnapshot. Without this,
-    every propose/passthrough/approve call returns 412 "project not
+    every guest passthrough request returns 412 "project not
     started" because the precondition check reads a cache field that
     stays empty across the restart otherwise. Strictly stronger than
     the /dev/tcp probe above (which only proves listeners are
@@ -132,7 +132,7 @@ def test_iron_proxy_survives_daemon_restart(devm, workspace, sandbox_name):
         "the guest-API listener and re-push softnet's forward-target map."
     )
 
-    # Cache-state rehydrate. `devm propose` hits /propose on the
+    # Cache-state rehydrate. `devm passthrough` hits /passthrough on the
     # softnet :81 forward, whose handler reads cache.ProjectRow.MacCwd
     # and rejects with 412 "project not started" if empty. MacCwd is
     # stamped once at the start and no watchdog check reconciles it,
@@ -141,18 +141,17 @@ def test_iron_proxy_survives_daemon_restart(devm, workspace, sandbox_name):
     # StateSnapshot. This is a strict superset of the /dev/tcp probe:
     # the probe proves the port is reachable, this proves the handler
     # can serve real requests with correct state.
-    propose = subprocess.run(
-        [devm.path, "exec", "devm", "propose", "--reason", "post-restart adopt smoke"],
+    passthrough = subprocess.run(
+        [devm.path, "exec", "devm", "passthrough", "1m", "--reason", "post-restart adopt smoke"],
         cwd=str(workspace.path), capture_output=True, timeout=30,
     )
-    assert propose.returncode == 0, (
-        f"devm propose failed after daemon restart (rc={propose.returncode}):\n"
-        f"stdout: {propose.stdout.decode()!r}\n"
-        f"stderr: {propose.stderr.decode()!r}\n"
+    assert passthrough.returncode == 0, (
+        f"devm passthrough failed after daemon restart (rc={passthrough.returncode}):\n"
+        f"stdout: {passthrough.stdout.decode()!r}\n"
+        f"stderr: {passthrough.stderr.decode()!r}\n"
         "The adopt path must rehydrate cache.MacCwd from the persisted "
-        "StateSnapshot — otherwise every guest-initiated propose / "
-        "passthrough / approve call returns 412 until the user runs "
-        "`devm start` again."
+        "StateSnapshot — otherwise every guest passthrough request "
+        "returns 412 until the user runs `devm start` again."
     )
 
     # The adopted iron-proxy's audit lines keep reaching its log store.

@@ -1,6 +1,6 @@
 // last_proposal.go — per-project storage for the most recent
-// guest-originated propose call. Written by POST /propose, read by the
-// approve review, cleared by an approve.
+// `devm propose` call. Written by recordProposal, read by the approve
+// review, cleared by an approve.
 package host
 
 import (
@@ -14,8 +14,8 @@ import (
 	"github.com/mdubb86/devm/internal/projectdir"
 )
 
-// ProposalMetadata is the attribution ribbon a guest-originated
-// propose call ships to the Mac side. It lives on disk at
+// ProposalMetadata is the attribution a `devm propose` call records.
+// It lives on disk at
 // <RuntimeDir>/<projectID>/last-proposal.json; consumers read it
 // through ReadLastProposal.
 //
@@ -29,7 +29,6 @@ type ProposalMetadata struct {
 	Branch    string   `json:"branch"`
 	Reason    string   `json:"reason"`
 	Timestamp string   `json:"timestamp"`
-	Source    string   `json:"source"`
 	Kinds     []string `json:"kinds"`
 }
 

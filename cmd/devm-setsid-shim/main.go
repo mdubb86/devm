@@ -1,10 +1,9 @@
-// devm-setsid-shim runs a child that must outlive the devm daemon
-// (iron-proxy, the mutagen daemon): it puts the child in a new
-// session detached from the daemon's process tree, and writes the
-// child's output into a log store of its own, so that output survives
-// the daemon dying too.
+// devm-setsid-shim runs a child that must outlive the devm daemon (a
+// project's iron-proxy): it puts the child in a new session detached
+// from the daemon's process tree, and writes the child's output into a
+// log store of its own, so that output survives the daemon dying too.
 //
-//	devm-setsid-shim --log-store DIR --source S [--project P] -- CHILD ARGS...
+//	devm-setsid-shim --log-store DIR --source S --project P -- CHILD ARGS...
 //
 // # Session detach
 //
@@ -72,7 +71,7 @@ const storeWait = 10 * time.Second
 // -ldflags "-X main.storeRetry=...".
 var storeRetry = "30s"
 
-const usage = "usage: devm-setsid-shim --" + shimargs.LogStore + " DIR --" + shimargs.Source + " S [--" + shimargs.Project + " P] -- CHILD [ARGS...]"
+const usage = "usage: devm-setsid-shim --" + shimargs.LogStore + " DIR --" + shimargs.Source + " S --" + shimargs.Project + " P -- CHILD [ARGS...]"
 
 type config struct {
 	store, source, project string
@@ -112,6 +111,9 @@ func parseArgs(args []string) (config, error) {
 	}
 	if c.source == "" {
 		return config{}, fmt.Errorf("--%s is required", shimargs.Source)
+	}
+	if c.project == "" {
+		return config{}, fmt.Errorf("--%s is required", shimargs.Project)
 	}
 	if len(c.child) == 0 {
 		return config{}, errors.New("no child command after --")
@@ -162,7 +164,7 @@ func main() {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 
 	// The child starts before the store is opened: the supervisor gives
-	// a shim only a couple of seconds to start its child, and the store
+	// a shim only a few seconds to start its child, and the store
 	// may still be held by the previous run's shim for longer. Until
 	// the store is open the child's output waits in its pipes.
 	if err := cmd.Start(); err != nil {
@@ -225,11 +227,9 @@ func main() {
 // newLogger is the logger for the child's records, each carrying the
 // shim's source and project.
 func newLogger(dst io.Writer, c config) *slog.Logger {
-	attrs := []slog.Attr{slog.String("source", c.source)}
-	if c.project != "" {
-		attrs = append(attrs, slog.String("project", c.project))
-	}
-	return slog.New(slog.NewJSONHandler(dst, nil).WithAttrs(attrs))
+	return slog.New(slog.NewJSONHandler(dst, nil).WithAttrs([]slog.Attr{
+		slog.String("source", c.source), slog.String("project", c.project),
+	}))
 }
 
 // retryOpen tries to open the store every interval until it opens or

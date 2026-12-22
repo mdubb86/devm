@@ -1,6 +1,7 @@
 package schema
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -394,6 +395,16 @@ func TestServiceResolveBind(t *testing.T) {
 	assert.Equal(t, "127.0.0.1", Service{Port: 80}.ResolveBind())
 	assert.Equal(t, "0.0.0.0", Service{Port: 80, BindIP: "0.0.0.0"}.ResolveBind())
 	assert.Equal(t, "192.168.1.10", Service{Port: 5432, BindIP: "192.168.1.10"}.ResolveBind())
+}
+
+// The guest has no config to propose from, so guest: has no propose gate.
+func TestCheckUnknownKeys_GuestPropose_Rejected(t *testing.T) {
+	err := CheckUnknownKeys([]byte("project:\n  name: x\nguest:\n  propose: false\n"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unknown field")
+	assert.Contains(t, err.Error(), "propose")
+	assert.Contains(t, err.Error(), "guest")
+	require.NoError(t, CheckUnknownKeys([]byte("project:\n  name: x\nguest:\n  passthrough: false\n")))
 }
 
 func TestCheckUnknownKeys_NetworkChild_Rejected(t *testing.T) {
@@ -1212,16 +1223,6 @@ func TestValidateRepos_PrimaryDetermination(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "multiple entries without a `url:`")
 	})
-
-	t.Run("primary marked volume false errors", func(t *testing.T) {
-		c := Config{Repos: map[string]RepoConfig{
-			"main":   {Primary: boolPtr(true), Volume: boolPtr(false)},
-			"second": {URL: strPtr("git@github.com:me/second.git")},
-		}}
-		err := c.validateRepos()
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "primary cannot have volume: false")
-	})
 }
 
 // ---------- validateRepos: secondaries require url ----------
@@ -1262,7 +1263,7 @@ func TestValidateLabels_Collision(t *testing.T) {
 		}}
 		err := c.validateLabels("")
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), `label "foo"`)
+		assert.Contains(t, err.Error(), `guest path "/home/devm/foo"`)
 		assert.Contains(t, err.Error(), "repos.main")
 		assert.Contains(t, err.Error(), "repos.other")
 	})
@@ -1286,140 +1287,35 @@ func TestValidateLabels_Collision(t *testing.T) {
 		}
 		err := c.validateLabels("")
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), `label "claude"`)
+		assert.Contains(t, err.Error(), `guest path "/home/devm/claude"`)
 		assert.Contains(t, err.Error(), "repos.main")
 		assert.Contains(t, err.Error(), "volumes.claude")
 	})
 
-	t.Run("cwd placeholder fallback used only when macCwd empty", func(t *testing.T) {
+	t.Run("url-nil primary is checked only when macCwd is known", func(t *testing.T) {
 		c := Config{
-			Repos: map[string]RepoConfig{
-				"main": {}, // URL-nil primary; label derives from macCwd
-			},
-			Volumes: map[string]Volume{
-				"placeholder": {Path: "/x", Label: strPtr("__cwd__")},
-			},
+			Repos:   map[string]RepoConfig{"main": {}},
+			Volumes: map[string]Volume{"v": {Path: "/home/devm/myproj"}},
 		}
-		// No macCwd supplied: main's label falls back to the "__cwd__"
-		// placeholder, which collides with the volume's explicit label.
-		err := c.validateLabels("")
+		assert.NoError(t, c.validateLabels(""))
+		err := c.validateLabels("/Users/me/myproj")
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), `label "__cwd__"`)
-
-		// A real macCwd derives "myproj" instead — no collision.
-		assert.NoError(t, c.validateLabels("/Users/me/myproj"))
+		assert.Contains(t, err.Error(), `guest path "/home/devm/myproj"`)
 	})
-}
-
-// ---------- label grammar + SanitizeDerivedLabel ----------
-
-func TestValidateLabels_MutagenNameGrammar(t *testing.T) {
-	for _, tc := range []struct {
-		label string
-		want  bool
-	}{
-		{"claude", true},
-		{"foo-bar", true},
-		{"foo_bar", false},
-		{"foo-", false},
-		{"a1", true},
-		{"1a", true},
-		{"", false},
-		{".claude", false},
-		{"-leading", false},
-		{"_leading", false},
-		{"foo.bar", false},
-		{"foo bar", false},
-		{"foo/bar", false},
-		{strings.Repeat("a", 63), true},
-		{strings.Repeat("a", 64), false},
-	} {
-		t.Run(tc.label, func(t *testing.T) {
-			label := tc.label
-			c := Config{Volumes: map[string]Volume{"v": {Path: "/home/devm/v", Label: &label}}}
-			assert.Equal(t, tc.want, c.validateLabels("") == nil)
-		})
-	}
 }
 
 func TestSanitizeDerivedLabel(t *testing.T) {
 	assert.Equal(t, "claude", SanitizeDerivedLabel(".claude"))
 	assert.Equal(t, "data", SanitizeDerivedLabel("data"))
-	assert.Equal(t, "share", SanitizeDerivedLabel("share"))
 	assert.Equal(t, "", SanitizeDerivedLabel(""))
-	// Only leading dot is stripped; interior dots stay (validate catches them).
 	assert.Equal(t, "foo.bar", SanitizeDerivedLabel("foo.bar"))
-	// Only one leading dot; ".." → "." (still invalid; validate catches).
 	assert.Equal(t, ".", SanitizeDerivedLabel(".."))
-}
-
-// TestVolumeResolveLabel_StripsLeadingDot pins the single-source-of-
-// truth method every label-derivation site now calls. A dotfile-rooted
-// volume path (/home/devm/.codex) MUST derive "codex", not ".codex" —
-// mutagen rejects ".codex" as an invalid session name, and the
-// Mac-side mirror would land at a hidden dir the operator can't see.
-// A drift-copy of this logic in v0.23.3's reconcile package used raw
-// filepath.Base and shipped a mis-mirrored .codex volume before
-// erroring; this test locks the canonical path.
-func TestVolumeResolveLabel_StripsLeadingDot(t *testing.T) {
-	cases := []struct {
-		name string
-		v    Volume
-		want string
-	}{
-		{"dotfile leaf", Volume{Path: "/home/devm/.codex"}, "codex"},
-		{"plain leaf", Volume{Path: "/home/devm/data"}, "data"},
-		{"explicit label overrides", Volume{Path: "/home/devm/.claude", Label: strPtr("override")}, "override"},
-		{"explicit label may keep dot", Volume{Path: "/x", Label: strPtr(".weird")}, ".weird"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, tc.v.ResolveLabel())
-		})
-	}
-}
-
-// ---------- validateLabels: mutagen-name rejection ----------
-
-func TestValidateLabels_RejectsInvalidExplicit(t *testing.T) {
-	c := Config{Volumes: map[string]Volume{
-		"claude": {Path: "/home/devm/claude", Label: strPtr(".claude")},
-	}}
-	err := c.validateLabels("")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "volumes.claude")
-	assert.Contains(t, err.Error(), `label ".claude"`)
-	assert.Contains(t, err.Error(), "not a valid mutagen session name")
-}
-
-func TestValidateLabels_RejectsInvalidDerivedAndAdvisesLabel(t *testing.T) {
-	// /home/devm/foo.bar → derived leaf "foo.bar" (leading-dot strip doesn't
-	// help interior dots) → validate rejects and tells the user to add an
-	// explicit label.
-	c := Config{Volumes: map[string]Volume{
-		"stuff": {Path: "/home/devm/foo.bar"},
-	}}
-	err := c.validateLabels("")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "volumes.stuff")
-	assert.Contains(t, err.Error(), `derived label "foo.bar"`)
-	assert.Contains(t, err.Error(), "add an explicit `label:`")
-}
-
-func TestValidateLabels_DotClaudePathSanitizesToValid(t *testing.T) {
-	// The exact shelfmates + tool/ai/claude pattern: /home/devm/.claude
-	// derives leaf ".claude", which sanitizes to "claude" — a valid
-	// mutagen name. No error.
-	c := Config{Volumes: map[string]Volume{
-		"claude": {Path: "/home/devm/.claude"},
-	}}
-	assert.NoError(t, c.validateLabels(""))
 }
 
 // ---------- Project.Validate reserved names ----------
 
 func TestValidateProjectID_ReservedNames(t *testing.T) {
-	reserved := []string{"bin", "state", "iron-proxy", "mutagen", "ssh", "secrets", "ca", "softnet-bin", "volumes", "recipes"}
+	reserved := []string{"bin", "state", "iron-proxy", "ssh", "secrets", "ca", "softnet-bin", "volumes", "recipes"}
 	for _, name := range reserved {
 		t.Run(name, func(t *testing.T) {
 			err := Project{Name: name}.Validate()
@@ -1436,9 +1332,8 @@ func TestValidateProjectID_ReservedNames(t *testing.T) {
 	}
 }
 
-// A project name is a mutagen label value and part of every session
-// name, so a name mutagen refuses as either fails validation.
-func TestValidateProjectID_MustBeAMutagenName(t *testing.T) {
+// project.name must pass projectname.CheckName.
+func TestValidateProjectID_MustPassCheckName(t *testing.T) {
 	for _, name := range []string{"web-", "my_app", "my.app", strings.Repeat("a", 64)} {
 		t.Run(name, func(t *testing.T) {
 			err := Project{Name: name}.Validate()
@@ -1617,58 +1512,132 @@ func TestValidatePeerServices_Shape(t *testing.T) {
 	}
 }
 
-// TestValidateLabels_ReservedStoreNames pins that no mirror label —
-// explicit or derived, in any case — can name a daemon-owned store in
-// the project's runtime directory, where it would sync guest files
-// into that store.
-func TestValidateLabels_ReservedStoreNames(t *testing.T) {
-	for name, c := range map[string]Config{
-		"derived volume approved-snapshot": {Volumes: map[string]Volume{"cache": {Path: "/home/devm/approved-snapshot"}}},
-		"derived volume snapshots":         {Volumes: map[string]Volume{"lib": {Path: "/var/lib/snapshots"}}},
-		"explicit volume label":            {Volumes: map[string]Volume{"v": {Path: "/x", Label: strPtr("snapshots")}}},
-		"explicit label other case":        {Volumes: map[string]Volume{"v": {Path: "/x", Label: strPtr("Approved-Snapshot")}}},
-		"repo derived":                     {Repos: map[string]RepoConfig{"r": {URL: strPtr("git@github.com:me/snapshots.git")}}},
-	} {
-		err := c.validateLabels("")
-		require.Error(t, err, name)
-		assert.Contains(t, err.Error(), "reserved", name)
-	}
-	cwd := Config{Repos: map[string]RepoConfig{"main": {}}}
-	err := cwd.validateLabels("/Users/me/approved-snapshot")
-	require.Error(t, err, "a primary repo whose checkout is named like a store")
-	assert.Contains(t, err.Error(), "reserved")
-}
-
-// TestValidateLabels_ReservesTheConfigSessionLabel pins that no mirror
-// label, explicit or derived, in any case, is the config session's
-// label: the two would share a session name and a session config file.
-func TestValidateLabels_ReservesTheConfigSessionLabel(t *testing.T) {
-	for name, c := range map[string]Config{
-		"derived volume":            {Volumes: map[string]Volume{"cfg": {Path: "/var/lib/config-sync"}}},
-		"explicit volume label":     {Volumes: map[string]Volume{"v": {Path: "/x", Label: strPtr("config-sync")}}},
-		"explicit label other case": {Volumes: map[string]Volume{"v": {Path: "/x", Label: strPtr("Config-Sync")}}},
-		"repo derived":              {Repos: map[string]RepoConfig{"r": {URL: strPtr("git@github.com:me/config-sync.git")}}},
-	} {
-		err := c.validateLabels("")
-		require.Error(t, err, name)
-		assert.Contains(t, err.Error(), "reserved", name)
-		assert.Contains(t, err.Error(), "config", name)
-	}
-	cwd := Config{Repos: map[string]RepoConfig{"main": {}}}
-	err := cwd.validateLabels("/Users/me/config-sync")
-	require.Error(t, err, "a primary repo whose checkout is named config-sync")
-	assert.Contains(t, err.Error(), "reserved")
-}
-
-// TestValidateLabels_CaseInsensitiveCollision pins that two labels that
-// differ only in case collide: the Mac's default filesystem stores them
-// in one directory.
+// TestValidateLabels_CaseInsensitiveCollision pins that two guest paths
+// that differ only in case collide.
 func TestValidateLabels_CaseInsensitiveCollision(t *testing.T) {
-	c := Config{Volumes: map[string]Volume{
-		"a": {Path: "/x", Label: strPtr("App")},
-		"b": {Path: "/y", Label: strPtr("app")},
+	c := Config{Repos: map[string]RepoConfig{
+		"a": {URL: strPtr("git@github.com:me/a.git"), Label: strPtr("App")},
+		"b": {URL: strPtr("git@github.com:me/b.git"), Label: strPtr("app")},
 	}}
 	err := c.validateLabels("")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "both resolve to it")
+}
+
+// ---------- repos and volumes: one namespace, sizes, guest paths ----------
+
+func TestValidate_RepoAndVolumeSameName(t *testing.T) {
+	c := Config{
+		Project: Project{Name: "p"},
+		Repos:   map[string]RepoConfig{"data": {}},
+		Volumes: map[string]Volume{"data": {Path: "/var/lib/data"}},
+	}
+	err := c.Validate()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `"data" is both a repo and a volume`)
+}
+
+func TestValidate_RepoNameRegex(t *testing.T) {
+	c := Config{
+		Project: Project{Name: "p"},
+		Repos:   map[string]RepoConfig{"My_Repo": {}},
+	}
+	err := c.Validate()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `repos: name "My_Repo" must match [a-z0-9][a-z0-9._-]* and be at most 64 characters`)
+
+	c.Repos = map[string]RepoConfig{"my_repo.v2": {}}
+	assert.NoError(t, c.Validate())
+}
+
+func TestValidate_BadSize(t *testing.T) {
+	cases := map[string]struct{ src, entry string }{
+		"volume": {"project:\n  name: p\nvolumes:\n  pg:\n    path: /var/lib/pg\n    size: 5\n", "volumes.pg"},
+		"repo":   {"project:\n  name: p\nrepos:\n  app:\n    size: 5\n", "repos.app"},
+	}
+	for kind, tc := range cases {
+		t.Run(kind, func(t *testing.T) {
+			var c Config
+			require.NoError(t, yaml.Unmarshal([]byte(tc.src), &c))
+			err := c.Validate()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.entry)
+			assert.Contains(t, err.Error(), `size "5"`)
+		})
+	}
+}
+
+func TestVolumeNames_SortedAcrossKinds(t *testing.T) {
+	c := Config{
+		Repos:   map[string]RepoConfig{"d": {}, "b": {URL: strPtr("git@github.com:me/b.git")}},
+		Volumes: map[string]Volume{"c": {Path: "/c"}, "a": {Path: "/a"}},
+	}
+	assert.Equal(t, []string{"a", "b", "c", "d"}, c.VolumeNames())
+}
+
+func TestVolumeGuestPath(t *testing.T) {
+	c := Config{
+		Repos:   map[string]RepoConfig{"app": {URL: strPtr("git@github.com:me/app.git"), Label: strPtr("x")}, "main": {}},
+		Volumes: map[string]Volume{"pg": {Path: "/var/lib/pg"}, "cache": {Path: "/home/devm/.cache/"}},
+	}
+	assert.Equal(t, "/home/devm/x", c.VolumeGuestPath("app", "/Users/me/proj"))
+	assert.Equal(t, "/home/devm/proj", c.VolumeGuestPath("main", "/Users/me/proj"))
+	assert.Equal(t, "/var/lib/pg", c.VolumeGuestPath("pg", "/Users/me/proj"))
+	assert.Equal(t, "/home/devm/.cache", c.VolumeGuestPath("cache", "/Users/me/proj"), "a trailing slash is cleaned away")
+}
+
+func TestValidate_RepoLabelMustBeAPathSegment(t *testing.T) {
+	for _, label := range []string{"..", ".", "a/b", "", ".hidden"} {
+		t.Run("explicit "+label, func(t *testing.T) {
+			c := Config{
+				Project: Project{Name: "p"},
+				Repos:   map[string]RepoConfig{"app": {URL: strPtr("git@github.com:me/app.git"), Label: strPtr(label), Primary: boolPtr(true)}},
+			}
+			err := c.Validate()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), fmt.Sprintf("repos.app: label %q must be", label))
+		})
+	}
+	t.Run("derived empty from url", func(t *testing.T) {
+		c := Config{
+			Project: Project{Name: "p"},
+			Repos:   map[string]RepoConfig{"app": {URL: strPtr("https://host/"), Primary: boolPtr(true)}},
+		}
+		err := c.Validate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `repos.app: label "" must be`)
+	})
+	t.Run("derived from the project folder", func(t *testing.T) {
+		c := Config{
+			Project: Project{Name: "p"},
+			Repos:   map[string]RepoConfig{"app": {}},
+		}
+		require.NoError(t, c.Validate())
+		err := c.ValidateWithRoot("/Users/me/my proj")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `repos.app: label "my proj" must be`)
+	})
+	c := Config{
+		Project: Project{Name: "p"},
+		Repos:   map[string]RepoConfig{"app": {URL: strPtr("git@github.com:me/app.git"), Label: strPtr("my-repo.v2"), Primary: boolPtr(true)}},
+	}
+	assert.NoError(t, c.Validate())
+}
+
+// The exact-case path is also refused by validateVolumes' clone-overlap
+// check; the other-case path reaches validateLabels.
+func TestValidate_RepoLabelVsVolumePathCollision(t *testing.T) {
+	for _, path := range []string{"/home/devm/x", "/home/devm/X"} {
+		t.Run(path, func(t *testing.T) {
+			c := Config{
+				Project: Project{Name: "p"},
+				Repos:   map[string]RepoConfig{"app": {Label: strPtr("x")}},
+				Volumes: map[string]Volume{"v": {Path: path}},
+			}
+			err := c.Validate()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "repos.app")
+			assert.Contains(t, err.Error(), "volumes.v")
+		})
+	}
 }

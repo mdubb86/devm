@@ -25,9 +25,6 @@ import (
 type stopStep struct {
 	label string
 	run   func(ctx context.Context, name string) error
-	// failLater lets the steps after a failed run go ahead; the failure
-	// fails the whole run once they have.
-	failLater bool
 }
 
 // stepWarnings is a step's error that does not fail it: the step did
@@ -40,9 +37,9 @@ func (w *stepWarnings) Error() string { return strings.Join(w.texts, "; ") }
 const stopVMLabel = "stopping the vm"
 
 // vmTeardownSteps is how many of destroyProjectSteps undo a VM: stop it,
-// terminate its sync sessions, delete it and remove its baseline. A
-// failed start's rollback runs these; a teardown runs them all.
-const vmTeardownSteps = 4
+// delete it and remove its baseline. A failed start's rollback runs
+// these; a teardown runs them all.
+const vmTeardownSteps = 3
 
 // destroyProjectSteps is the ordered tail of a teardown. The caller
 // holds the project lock.
@@ -54,15 +51,6 @@ func (o *ProjectOps) destroyProjectSteps() []stopStep {
 			// the VM may still be running.
 			if err := o.stopVMLocked(ctx, name, true); err != nil {
 				return fmt.Errorf("stop VM %s: %w", name, err)
-			}
-			return nil
-		}},
-		// A session that outlives its VM would be warm-attached by the
-		// next start and keep redialing the deleted VM, so a failure
-		// fails the teardown, once the VM is deleted.
-		{label: "terminating sync sessions", failLater: true, run: func(ctx context.Context, name string) error {
-			if err := o.terminateSessions(ctx, name); err != nil {
-				return fmt.Errorf("terminate mutagen sessions: %w", err)
 			}
 			return nil
 		}},
@@ -144,13 +132,11 @@ func perProjectArtifactPaths(cfg identity.Config, name string) []string {
 // next step boundary, never inside a step. onStep is called as each
 // step begins, and warn with each warning a step gives. It returns the
 // labels of the steps that succeeded, in order, whether ctx ended the
-// run, and what failed: the step that stopped the run, joined with every
-// failLater failure before it.
+// run, and the error of the step that stopped the run.
 func runSteps(ctx context.Context, name string, steps []stopStep, stepCtx func() (context.Context, context.CancelFunc), onStep, warn func(string)) (done []string, interrupted bool, err error) {
-	var later []error
 	for _, st := range steps {
 		if ctx.Err() != nil {
-			return done, true, errors.Join(later...)
+			return done, true, nil
 		}
 		onStep(st.label)
 		sctx, cancel := stepCtx()
@@ -163,16 +149,12 @@ func runSteps(ctx context.Context, name string, steps []stopStep, stepCtx func()
 			}
 			stepErr = nil
 		}
-		switch {
-		case stepErr == nil:
-			done = append(done, st.label)
-		case st.failLater:
-			later = append(later, stepErr)
-		default:
-			return done, false, errors.Join(append(later, stepErr)...)
+		if stepErr != nil {
+			return done, false, stepErr
 		}
+		done = append(done, st.label)
 	}
-	return done, false, errors.Join(later...)
+	return done, false, nil
 }
 
 // lockProject takes the project lock and returns its unlock.
@@ -546,7 +528,7 @@ func (r *stopRun) snapshotStep(cfg schema.Config, entries []string, source wire.
 // would take, and the refusal it would meet.
 func (s *hostService) StopPreview(ctx context.Context, req *hostv1.StopPreviewRequest) (*hostv1.StopPreviewResponse, error) {
 	project := req.GetProject()
-	if err := projectname.ValidSessionProject(project); err != nil {
+	if err := projectname.ValidProjectName(project); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	resp, err := s.stopper.preview(ctx, req, s.reg.startActive(project))
@@ -564,9 +546,7 @@ func (s *hostService) StopPreview(ctx context.Context, req *hostv1.StopPreviewRe
 // it shows any result.
 func (s *hostService) StopProject(req *hostv1.StopProjectRequest, stream hostv1.HostService_StopProjectServer) error {
 	project := req.GetProject()
-	// The name reaches mutagen session selectors (session termination),
-	// where a ',' or '=' would widen what they match.
-	if err := projectname.ValidSessionProject(project); err != nil {
+	if err := projectname.ValidProjectName(project); err != nil {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
 	ctx, cancel := context.WithCancel(daemonlog.WithProject(context.Background(), project))
@@ -628,6 +608,9 @@ func validUTF8StopEvent(ev *hostv1.StopEvent) {
 // INTERRUPTED result, with the steps that ran.
 func (s *hostService) CancelStop(ctx context.Context, req *hostv1.CancelStopRequest) (*hostv1.CancelStopResponse, error) {
 	project := req.GetProject()
+	if err := projectname.ValidProjectName(project); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 	if !s.reg.cancelStop(project) {
 		return nil, status.Errorf(codes.NotFound, "no stop is running for %s", project)
 	}

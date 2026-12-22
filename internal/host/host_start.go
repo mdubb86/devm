@@ -33,9 +33,8 @@ type startOps interface {
 	applyIronProxy(ctx context.Context, req applyIronProxyRequest) (applyIronProxyResponse, error)
 	requireIronProxyState(ctx context.Context, name string) error
 	beginProvisioning(ctx context.Context, name string) error
-	volumeSync(ctx context.Context, name, macCwd string) ([]string, error)
+	mountVolumes(ctx context.Context, name, macCwd string) error
 	repoClone(ctx context.Context, name, macCwd string) error
-	flushProject(ctx context.Context, name string, purpose FlushProjectPurpose) error
 	endProvisioning(ctx context.Context, name string)
 	stopVM(ctx context.Context, name string, destroy bool) error
 	lockProject(name string) func()
@@ -363,12 +362,14 @@ func (r *startRun) alreadyProvisioned(ctx context.Context) error {
 // post-install failure, in which case the VM is kept running for in-place
 // debugging.
 //
-// Sequence: RunBundle (extracts /opt/devm and installs the CA iron-proxy
-// needs to MITM a guest git clone, offline, still under LOCKED),
-// beginProvisioning (softnet ENFORCED-behavior + authority passthrough),
-// volumeSync (mutagen sessions for every entity), repoClone (cold-start
-// guest git clone through the now CA-trusted iron-proxy), the initial
-// sync flush, RunUser (packages/install:/docker/templates/startup:),
+// Sequence: mountVolumes (set up and mount every repo and volume disk,
+// offline, before anything writes into the guest), RunBundle (extracts
+// /opt/devm, writes the home directory's ssh and git files, and installs
+// the CA iron-proxy needs to MITM a guest git clone, offline, still under
+// LOCKED), beginProvisioning (softnet ENFORCED-behavior + authority
+// passthrough), repoClone
+// (guest git clone into each empty repo volume, through the now
+// CA-trusted iron-proxy), RunUser (packages/install:/docker/templates/startup:),
 // endProvisioning (authority restricted), RunEnforced (services +
 // devm.target) — the last two in that order so services never come up
 // except under the project's real allowlist.
@@ -440,7 +441,6 @@ func (r *startRun) provision(ctx context.Context, cfg schema.Config, secretHashe
 		SSHAuthorizedPubkey: keys.authPub,
 		SSHHostPriv:         keys.hostPriv,
 		SSHHostPub:          keys.hostPub,
-		WorkspaceVMPath:     r.macCwd,
 		MacCwd:              r.macCwd,
 		TLD:                 r.ident.TLD,
 		DaemonRuntimeDir:    r.ident.RuntimeDir(),
@@ -463,7 +463,17 @@ func (r *startRun) provision(ctx context.Context, cfg schema.Config, secretHashe
 	r.step(ctx, "provisioning")
 	guestLine := func(_, line string) { r.line(line) }
 
-	// RunBundle runs first, offline, still under LOCKED: the guest's
+	// Every repo and volume is mounted first, before anything writes
+	// into the guest: the bundle writes into the home directory, where a
+	// volume may be mounted (~/.ssh), a repo clones into its volume, and
+	// install:/startup: read them. It needs no network. Each stage's
+	// errors name the stage.
+	r.line("::devm:stage:volumes::")
+	if err := r.ops.mountVolumes(ctx, r.name, r.macCwd); err != nil {
+		return r.teardownOnFail(ctx, err, preserveOnFail)
+	}
+
+	// RunBundle runs next, offline, still under LOCKED: the guest's
 	// trust store must have the CA iron-proxy needs to MITM a guest git
 	// clone before iron-proxy comes into the traffic path at all.
 	if err := prov.RunBundle(ctx, guestLine); err != nil {
@@ -476,23 +486,9 @@ func (r *startRun) provision(ctx context.Context, cfg schema.Config, secretHashe
 		return fail("begin provisioning", err)
 	}
 
-	r.line("::devm:stage:volume-sync::")
-	expectedSessionLabels, err := r.ops.volumeSync(ctx, r.name, r.macCwd)
-	if err != nil {
-		return fail("volume sync", err)
-	}
-
-	// Runs after volume sync so the mutagen sessions already established
-	// pick up the freshly-cloned guest content on their own.
 	r.line("::devm:stage:repo-clone::")
 	if err := r.ops.repoClone(ctx, r.name, r.macCwd); err != nil {
-		return fail("repo clone", err)
-	}
-
-	// install:/startup: read the workspace: wait for every session's
-	// initial sync to settle so they don't race a converging first sync.
-	if err := r.ops.flushProject(ctx, r.name, FlushForInitialSync); err != nil {
-		return fail("wait for initial sync", err)
+		return r.teardownOnFail(ctx, err, preserveOnFail)
 	}
 
 	// User-phase failures (apt/install:/docker/templates/startup:) tear
@@ -525,13 +521,12 @@ func (r *startRun) provision(ctx context.Context, cfg schema.Config, secretHashe
 	// provisioned or keeps going by the earlier one, so a failure here
 	// fails the start; the VM and the record are kept.
 	snap := StateSnapshot{
-		Cfg:                   cfg,
-		TemplateContents:      templates,
-		SecretHashes:          secretHashes,
-		ProxyVersion:          ironproxy.EmbeddedSha256(),
-		MacCwd:                r.macCwd,
-		BundleFingerprint:     r.fingerprint,
-		ExpectedSessionLabels: expectedSessionLabels,
+		Cfg:               cfg,
+		TemplateContents:  templates,
+		SecretHashes:      secretHashes,
+		ProxyVersion:      ironproxy.EmbeddedSha256(),
+		MacCwd:            r.macCwd,
+		BundleFingerprint: r.fingerprint,
 	}
 	if err := WriteStateSnapshot(r.ident, cfg.Project.Name, snap); err != nil {
 		return baselineWriteFailed(cfg.Project.Name, baseline != nil, err)
@@ -563,7 +558,7 @@ func rollbackCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 }
 
 // teardownVM runs the steps of a teardown that undo the VM — stop it,
-// terminate its sync sessions, delete it and remove its baseline — and
+// delete it and remove its baseline — and
 // none of those that end the project. The fresh VM that may follow is
 // not provisioned until its own start finishes.
 func (r *startRun) teardownVM(ctx context.Context) error {
@@ -594,13 +589,11 @@ func (r *startRun) teardownOnFail(ctx context.Context, cause error, preserve boo
 	return cause
 }
 
-// rollback undoes a failed start and returns what it could not undo. It
-// flushes the project's sessions first, so writes a failed
-// install()/startup() made to the workspace reach the Mac before the
-// guest side goes. preserve stops the VM with its disk intact, as `devm
-// stop` does: a VM that held a provisioned disk when the start began
-// keeps it. Otherwise the VM is torn down, so a failed fresh start
-// leaves nothing half-created. Egress is restricted first: a start that
+// rollback undoes a failed start and returns what it could not undo.
+// preserve stops the VM with its disk intact, as `devm stop` does: a VM
+// that held a provisioned disk when the start began keeps it. Otherwise
+// the VM is torn down, so a failed fresh start leaves nothing
+// half-created. Egress is restricted first: a start that
 // failed inside its provisioning window leaves the project restricted
 // even when a later rollback step fails.
 func (r *startRun) rollback(ctx context.Context, preserve bool) error {
@@ -611,17 +604,7 @@ func (r *startRun) rollback(ctx context.Context, preserve bool) error {
 	// Guest requests go back to the provisioned baseline.
 	r.clearApplyingConfig(ctx)
 
-	flushCtx, cancel := rollbackCtx(ctx)
-	defer cancel()
-	if err := r.ops.flushProject(flushCtx, r.name, FlushBeforeTeardownPurpose); err != nil {
-		daemonlog.Errorf(flushCtx, "start: %s: flush sessions before teardown: %v (continuing)", r.name, err)
-	}
-
 	if preserve {
-		// Stopped, not destroyed: the sessions are paused, not
-		// terminated, so the next start resumes them rather than running
-		// the in-sync guard against a workspace the failed run may have
-		// changed.
 		stopCtx, cancel := rollbackCtx(ctx)
 		defer cancel()
 		if err := r.ops.stopVM(stopCtx, r.name, false); err != nil {

@@ -44,7 +44,7 @@ type attacher struct {
 // start work, which is `devm start`'s alone.
 func (s *hostService) AttachProject(ctx context.Context, req *hostv1.AttachProjectRequest) (*hostv1.AttachProjectResponse, error) {
 	project := req.GetProject()
-	if err := projectname.ValidID(project); err != nil {
+	if err := projectname.ValidProjectName(project); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if s.reg.startActive(project) {

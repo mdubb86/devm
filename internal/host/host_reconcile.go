@@ -55,12 +55,12 @@ func (rc *reconciler) applyLocked(ctx context.Context, name, macCwd, projectIP s
 // reports what it applied and what is left (reconciler.run). A refusal
 // the user resolves is FailedPrecondition, with the text to show.
 func (s *hostService) ReconcileProject(ctx context.Context, req *hostv1.ReconcileProjectRequest) (*hostv1.ReconcileProjectResponse, error) {
-	// The name reaches mutagen session selectors (a live volume or repo
-	// change), where a ',' or '=' would widen what they match.
+	// The name is joined into the project's state, key and snapshot
+	// paths, where a '/' or '..' would escape them.
 	// Every answer carries the settle revision, read once the reconcile
 	// has made its last write: each write publishes its record before
 	// it returns (watchHub).
-	if err := projectname.ValidSessionProject(req.GetProject()); err != nil {
+	if err := projectname.ValidProjectName(req.GetProject()); err != nil {
 		return nil, s.watch.settledStatus(status.Error(codes.InvalidArgument, err.Error()))
 	}
 	if err := checkMacCwd(req.GetMacCwd()); err != nil {

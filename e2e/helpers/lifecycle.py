@@ -90,9 +90,9 @@ def _e2e_daemon_serving() -> bool:
 
 def wait_e2e_daemon_serving(timeout: float = 30.0) -> None:
     """Wait until the e2e daemon answers GET /health on its socket: it
-    serves only once its startup (mutagen, iron-proxy and softnet
-    adoption) is done. Neither `devm status`, which exits 0 with the
-    daemon unreachable, nor the socket file, which a killed daemon
+    serves only once its startup (iron-proxy and softnet adoption) is
+    done. Neither `devm status`, which exits 0 with the daemon
+    unreachable, nor the socket file, which a killed daemon
     leaves behind and a new one binds before it listens, shows that. A
     caller that stopped the previous daemon waits for it to be gone
     first, so the answer can only come from the new one."""

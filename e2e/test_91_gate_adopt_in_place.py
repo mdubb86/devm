@@ -36,11 +36,6 @@ branch: a VM found with the interrupted-provisioning marker present
 (`/run/devm/provisioning`) must be torn down and cold-started fresh —
 never adopted onto a dirty slate.
 
-Adopt-in-place also uses the tart-mutagen-ssh transport: the composed
-script's provisioning tail (including mutagen setup) runs the same way
-against an already-running VM as it does on a normal cold start, so
-the project's mutagen sync session comes up under adopt-in-place too.
-
 What it doesn't cover (tested elsewhere):
   - The base image's locked/inert floor itself -> test_90.
   - Warm-attach (already provisioned) / cold-start (stopped) paths ->
@@ -61,7 +56,6 @@ from helpers.direct import (
     get_routes as _get_routes,
     tcp_read_banner as _tcp_read_banner,
 )
-from helpers.mutagen_e2e import project_sessions
 from helpers.softnet import env_with_softnet
 from helpers.tart import TartSandbox, read_run_log, start_softnet_run
 
@@ -238,15 +232,6 @@ def test_adopt_in_place(devm, workspace, sandbox_name, tmp_path):
         target_after = vm.exec("systemctl", "is-active", "devm.target").stdout.strip()
         assert target_after == "active", (
             f"expected devm.target active after adopt-in-place provisioning; got {target_after!r}"
-        )
-
-        # Adopt-in-place's provisioning tail re-ran mutagen setup too --
-        # the project's sync session comes back under the same name
-        # prefix, not just devm.target.
-        sessions = project_sessions(project_id)
-        assert sessions, (
-            f"expected at least one mutagen sync session for {project_id!r} "
-            f"after adopt-in-place; `mutagen sync list` returned none"
         )
 
         # Same VM name (trivially true -- we never changed it) and same

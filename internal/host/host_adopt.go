@@ -66,7 +66,7 @@ type hostAdopter struct {
 func (s *hostService) AdoptProjects(_ context.Context, req *hostv1.AdoptProjectsRequest) (*hostv1.AdoptProjectsResponse, error) {
 	addresses := req.GetAddresses()
 	for project, ip := range addresses {
-		if err := projectname.ValidID(project); err != nil {
+		if err := projectname.ValidProjectName(project); err != nil {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
 		if err := checkProjectIP(ip); err != nil {
@@ -122,7 +122,7 @@ func (a *hostAdopter) adopt(stores *watchHub, addresses map[string]string) []str
 
 	// Give every project with a state snapshot a cache row, and restore
 	// the cache fields startVM writes once and no watchdog check
-	// reconciles: without MacCwd, every guest propose or passthrough of
+	// reconciles: without MacCwd, every guest passthrough request of
 	// a running project answers 412 "project not started".
 	seedCacheRows(a.cfg, cache)
 	rehydrateCacheFromStateSnapshots(ctx, a.cfg, cache, ironProxyState.keys())
@@ -204,7 +204,7 @@ func (a *hostAdopter) bindGuestAPI(ctx context.Context, cache *StateCache, proje
 // its last write.
 func (s *hostService) SetProjectAddress(_ context.Context, req *hostv1.SetProjectAddressRequest) (*hostv1.SetProjectAddressResponse, error) {
 	project := req.GetProject()
-	if err := projectname.ValidID(project); err != nil {
+	if err := projectname.ValidProjectName(project); err != nil {
 		return nil, s.watch.settledStatus(status.Error(codes.InvalidArgument, err.Error()))
 	}
 	if err := checkProjectIP(req.GetProjectIp()); err != nil {

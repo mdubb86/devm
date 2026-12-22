@@ -1,7 +1,6 @@
 package host
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -10,10 +9,15 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/mdubb86/devm/internal/approve"
 	"github.com/mdubb86/devm/internal/hostapi/hostv1"
 	"github.com/mdubb86/devm/internal/identity"
+	"github.com/mdubb86/devm/internal/projectdir"
+	"github.com/mdubb86/devm/internal/route"
+	"github.com/mdubb86/devm/internal/schema"
+	"github.com/mdubb86/devm/internal/volimage"
 )
 
 // listVolumes asks the host for req's volumes: the listing, or the
@@ -39,44 +43,80 @@ func approveVolumesProject(t *testing.T, yaml string) string {
 	return macCwd
 }
 
-// The host lists the approved config's repos and volumes, repos first
-// then by name, each mirror with its path and the size of what is in
-// it: a dotfile volume's sanitized label, a mirror no start has made
-// yet as 0, and a repo with no mirror with neither.
-func TestVolumeList_Sizes(t *testing.T) {
-	hc := freshHost(t)
+// volumeHost serves a host whose cache is cache, every project's image
+// store imgs. Its VM listing, which it reads for a project the cache has
+// no row for, shows no VM running until the test says otherwise.
+func volumeHost(t *testing.T, cache *StateCache, imgs *fakeVolumeImages) (hostv1.HostServiceClient, *StopOpsForTest) {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	require.NoError(t, identity.Prod.EnsureRuntimeDir())
+	useFakeVolumeImages(t, imgs)
+	hc, ops := ServeTestHost(t, identity.Prod, cache, route.New(identity.Prod.TLD))
+	ops.Running = false
+	return hc, ops
+}
+
+// recordBootVolumes records names, in order, as the disks p's VM was
+// started with.
+func recordBootVolumes(t *testing.T, imgs *fakeVolumeImages, names ...string) {
+	t.Helper()
+	disks := []volimage.BootDisk{}
+	for _, n := range names {
+		disks = append(disks, volimage.BootDisk{Name: n, Path: "/imgs/" + n + ".img", UUID: "uuid-" + n, CapBytes: gib})
+	}
+	require.NoError(t, imgs.RecordBoot(disks))
+}
+
+// The listing is the approved config's repos then volumes, each by
+// name, with its image's size and use, the declared size and no use
+// before a start made the image, then each image no entry declares,
+// marked orphaned.
+func TestVolumeList_MarksOrphans(t *testing.T) {
+	imgs := newFakeVolumeImages()
+	imgs.images["app"] = volimage.Image{Name: "app", CapBytes: 3 * gib, AllocatedBytes: 1 << 20}
+	imgs.images["data"] = volimage.Image{Name: "data", CapBytes: 2 * gib, AllocatedBytes: 5 << 20}
+	imgs.images["old"] = volimage.Image{Name: "old", CapBytes: 4 * gib, AllocatedBytes: 7 << 20}
+	hc, _ := volumeHost(t, NewStateCache(), imgs)
 	macCwd := approveVolumesProject(t, "project:\n  name: p\n"+
-		"repos:\n  app: {primary: true}\n  extra: {url: 'git@github.com:acme/secondary.git'}\n"+
-		"volumes:\n  zeta: {path: /var/lib/zeta}\n  claude: {path: /home/devm/.claude}\n  data: {path: /var/lib/data}\n")
-	data := MirrorMacDir(identity.Prod, "p", "data")
-	require.NoError(t, os.MkdirAll(filepath.Join(data, "sub"), 0o700))
-	require.NoError(t, os.WriteFile(filepath.Join(data, "a"), []byte("12345"), 0o644))
-	require.NoError(t, os.WriteFile(filepath.Join(data, "sub", "b"), []byte("123"), 0o644))
-	claude := MirrorMacDir(identity.Prod, "p", "claude")
-	require.NoError(t, os.MkdirAll(claude, 0o700))
-	require.NoError(t, os.WriteFile(filepath.Join(claude, "s.json"), []byte("{}"), 0o644))
+		"repos:\n  app: {primary: true, size: 3G}\n"+
+		"volumes:\n  zeta: {path: /var/lib/zeta, size: 6G}\n  data: {path: /var/lib/data, size: 2G}\n")
 
 	got, err := listVolumes(t, hc, &hostv1.VolumeListRequest{Project: "p", MacCwd: macCwd})
 	require.NoError(t, err)
 
 	type row struct {
-		name, label, kind, guest string
-		macPath                  *string
-		bytes                    *int64
+		name, kind string
+		guest      *string
+		capBytes   int64
+		allocated  *int64
+		orphaned   bool
 	}
 	var rows []row
 	for _, v := range got {
-		rows = append(rows, row{v.GetName(), v.GetLabel(), v.GetKind().String(), v.GetGuestPath(), v.MacPath, v.Bytes})
+		rows = append(rows, row{v.GetName(), v.GetKind().String(), v.GuestPath, v.GetCapBytes(), v.AllocatedBytes, v.GetOrphaned()})
 	}
-	path := func(label string) *string { p := MirrorMacDir(identity.Prod, "p", label); return &p }
-	size := func(n int64) *int64 { return &n }
 	assert.Equal(t, []row{
-		{"app", "myproj", "VOLUME_KIND_REPO", "/home/devm/myproj", path("myproj"), size(0)},
-		{"extra", "secondary", "VOLUME_KIND_REPO", "/home/devm/secondary", nil, nil},
-		{"claude", "claude", "VOLUME_KIND_VOLUME", "/home/devm/.claude", path("claude"), size(2)},
-		{"data", "data", "VOLUME_KIND_VOLUME", "/var/lib/data", path("data"), size(8)},
-		{"zeta", "zeta", "VOLUME_KIND_VOLUME", "/var/lib/zeta", path("zeta"), size(0)},
+		{"app", "VOLUME_KIND_REPO", proto.String("/home/devm/myproj"), 3 * gib, proto.Int64(1 << 20), false},
+		{"data", "VOLUME_KIND_VOLUME", proto.String("/var/lib/data"), 2 * gib, proto.Int64(5 << 20), false},
+		{"zeta", "VOLUME_KIND_VOLUME", proto.String("/var/lib/zeta"), 6 * gib, nil, false},
+		{"old", "VOLUME_KIND_UNSPECIFIED", nil, 4 * gib, proto.Int64(7 << 20), true},
 	}, rows)
+}
+
+// A project no start has made images for lists its declared entries,
+// and the listing creates no image store.
+func TestVolumeList_NoImagesYet(t *testing.T) {
+	hc := freshHost(t)
+	macCwd := approveVolumesProject(t, "project:\n  name: p\nvolumes:\n  data: {path: /var/lib/data}\n")
+
+	got, err := listVolumes(t, hc, &hostv1.VolumeListRequest{Project: "p", MacCwd: macCwd})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, int64(schema.DefaultVolumeSizeGiB)<<30, got[0].GetCapBytes())
+	assert.Nil(t, got[0].AllocatedBytes)
+	assert.False(t, got[0].GetOrphaned())
+	_, err = os.Stat(filepath.Join(identity.Prod.RuntimeDir(), "p", projectdir.Volumes))
+	assert.ErrorIs(t, err, os.ErrNotExist)
 }
 
 // A working copy that differs from the approval is refused with the
@@ -105,87 +145,165 @@ func TestVolumeList_RejectsABadRequest(t *testing.T) {
 	}
 }
 
-// lockedDir makes a directory under parent that cannot be read, and
-// makes it readable again when the test ends.
-func lockedDir(t *testing.T, parent string) string {
-	t.Helper()
-	dir := filepath.Join(parent, "locked")
-	require.NoError(t, os.MkdirAll(dir, 0o700))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "f"), []byte("123"), 0o644))
-	require.NoError(t, os.Chmod(dir, 0o000))
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
-	return dir
+// A name the approved config declares is refused, and its image kept.
+func TestVolumeRemove_RefusesDeclared(t *testing.T) {
+	imgs := newFakeVolumeImages()
+	imgs.images["data"] = volimage.Image{Name: "data", CapBytes: gib}
+	hc, _ := volumeHost(t, NewStateCache(), imgs)
+	macCwd := approveVolumesProject(t, "project:\n  name: p\nvolumes:\n  data: {path: /var/lib/data}\n")
+
+	_, err := hc.VolumeRemove(t.Context(), &hostv1.VolumeRemoveRequest{Project: "p", MacCwd: macCwd, Name: "data"})
+	requireStatus(t, err, codes.FailedPrecondition, "volume data is still declared in devm.yaml; remove it there first")
+	assert.Empty(t, imgs.removed)
+	assert.Contains(t, imgs.images, "data")
 }
 
-// A mirror with a part that cannot be read has an unknown size, with
-// why, never the size of the rest; the other mirrors are sized.
-func TestVolumeList_UnreadableMirrorSizeIsUnknown(t *testing.T) {
-	hc := freshHost(t)
-	macCwd := approveVolumesProject(t, "project:\n  name: p\nvolumes:\n  data: {path: /var/lib/data}\n  logs: {path: /var/lib/logs}\n")
-	data := MirrorMacDir(identity.Prod, "p", "data")
-	require.NoError(t, os.MkdirAll(data, 0o700))
-	require.NoError(t, os.WriteFile(filepath.Join(data, "a"), []byte("12345"), 0o644))
-	locked := lockedDir(t, data)
-	errs := captureDaemonErrors(t)
+const attachedOld = "volume old is attached to the project's VM, or was when it last ran; run `devm stop` to detach it, then remove it"
 
+// A name gone from devm.yaml but one the VM was started with may still
+// be attached, and is refused; once a stop clears the record the same
+// name is removed.
+func TestVolumeRemove_RefusesADiskTheVMWasStartedWith(t *testing.T) {
+	imgs := newFakeVolumeImages()
+	imgs.images["old"] = volimage.Image{Name: "old", CapBytes: gib, AllocatedBytes: 3 << 20}
+	hc, _ := volumeHost(t, NewStateCache(), imgs)
+	macCwd := approveVolumesProject(t, "project:\n  name: p\n")
+	recordBootVolumes(t, imgs, "old")
+
+	_, err := hc.VolumeRemove(t.Context(), &hostv1.VolumeRemoveRequest{Project: "p", MacCwd: macCwd, Name: "old"})
+	requireStatus(t, err, codes.FailedPrecondition, attachedOld)
+	assert.Empty(t, imgs.removed)
+
+	require.NoError(t, imgs.ClearBoot())
+	res, err := hc.VolumeRemove(t.Context(), &hostv1.VolumeRemoveRequest{Project: "p", MacCwd: macCwd, Name: "old"})
+	require.NoError(t, err)
+	assert.Equal(t, int64(3<<20), res.GetFreedBytes())
+	assert.Equal(t, []string{"old"}, imgs.removed)
+}
+
+// A VM that crashed is stopped as far as the cache and tart can tell,
+// while the supervisor restarts it with the same disks. Its record
+// stands, so the image is still refused, and listed attached.
+func TestVolumeRemove_RefusesWhileACrashedVMRestarts(t *testing.T) {
+	imgs := newFakeVolumeImages()
+	imgs.images["old"] = volimage.Image{Name: "old", CapBytes: gib, AllocatedBytes: 3 << 20}
+	cache := NewStateCache()
+	hc, ops := volumeHost(t, cache, imgs)
+	macCwd := approveVolumesProject(t, "project:\n  name: p\n")
+	recordBootVolumes(t, imgs, "old")
+	cache.AddProject("p")
+	vmCrashCallback(cache, "p")()
+	ops.Running = false
+
+	_, err := hc.VolumeRemove(t.Context(), &hostv1.VolumeRemoveRequest{Project: "p", MacCwd: macCwd, Name: "old"})
+	requireStatus(t, err, codes.FailedPrecondition, attachedOld)
+	assert.Empty(t, imgs.removed)
 	got, err := listVolumes(t, hc, &hostv1.VolumeListRequest{Project: "p", MacCwd: macCwd})
 	require.NoError(t, err)
-	require.Len(t, got, 2)
-	assert.Nil(t, got[0].Bytes)
-	require.NotNil(t, got[0].SizeError)
-	assert.Contains(t, got[0].GetSizeError(), locked)
-	assert.Contains(t, got[0].GetSizeError(), "permission denied")
-	assert.Contains(t, errs.String(), "size: "+data)
-	assert.Equal(t, int64(0), got[1].GetBytes())
-	assert.Nil(t, got[1].SizeError)
+	require.Len(t, got, 1)
+	assert.True(t, got[0].GetAttached())
 }
 
-// The project's lock is free while the mirrors are sized: a large
-// mirror does not keep the project's start, stop or reconcile waiting.
-func TestVolumeList_LockFreeWhileSizing(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	macCwd := approveVolumesProject(t, "project:\n  name: p\nvolumes:\n  data: {path: /var/lib/data}\n")
-	vl := &volumeLister{ident: identity.Prod, locks: NewProjectLocks()}
-	var sized, free int
-	orig := dirSizeFn
-	dirSizeFn = func(context.Context, string) (int64, error) {
-		sized++
-		if unlock, ok := vl.locks.TryLock("p"); ok {
-			free++
-			unlock()
-		}
-		return 0, nil
-	}
-	t.Cleanup(func() { dirSizeFn = orig })
+// With no record, no disk is attached: a VM devm did not start has none.
+func TestVolumeRemove_NoBootRecordAttachesNothing(t *testing.T) {
+	imgs := newFakeVolumeImages()
+	imgs.images["old"] = volimage.Image{Name: "old", CapBytes: gib}
+	cache := NewStateCache()
+	hc, _ := volumeHost(t, cache, imgs)
+	macCwd := approveVolumesProject(t, "project:\n  name: p\n")
+	cache.AddProject("p")
+	cache.SetVMState("p", VMRunning)
 
-	_, err := vl.list(context.Background(), "p", macCwd, noWaitErr(t))
+	_, err := hc.VolumeRemove(t.Context(), &hostv1.VolumeRemoveRequest{Project: "p", MacCwd: macCwd, Name: "old"})
 	require.NoError(t, err)
-	assert.Equal(t, 1, sized)
-	assert.Equal(t, 1, free, "the project's lock was held while a mirror was sized")
+	assert.Equal(t, []string{"old"}, imgs.removed)
 }
 
-// Sizing stops when the caller goes away, and the listing fails with
-// the context's error rather than reporting the size unknown.
-func TestVolumeList_StopsWhenTheCallerGoesAway(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+// A volume added, started with, then dropped by an approval before the
+// start recorded its config: the baseline still has the config from
+// before the start, which never declared it, but the VM has its image
+// open. The boot record says so, and the remove is refused.
+func TestVolumeRemove_RefusesADiskTheStartAttachedBeforeItsBaseline(t *testing.T) {
+	imgs := newFakeVolumeImages()
+	imgs.images["new"] = volimage.Image{Name: "new", CapBytes: gib, AllocatedBytes: 1 << 20}
+	hc, _ := volumeHost(t, NewStateCache(), imgs)
+	macCwd := approveVolumesProject(t, "project:\n  name: p\n")
+	require.NoError(t, WriteStateSnapshot(identity.Prod, "p", StateSnapshot{Cfg: schema.Config{Project: schema.Project{Name: "p"}}}))
+	recordBootVolumes(t, imgs, "new")
+
+	_, err := hc.VolumeRemove(t.Context(), &hostv1.VolumeRemoveRequest{Project: "p", MacCwd: macCwd, Name: "new"})
+	requireStatus(t, err, codes.FailedPrecondition, "volume new is attached to the project's VM, or was when it last ran; run `devm stop` to detach it, then remove it")
+	assert.Empty(t, imgs.removed)
+}
+
+// Every entry, declared or orphaned, is attached exactly when the boot
+// record names it: a declared entry waiting for its restart is not, and
+// nothing is once a stop clears the record.
+func TestVolumeList_MarksAttachedEntries(t *testing.T) {
+	imgs := newFakeVolumeImages()
+	imgs.images["data"] = volimage.Image{Name: "data", CapBytes: gib, AllocatedBytes: 1 << 20}
+	imgs.images["old"] = volimage.Image{Name: "old", CapBytes: gib, AllocatedBytes: 1 << 20}
+	imgs.images["gone"] = volimage.Image{Name: "gone", CapBytes: gib, AllocatedBytes: 1 << 20}
+	hc, _ := volumeHost(t, NewStateCache(), imgs)
+	macCwd := approveVolumesProject(t, "project:\n  name: p\nvolumes:\n  data: {path: /var/lib/data}\n  fresh: {path: /var/lib/fresh}\n")
+	recordBootVolumes(t, imgs, "data", "old")
+
+	attached := func() map[string]bool {
+		got, err := listVolumes(t, hc, &hostv1.VolumeListRequest{Project: "p", MacCwd: macCwd})
+		require.NoError(t, err)
+		out := map[string]bool{}
+		for _, v := range got {
+			out[v.GetName()] = v.GetAttached()
+		}
+		return out
+	}
+	assert.Equal(t, map[string]bool{"data": true, "fresh": false, "gone": false, "old": true}, attached())
+	require.NoError(t, imgs.ClearBoot())
+	assert.Equal(t, map[string]bool{"data": false, "fresh": false, "gone": false, "old": false}, attached())
+}
+
+// An orphan is deleted, its use returned as freed, and the removal
+// logged; the other images are kept.
+func TestVolumeRemove_DeletesOrphan(t *testing.T) {
+	imgs := newFakeVolumeImages()
+	imgs.images["data"] = volimage.Image{Name: "data", CapBytes: gib}
+	imgs.images["old"] = volimage.Image{Name: "old", CapBytes: 2 * gib, AllocatedBytes: 9 << 20}
+	hc, _ := volumeHost(t, NewStateCache(), imgs)
 	macCwd := approveVolumesProject(t, "project:\n  name: p\nvolumes:\n  data: {path: /var/lib/data}\n")
-	data := MirrorMacDir(identity.Prod, "p", "data")
-	require.NoError(t, os.MkdirAll(data, 0o700))
-	require.NoError(t, os.WriteFile(filepath.Join(data, "a"), []byte("1"), 0o644))
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	logs := captureLog(t)
 
-	_, err := dirSize(ctx, data)
-	assert.ErrorIs(t, err, context.Canceled)
-	_, err = (&volumeLister{ident: identity.Prod, locks: NewProjectLocks()}).list(ctx, "p", macCwd, noWaitErr(t))
-	assert.ErrorIs(t, err, context.Canceled)
+	res, err := hc.VolumeRemove(t.Context(), &hostv1.VolumeRemoveRequest{Project: "p", MacCwd: macCwd, Name: "old"})
+	require.NoError(t, err)
+	assert.Equal(t, int64(9<<20), res.GetFreedBytes())
+	assert.Equal(t, []string{"old"}, imgs.removed)
+	assert.Contains(t, imgs.images, "data")
+	assert.Contains(t, logs.String(), "volumes: removed orphaned image old")
 }
 
-// noWaitErr is a waiting callback for a call on a project nothing
-// holds: it fails the test if the call waits.
-func noWaitErr(t *testing.T) func(string) error {
-	return func(text string) error {
-		t.Errorf("waited on a free project: %s", text)
-		return nil
+// A name with no image is not found; a project no start has made a
+// store for has none.
+func TestVolumeRemove_NoImage(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	require.NoError(t, identity.Prod.EnsureRuntimeDir())
+	hc, ops := ServeTestHost(t, identity.Prod, NewStateCache(), route.New(identity.Prod.TLD))
+	ops.Running = false
+	macCwd := approveVolumesProject(t, "project:\n  name: p\n")
+
+	_, err := hc.VolumeRemove(t.Context(), &hostv1.VolumeRemoveRequest{Project: "p", MacCwd: macCwd, Name: "old"})
+	requireStatus(t, err, codes.NotFound, "volume old has no image")
+}
+
+func TestVolumeRemove_RejectsABadRequest(t *testing.T) {
+	hc := freshHost(t)
+	for name, req := range map[string]*hostv1.VolumeRemoveRequest{
+		"bad project":  {Project: "../p", MacCwd: "/x", Name: "old"},
+		"no cwd":       {Project: "p", Name: "old"},
+		"relative cwd": {Project: "p", MacCwd: "proj", Name: "old"},
+		"bad name":     {Project: "p", MacCwd: "/x", Name: "../old"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := hc.VolumeRemove(t.Context(), req)
+			assert.Equal(t, codes.InvalidArgument, status.Code(err), "%v", err)
+		})
 	}
 }

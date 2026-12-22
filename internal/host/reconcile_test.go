@@ -14,7 +14,6 @@ import (
 	"github.com/mdubb86/devm/internal/config"
 	"github.com/mdubb86/devm/internal/devmca"
 	"github.com/mdubb86/devm/internal/identity"
-	"github.com/mdubb86/devm/internal/mutagen/syncname"
 	"github.com/mdubb86/devm/internal/reconcile"
 	"github.com/mdubb86/devm/internal/route"
 	"github.com/mdubb86/devm/internal/sandbox/tart"
@@ -220,7 +219,7 @@ func TestReconcile_LiveChangeKeepsTheBaselinesOtherFields(t *testing.T) {
 
 	oldCfg := parseTestConfig(t, "project:\n  name: p\nenv:\n  FOO: old\n")
 	require.NoError(t, WriteStateSnapshot(identity.Prod, "p", StateSnapshot{
-		Cfg: oldCfg, ProxyVersion: "proxy-at-start", ExpectedSessionLabels: []string{syncname.ConfigSyncLabel},
+		Cfg: oldCfg, ProxyVersion: "proxy-at-start",
 	}))
 	registerFakeSoftnet(t, "p")
 	projDir, _ := approvedProject(t, "p", "project:\n  name: p\nenv:\n  FOO: new\n")
@@ -234,7 +233,6 @@ func TestReconcile_LiveChangeKeepsTheBaselinesOtherFields(t *testing.T) {
 	require.NotNil(t, got)
 	assert.Equal(t, "new", got.Cfg.Env["FOO"].Literal)
 	assert.Equal(t, "proxy-at-start", got.ProxyVersion)
-	assert.Equal(t, []string{syncname.ConfigSyncLabel}, got.ExpectedSessionLabels)
 }
 
 func TestReconcile_TeardownRequiredDoesNotPersist(t *testing.T) {
@@ -388,87 +386,34 @@ func TestMergeLiveApplied_Direct_ServiceRemoved(t *testing.T) {
 	assert.False(t, present, "service removed in new_cfg must be dropped from the merged snapshot")
 }
 
-func TestMergeLiveApplied_Repo(t *testing.T) {
-	// Regression: mergeLiveApplied had no case for KindRepoChange, so a
-	// live-applied repo mutation (label rename, primary toggle, ...)
-	// left the snapshot holding old_cfg's Repos. The same "+ repo"
-	// / "~ repo" diff line then re-surfaced on every subsequent
-	// reconcile even though ApplyLive had already applied it.
+// A live commands change records only the commands: a repo's storage
+// fields and a repo the baseline lacks are a restart's to apply, so
+// they stay pending.
+func TestMergeLiveApplied_CommandsOnly(t *testing.T) {
 	old := schema.Config{
 		Project: schema.Project{Name: "p"},
 		Repos: map[string]schema.RepoConfig{
-			"main": {Label: strPtr("old-label")},
+			"main": {Label: strPtr("old-label"), Commands: []string{"install"}},
 		},
 	}
 	newCfg := schema.Config{
 		Project: schema.Project{Name: "p"},
 		Repos: map[string]schema.RepoConfig{
-			"main": {Label: strPtr("new-label")},
+			"main":  {Label: strPtr("new-label"), Commands: []string{"install", "lint"}},
+			"extra": {URL: strPtr("git@example.com:a/extra.git"), Commands: []string{"build"}},
 		},
 	}
-	applied := []reconcile.Change{{
-		Kind: reconcile.KindRepoChange, Op: reconcile.OpMutate, Field: "Label",
-		RepoBefore: &schema.RepoConfig{Label: strPtr("old-label")},
-		RepoAfter:  &schema.RepoConfig{Label: strPtr("new-label")},
-	}}
+	applied := []reconcile.Change{
+		{Kind: reconcile.KindCommandsChange, Op: reconcile.OpAdd, Repo: "main", Key: "lint", New: "lint"},
+		{Kind: reconcile.KindCommandsChange, Op: reconcile.OpAdd, Repo: "extra", Key: "build", New: "build"},
+	}
 
 	merged := mergeLiveApplied(old, newCfg, applied)
 
-	require.Contains(t, merged.Repos, "main")
-	assert.Equal(t, "new-label", *merged.Repos["main"].Label)
-}
-
-func TestMergeLiveApplied_Volume(t *testing.T) {
-	// Same regression as TestMergeLiveApplied_Repo, for volumes.
-	old := schema.Config{
-		Project: schema.Project{Name: "p"},
-		Volumes: map[string]schema.Volume{
-			"data": {Path: "/var/lib/data"},
-		},
-	}
-	newCfg := schema.Config{
-		Project: schema.Project{Name: "p"},
-		Volumes: map[string]schema.Volume{
-			"data": {Path: "/var/lib/data2"},
-		},
-	}
-	applied := []reconcile.Change{{
-		Kind: reconcile.KindVolumeChange, Op: reconcile.OpMutate, Field: "path",
-		VolumeBefore: &schema.Volume{Path: "/var/lib/data"},
-		VolumeAfter:  &schema.Volume{Path: "/var/lib/data2"},
-	}}
-
-	merged := mergeLiveApplied(old, newCfg, applied)
-
-	require.Contains(t, merged.Volumes, "data")
-	assert.Equal(t, "/var/lib/data2", merged.Volumes["data"].Path)
-}
-
-func TestMergeLiveApplied_Commands(t *testing.T) {
-	// Same regression as TestMergeLiveApplied_Repo: KindCommandsChange
-	// lives inside Config.Repos too, so it must also wholesale-replace
-	// Repos on merge.
-	old := schema.Config{
-		Project: schema.Project{Name: "p"},
-		Repos: map[string]schema.RepoConfig{
-			"main": {Commands: []string{"install"}},
-		},
-	}
-	newCfg := schema.Config{
-		Project: schema.Project{Name: "p"},
-		Repos: map[string]schema.RepoConfig{
-			"main": {Commands: []string{"install", "lint"}},
-		},
-	}
-	applied := []reconcile.Change{{
-		Kind: reconcile.KindCommandsChange, Op: reconcile.OpAdd, Repo: "main", Key: "lint",
-		New: "lint",
-	}}
-
-	merged := mergeLiveApplied(old, newCfg, applied)
-
-	require.Contains(t, merged.Repos, "main")
-	assert.Equal(t, []string{"install", "lint"}, merged.Repos["main"].Commands)
+	assert.Equal(t, map[string]schema.RepoConfig{
+		"main": {Label: strPtr("old-label"), Commands: []string{"install", "lint"}},
+	}, merged.Repos)
+	assert.Equal(t, []string{"install"}, old.Repos["main"].Commands, "the baseline's map is not aliased")
 }
 
 func TestReconcile_SecretDriftEmitsKindSecretChange(t *testing.T) {
@@ -671,100 +616,33 @@ func changeKinds(cs []reconcile.Change) []reconcile.ChangeKind {
 	return out
 }
 
-// TestReconcile_LiveVolumeAdd_RefreshesExpectedSessionLabels pins
-// that a reconcile which adds a volume (BucketLive, routed through
-// applyMutagenSessionChange) also refreshes the project's stamped
-// ExpectedSessionLabels — in the cache and on disk — so the mutagen
-// monitor's expected-vs-actual pass doesn't flag the freshly created
-// session as "missing" on its next tick. Without this refresh, a
-// `devm volume add` + `devm reconcile` leaves missing-detection blind
-// to the new label until the next full `devm start`.
-func TestReconcile_LiveVolumeAdd_RefreshesExpectedSessionLabels(t *testing.T) {
+// A volume added to a running project's config is a disk image the
+// next start attaches: the reconcile reports it as needing a restart,
+// applies nothing for it, and leaves it pending in the baseline.
+func TestReconcile_VolumeAddOnARunningVM_IsLeftForARestart(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	createTestCA(t)
 
-	// Baseline: project started, no volumes yet — only the
-	// unconditional config-sync label is expected.
 	oldCfg := parseTestConfig(t, "project:\n  name: p\n")
-	require.NoError(t, WriteStateSnapshot(identity.Prod, "p", StateSnapshot{
-		Cfg:                   oldCfg,
-		ExpectedSessionLabels: []string{syncname.ConfigSyncLabel},
-	}))
-
+	require.NoError(t, WriteStateSnapshot(identity.Prod, "p", StateSnapshot{Cfg: oldCfg}))
 	cache := NewStateCache()
 	cache.AddProject("p")
-	cache.SetMutagenExpectedLabels("p", []string{syncname.ConfigSyncLabel})
-
 	registerFakeSoftnet(t, "p")
-
-	// The approved config adds a volume `data` at /var/lib/data — a
-	// BucketLive KindVolumeChange that ApplyLive would route through
-	// applyMutagenSessionChange to create a fresh mutagen session.
 	projDir, _ := approvedProject(t, "p", "project:\n  name: p\nvolumes:\n  data:\n    path: /var/lib/data\n")
 
-	locks := NewProjectLocks()
-	rc := testReconciler(identity.Prod, cache, locks, &StartStopRegistry{}, &fakeApply{}, &fakePackages{}, &fakeTartList{running: true, vmName: "p"}, supervisor.New(), nil)
-
-	_, err := reconcileForTest(rc, "p", projDir)
+	apply := &fakeApply{}
+	rc := testReconciler(identity.Prod, cache, NewProjectLocks(), &StartStopRegistry{}, apply, &fakePackages{}, &fakeTartList{running: true, vmName: "p"}, supervisor.New(), nil)
+	res, err := reconcileForTest(rc, "p", projDir)
 	require.NoError(t, err)
 
-	// Cache reflects the new expected set.
-	assert.Equal(t, []string{syncname.ConfigSyncLabel, "data"}, cache.MutagenExpectedLabels("p"),
-		"cache must carry the newly-added volume's label so the monitor stops flagging it missing")
-
-	// Snapshot reflects it too, so the rehydrate path after daemon
-	// restart doesn't regress.
+	require.Len(t, res.TeardownRequired, 1)
+	assert.Equal(t, reconcile.KindVolumeChange, res.TeardownRequired[0].Kind)
+	assert.Equal(t, reconcile.BucketRestartVM, res.TeardownRequired[0].Bucket())
+	assert.Empty(t, res.Applied)
+	assert.False(t, apply.called, "nothing is applied live")
 	got, err := ReadStateSnapshot(identity.Prod, "p")
 	require.NoError(t, err)
-	require.NotNil(t, got)
-	assert.Equal(t, []string{syncname.ConfigSyncLabel, "data"}, got.ExpectedSessionLabels,
-		"snapshot must persist the refreshed expected labels for the next daemon restart")
-}
-
-// TestReconcile_LiveVolumeRemove_RefreshesExpectedSessionLabels pins
-// the opposite direction: a reconcile which removes a volume
-// (terminates its mutagen session) also removes the label from the
-// project's stamped ExpectedSessionLabels. Without this, every
-// subsequent monitor tick's missing-detection pass flags the removed
-// label as dead/missing — a persistent false positive against
-// `devm status` that doesn't clear until the user does
-// `devm stop && devm start`.
-func TestReconcile_LiveVolumeRemove_RefreshesExpectedSessionLabels(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	createTestCA(t)
-
-	// Baseline: project has a `data` volume; it's in ExpectedSessionLabels.
-	oldCfg := parseTestConfig(t, "project:\n  name: p\nvolumes:\n  data:\n    path: /var/lib/data\n")
-	require.NoError(t, WriteStateSnapshot(identity.Prod, "p", StateSnapshot{
-		Cfg:                   oldCfg,
-		ExpectedSessionLabels: []string{syncname.ConfigSyncLabel, "data"},
-	}))
-
-	cache := NewStateCache()
-	cache.AddProject("p")
-	cache.SetMutagenExpectedLabels("p", []string{syncname.ConfigSyncLabel, "data"})
-
-	registerFakeSoftnet(t, "p")
-
-	// The approved config drops the `data` volume — a BucketLive
-	// KindVolumeChange that ApplyLive would route through
-	// applyMutagenSessionChange to terminate the mutagen session.
-	projDir, _ := approvedProject(t, "p", "project:\n  name: p\n")
-
-	locks := NewProjectLocks()
-	rc := testReconciler(identity.Prod, cache, locks, &StartStopRegistry{}, &fakeApply{}, &fakePackages{}, &fakeTartList{running: true, vmName: "p"}, supervisor.New(), nil)
-
-	_, err := reconcileForTest(rc, "p", projDir)
-	require.NoError(t, err)
-
-	assert.Equal(t, []string{syncname.ConfigSyncLabel}, cache.MutagenExpectedLabels("p"),
-		"cache must drop the removed volume's label so the monitor stops false-positive-missing on it")
-
-	got, err := ReadStateSnapshot(identity.Prod, "p")
-	require.NoError(t, err)
-	require.NotNil(t, got)
-	assert.Equal(t, []string{syncname.ConfigSyncLabel}, got.ExpectedSessionLabels,
-		"snapshot must persist the shrunk expected labels for the next daemon restart")
+	assert.Empty(t, got.Cfg.Volumes, "the volume stays pending until a start attaches it")
 }
 
 // fakeApply is a stand-in for the real ApplyLive; it records that it

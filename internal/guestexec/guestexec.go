@@ -31,6 +31,10 @@ type Command struct {
 	Stderr io.Writer
 }
 
+// RunScript runs a bash script inside the guest as root and returns
+// its stdout, stderr, exit code, and any transport error.
+type RunScript = func(script string) (stdout, stderr string, exitCode int, err error)
+
 // GuestExec runs commands inside a project's guest.
 type GuestExec interface {
 	// Run runs c in project's guest. err is non-nil only when the

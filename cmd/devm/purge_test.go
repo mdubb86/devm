@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -17,6 +16,7 @@ import (
 	"github.com/mdubb86/devm/internal/host"
 	"github.com/mdubb86/devm/internal/identity"
 	"github.com/mdubb86/devm/internal/schema"
+	"github.com/mdubb86/devm/internal/volimage"
 	"github.com/mdubb86/devm/internal/wire"
 )
 
@@ -30,18 +30,19 @@ func purgeDaemon(t *testing.T, vms ...string) *client.Client {
 	return client.New(identity.Prod)
 }
 
-// mirrorDir makes project's directory on the host with a file in it.
-func mirrorDir(t *testing.T, project string) string {
+// runtimeProjectDir makes project's directory on the host with a 4 KiB
+// file in it.
+func runtimeProjectDir(t *testing.T, project string) string {
 	t.Helper()
 	dir := filepath.Join(identity.Prod.RuntimeDir(), project)
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "data"), 0o700))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "data", "file"), []byte("x"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "data", "file"), bytes.Repeat([]byte("x"), 4096), 0o644))
 	return dir
 }
 
 func TestRunPurge_NoOrphans_NoCandidates(t *testing.T) {
 	c := purgeDaemon(t, "live")
-	live := mirrorDir(t, "live")
+	live := runtimeProjectDir(t, "live")
 
 	var buf bytes.Buffer
 	require.NoError(t, runPurge(context.Background(), c, false, true, &buf))
@@ -51,26 +52,26 @@ func TestRunPurge_NoOrphans_NoCandidates(t *testing.T) {
 
 func TestRunPurge_DryRun_ListsOrphans_DeletesNothing(t *testing.T) {
 	c := purgeDaemon(t)
-	orphan := mirrorDir(t, "orphan")
+	orphan := runtimeProjectDir(t, "orphan")
 
 	var buf bytes.Buffer
 	require.NoError(t, runPurge(context.Background(), c, true, true, &buf)) // yes is ignored under dry-run
-	assert.Equal(t, "would delete 'orphan' (1B)\n", buf.String())
+	assert.Equal(t, "would delete 'orphan' (4.0K)\n", buf.String())
 	assert.DirExists(t, orphan)
 }
 
 func TestRunPurge_MixedLiveAndOrphan_SkipsLive_DeletesOrphan(t *testing.T) {
 	c := purgeDaemon(t, "live")
-	live := mirrorDir(t, "live")
-	orphan := mirrorDir(t, "orphan")
-	stated := mirrorDir(t, "stated")
+	live := runtimeProjectDir(t, "live")
+	orphan := runtimeProjectDir(t, "orphan")
+	stated := runtimeProjectDir(t, "stated")
 	require.NoError(t, host.WriteStateSnapshot(identity.Prod, "stated", host.StateSnapshot{Cfg: schema.Config{Project: schema.Project{Name: "stated"}}}))
 
 	var buf bytes.Buffer
 	require.NoError(t, runPurge(context.Background(), c, false, true, &buf))
 	assert.Equal(t, "skipped 'live': VM still exists\n"+
 		"skipped 'stated': state file exists\n"+
-		"candidate 'orphan' (1B)\n"+
+		"candidate 'orphan' (4.0K)\n"+
 		"deleted 'orphan'\n", buf.String())
 	assert.DirExists(t, live)
 	assert.DirExists(t, stated)
@@ -81,8 +82,8 @@ func TestRunPurge_MixedLiveAndOrphan_SkipsLive_DeletesOrphan(t *testing.T) {
 // the project it could delete is gone.
 func TestRunPurge_FailedDeleteFailsTheCommand(t *testing.T) {
 	c := purgeDaemon(t)
-	stuck := mirrorDir(t, "stuck")
-	orphan := mirrorDir(t, "orphan")
+	stuck := runtimeProjectDir(t, "stuck")
+	orphan := runtimeProjectDir(t, "orphan")
 	require.NoError(t, os.Chmod(filepath.Join(stuck, "data"), 0o500))
 	t.Cleanup(func() { _ = os.Chmod(filepath.Join(stuck, "data"), 0o700) })
 
@@ -96,11 +97,29 @@ func TestRunPurge_FailedDeleteFailsTheCommand(t *testing.T) {
 	assert.NoDirExists(t, orphan)
 }
 
+// Each image a candidate holds is listed under it, with the space it
+// uses, so the question says what it deletes.
+func TestRunPurge_ListsEachImageUnderItsCandidate(t *testing.T) {
+	c := purgeDaemon(t)
+	orphan := runtimeProjectDir(t, "orphan")
+	require.NoError(t, os.MkdirAll(filepath.Join(orphan, "volumes"), 0o700))
+	store, err := volimage.Open(identity.Prod, "orphan")
+	require.NoError(t, err)
+	for _, name := range []string{"app", "data"} {
+		_, err := store.Ensure(name, 1<<30)
+		require.NoError(t, err)
+	}
+
+	var buf bytes.Buffer
+	require.NoError(t, runPurge(context.Background(), c, true, false, &buf))
+	assert.Regexp(t, `^would delete 'orphan' \(\S+\)\n  image app \(\S+ used\)\n  image data \(\S+ used\)\n$`, buf.String())
+}
+
 // A candidate whose size the host cannot tell is shown as unknown,
 // with why.
 func TestRunPurge_UnknownSize(t *testing.T) {
 	c := purgeDaemon(t)
-	orphan := mirrorDir(t, "orphan")
+	orphan := runtimeProjectDir(t, "orphan")
 	require.NoError(t, os.Chmod(filepath.Join(orphan, "data"), 0o000))
 	t.Cleanup(func() { _ = os.Chmod(filepath.Join(orphan, "data"), 0o700) })
 
@@ -157,7 +176,7 @@ func TestPurge_DaemonDown(t *testing.T) {
 	t.Setenv("HOME", dir)
 	err = identity.Prod.EnsureRuntimeDir()
 	require.NoError(t, err)
-	abandoned := mirrorDir(t, "p")
+	abandoned := runtimeProjectDir(t, "p")
 
 	t.Cleanup(func() { purgeYes = false })
 	purgeYes = true
@@ -179,11 +198,13 @@ func TestPurgeVolume_DaemonOutOfSync(t *testing.T) {
 	startHandshakeDaemon(t, wire.Build{Fingerprint: "fp-daemon", BinaryPath: "/daemon/path"}, nil)
 	stubResolveProjectFn(t, "p", t.TempDir())
 
-	for name, c := range map[string]*cobra.Command{
-		"purge": purgeCmd, "volume ls": volumeLsCmd,
+	for name, run := range map[string]func() error{
+		"purge":     func() error { return runE(purgeCmd, nil) },
+		"volume ls": func() error { return runE(volumeLsCmd, nil) },
+		"volume rm": func() error { return runE(volumeRmCmd, []string{"old"}) },
 	} {
 		t.Run(name, func(t *testing.T) {
-			err := runE(c, nil)
+			err := run()
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "devm daemon is out of sync with this CLI")
 		})

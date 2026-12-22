@@ -213,14 +213,6 @@ _build-guest-devm-embed:
     GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o internal/guestbin/embed/devm ./cmd/gdevm
     @echo "devm embedded at internal/guestbin/embed/devm"
 
-# Build the Mac-side tart-mutagen-ssh binary (darwin-arm64) into the
-# tartmutagenssh embed dir. Shim replaces ssh in mutagen's transport path.
-_build-tart-mutagen-ssh-embed:
-    @echo "→ building tart-mutagen-ssh shim (darwin-arm64)"
-    @mkdir -p internal/tartmutagenssh/embed
-    GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -o internal/tartmutagenssh/embed/tart-mutagen-ssh ./cmd/tart-mutagen-ssh
-    @echo "tart-mutagen-ssh embedded at internal/tartmutagenssh/embed/tart-mutagen-ssh"
-
 # Prep every `//go:embed` blob the daemon needs, so subsequent `go
 # test` / `go vet` / `go build` can compile. This is the "just embed
 # prep, no main binary compile" recipe — used by CI (which only needs
@@ -228,7 +220,7 @@ _build-tart-mutagen-ssh-embed:
 # (which runs `go test ./...` as a pre-tag guard). `_build-helper-embed`
 # uses the prod identity here; `build-e2e` overrides with an "e2e"
 # helper build afterwards for local e2e installs.
-embeds: fetch-iron-proxy fetch-mutagen (_build-helper-embed "prod") _build-setsid-shim-embed _build-docker-shims-embed _build-guest-devm-embed _build-tart-mutagen-ssh-embed
+embeds: fetch-iron-proxy (_build-helper-embed "prod") _build-setsid-shim-embed _build-docker-shims-embed _build-guest-devm-embed
 
 # Build the devm + devm-helper binaries into ./bin with prod identity,
 # and codesign with the local self-signed identity if available. The
@@ -238,12 +230,12 @@ embeds: fetch-iron-proxy fetch-mutagen (_build-helper-embed "prod") _build-setsi
 #
 # fetch-iron-proxy runs first: the ironproxy package's //go:embed
 # needs internal/ironproxy/embed/iron-proxy.gz to exist at compile time.
-build: fetch-iron-proxy (_build-helper-embed "prod") (_build-setsid-shim-embed) (_build-guest-devm-embed) (_build-tart-mutagen-ssh-embed) (_build "prod")
+build: fetch-iron-proxy (_build-helper-embed "prod") (_build-setsid-shim-embed) (_build-guest-devm-embed) (_build "prod")
 
 # Build the devm-e2e + devm-e2e-helper binaries into ./bin with e2e
 # identity, so they run alongside — not clobber — a live prod install
 # (separate runtime dir, socket, LaunchDaemon label; see internal/identity).
-build-e2e: fetch-iron-proxy (_build-helper-embed "e2e") (_build-setsid-shim-embed) (_build-guest-devm-embed) (_build-tart-mutagen-ssh-embed) (_build "e2e")
+build-e2e: fetch-iron-proxy (_build-helper-embed "e2e") (_build-setsid-shim-embed) (_build-guest-devm-embed) (_build "e2e")
 
 # Run Go unit tests.
 test:
@@ -263,7 +255,7 @@ clean:
 #   - devm:      exercises devm's features (using devm)
 #   - install:   exercises devm's install lifecycle (installing devm)
 #   - contract:  upstream behaviour devm relies on: tart, iron-proxy,
-#                mutagen, macOS, OpenSSH, the Debian image
+#                macOS, OpenSSH, the Debian image
 #   - recipe:    end-to-end pins for a specific recipe (Docker, etc.)
 #   - selftest:  the e2e harness's own offline tests (e2e-selftest)
 #
@@ -285,7 +277,7 @@ e2e *NAMES:
     e2e/scripts/run.sh "${args[@]}"
 
 # Run contract-marker e2e tests: pin upstream behaviour devm relies on
-# (tart, iron-proxy, mutagen, macOS, OpenSSH, the Debian image). No devm
+# (tart, iron-proxy, macOS, OpenSSH, the Debian image). No devm
 # daemon needed; contract tests run the upstream binary directly against
 # their own tmp state. Leaves out the sudo pins (e2e-contract-system).
 # Builds bin/devm-e2e first: the tart contract tests boot their VMs on its
@@ -460,39 +452,6 @@ fetch-iron-proxy:
     @gunzip -kc internal/ironproxy/embed/iron-proxy.gz > bin/iron-proxy
     @chmod +x bin/iron-proxy
     @echo "iron-proxy binary extracted to bin/iron-proxy"
-
-# Fetch mutagen binary + agents bundle for embed, at the release VER names.
-# The agents tarball ships every guest-platform agent binary mutagen
-# knows how to install; the CLI looks for it alongside the mutagen
-# binary and fails 'unable to locate agent bundle' without it.
-fetch-mutagen:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    VER=v0.18.1
-    ARCH=arm64
-    URL="https://github.com/mutagen-io/mutagen/releases/download/${VER}/mutagen_darwin_${ARCH}_${VER}.tar.gz"
-    DEST=internal/mutagen/embed
-    mkdir -p "$DEST"
-    tmp=$(mktemp -d)
-    trap "rm -rf $tmp" EXIT
-    curl -fsSL "$URL" -o "$tmp/mutagen.tar.gz"
-    tar -xzf "$tmp/mutagen.tar.gz" -C "$tmp" mutagen mutagen-agents.tar.gz
-    gzip -n -c "$tmp/mutagen" > "$DEST/mutagen.gz"
-    cp "$tmp/mutagen-agents.tar.gz" "$DEST/mutagen-agents.tar.gz"
-    tar -xzf "$tmp/mutagen-agents.tar.gz" -C "$tmp" linux_arm64
-    gzip -n -c "$tmp/linux_arm64" > "$DEST/mutagen-agent-linux-arm64.gz"
-    echo "wrote $DEST/mutagen.gz ($(wc -c < $DEST/mutagen.gz) bytes)"
-    echo "wrote $DEST/mutagen-agents.tar.gz ($(wc -c < $DEST/mutagen-agents.tar.gz) bytes)"
-    echo "wrote $DEST/mutagen-agent-linux-arm64.gz ($(wc -c < $DEST/mutagen-agent-linux-arm64.gz) bytes)"
-    # Also stage runnable copies under bin/ for contract tests, mirroring
-    # bin/iron-proxy. Not used by production (production reads the embed
-    # blob via internal/mutagen.Ensure); contract tests need an executable
-    # they can run without a devm-e2e bootstrap.
-    mkdir -p bin
-    cp "$tmp/mutagen" bin/mutagen
-    chmod +x bin/mutagen
-    cp "$tmp/mutagen-agents.tar.gz" bin/mutagen-agents.tar.gz
-    echo "wrote bin/mutagen + bin/mutagen-agents.tar.gz for contract tests"
 
 # Regenerate the pre-baked filestash config + binary. Run only when
 # bumping the filestash version. Commits internal/scripts/embed/filestash*

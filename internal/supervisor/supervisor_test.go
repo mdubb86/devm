@@ -108,11 +108,12 @@ func TestSupervisor_SpawnActuallyRunsChild(t *testing.T) {
 	}()
 
 	k := Key{ProjectID: "test", Role: RoleVM}
-	cmd := exec.Command("sh", "-c", "echo running > "+marker)
+	// The child stays up: one that exits before Spawn looks it up fails
+	// Spawn.
+	cmd := exec.Command("sh", "-c", "echo running > "+marker+"; exec sleep 30")
 	require.NoError(t, s.Spawn(context.Background(), k, cmd, nil, discardOut()))
 
-	// Poll briefly: the child should have run and written the marker.
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(eventTimeout)
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(marker); err == nil {
 			return
@@ -182,7 +183,7 @@ func TestSupervisor_AdoptedStatusAndStop(t *testing.T) {
 		ws := exitErr.Sys().(syscall.WaitStatus)
 		assert.True(t, ws.Signaled())
 		assert.Equal(t, syscall.SIGTERM, ws.Signal())
-	case <-time.After(3 * time.Second):
+	case <-time.After(eventTimeout):
 		t.Fatal("adopted child did not exit after Stop")
 	}
 
@@ -218,30 +219,27 @@ func TestSupervisor_StopUnknownReturnsErrNotFound(t *testing.T) {
 }
 
 // TestDisableRestart_PreventsRespawnOnUnexpectedExit spawns a child
-// that records its start into a counter file then exits non-zero
-// shortly after — exactly the shape that would normally trigger
-// the supervisor's backoff-respawn. Calling DisableRestart
-// before the exit must prevent any respawn: the counter file should
-// still show exactly one start well after the process has exited and
-// the backoff's base delay (1s, per Spawn) has elapsed.
+// that records its start into a counter file then exits non-zero —
+// exactly the shape that would normally trigger the supervisor's
+// backoff-respawn. Calling DisableRestart before the exit must prevent
+// any respawn: the counter file should still show exactly one start
+// once the supervisor has closed the spawn's output, which it does
+// only when it will not run it again.
 func TestDisableRestart_PreventsRespawnOnUnexpectedExit(t *testing.T) {
 	tmp := t.TempDir()
-	counter := tmp + "/starts"
+	counter, crash := tmp+"/starts", tmp+"/crash"
 
 	s := New()
 	defer func() { _ = s.pm.Stop() }()
 
 	k := Key{ProjectID: "flaky", Role: RoleVM}
-	cmd := exec.Command("sh", "-c", "echo start >> "+counter+"; sleep 0.3; exit 1")
-	require.NoError(t, s.Spawn(context.Background(), k, cmd, nil, discardOut()))
+	cmd := exec.Command("sh", "-c", "echo start >> "+counter+"; "+untilExists(crash)+"; exit 1")
+	out := &recordingOut{}
+	require.NoError(t, s.Spawn(context.Background(), k, cmd, nil, out))
 
-	// Disable promptly, well before the child's 0.3s exit.
 	s.DisableRestart(k)
-
-	// Wait past both the child's exit and the backoff's base restart
-	// delay (1s) so a respawn, if the gate weren't wired up, would have
-	// had time to happen and record a second start.
-	time.Sleep(2 * time.Second)
+	create(t, crash)
+	closedOnce(t, out)
 
 	b, err := os.ReadFile(counter)
 	require.NoError(t, err)
@@ -266,10 +264,12 @@ func TestSpawn_OnUnexpectedExitFiresOnCrash(t *testing.T) {
 
 	var fired atomic.Bool
 	k := Key{ProjectID: "crashy", Role: RoleVM}
-	cmd := exec.Command("sh", "-c", "exit 1")
+	crash := filepath.Join(t.TempDir(), "crash")
+	cmd := exec.Command("sh", "-c", untilExists(crash)+"; exit 1")
 	require.NoError(t, s.Spawn(context.Background(), k, cmd, func() bool { fired.Store(true); return true }, discardOut()))
+	create(t, crash)
 
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(eventTimeout)
 	for time.Now().Before(deadline) {
 		if fired.Load() {
 			return
@@ -287,15 +287,16 @@ func TestSpawn_AnExitHandlerCanDeclineTheRestart(t *testing.T) {
 	s := New()
 	defer func() { _ = s.pm.Stop() }()
 	k := Key{ProjectID: "declined", Role: RoleProxy}
-	counter := filepath.Join(tmp, "starts")
+	counter, exit := filepath.Join(tmp, "starts"), filepath.Join(tmp, "exit")
 	var asked atomic.Int32
 	require.NoError(t, s.Spawn(context.Background(), k,
-		exec.Command("sh", "-c", "echo start >> "+counter+"; exit 0"),
+		exec.Command("sh", "-c", "echo start >> "+counter+"; "+untilExists(exit)+"; exit 0"),
 		func() bool { asked.Add(1); return false }, discardOut()))
+	create(t, exit)
 
 	// The watcher concludes the run with no restart: it is no longer one
 	// the supervisor restarts.
-	require.Eventually(t, func() bool { return !s.RestartsOnExit(k) }, 3*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return !s.RestartsOnExit(k) }, eventTimeout, 10*time.Millisecond)
 	assert.Equal(t, int32(1), asked.Load())
 	b, err := os.ReadFile(counter)
 	require.NoError(t, err)
@@ -313,14 +314,15 @@ func TestSpawn_AnExitHandlerThatAsksForARestartGetsOne(t *testing.T) {
 	s := New()
 	defer func() { _ = s.pm.Stop() }()
 	k := Key{ProjectID: "restarted", Role: RoleProxy}
-	counter := filepath.Join(tmp, "starts")
+	counter, exit := filepath.Join(tmp, "starts"), filepath.Join(tmp, "exit")
 	require.NoError(t, s.Spawn(context.Background(), k,
-		exec.Command("sh", "-c", "echo start >> "+counter+"; exit 0"),
+		exec.Command("sh", "-c", "echo start >> "+counter+"; "+untilExists(exit)+"; exit 0"),
 		func() bool { return true }, discardOut()))
+	create(t, exit)
 	require.Eventually(t, func() bool {
 		b, _ := os.ReadFile(counter)
 		return strings.Count(string(b), "start") >= 2
-	}, 5*time.Second, 50*time.Millisecond, "the process was not run again")
+	}, eventTimeout, 50*time.Millisecond, "the process was not run again")
 	require.NoError(t, s.Stop(context.Background(), k))
 }
 
@@ -335,12 +337,15 @@ func TestSpawn_OnUnexpectedExitSkippedAfterDisableRestart(t *testing.T) {
 
 	var fired atomic.Bool
 	k := Key{ProjectID: "graceful", Role: RoleVM}
-	cmd := exec.Command("sh", "-c", "sleep 0.3; exit 0")
-	require.NoError(t, s.Spawn(context.Background(), k, cmd, func() bool { fired.Store(true); return true }, discardOut()))
+	exit := filepath.Join(t.TempDir(), "exit")
+	cmd := exec.Command("sh", "-c", untilExists(exit)+"; exit 0")
+	out := &recordingOut{}
+	require.NoError(t, s.Spawn(context.Background(), k, cmd, func() bool { fired.Store(true); return true }, out))
 
 	s.DisableRestart(k)
-
-	time.Sleep(1 * time.Second)
+	create(t, exit)
+	// The output is closed only once the exit's handling is over.
+	closedOnce(t, out)
 	assert.False(t, fired.Load(), "onUnexpectedExit hook must not fire for a DisableRestart'd expected exit")
 }
 
@@ -370,10 +375,10 @@ func TestSupervisor_ChildInheritsDaemonEnv(t *testing.T) {
 	}()
 
 	k := Key{ProjectID: "envtest", Role: RoleVM}
-	cmd := exec.Command("sh", "-c", "echo $DEVM_SPAWN_TEST_MARKER > "+out)
+	cmd := exec.Command("sh", "-c", "echo $DEVM_SPAWN_TEST_MARKER > "+out+"; exec sleep 30")
 	require.NoError(t, s.Spawn(context.Background(), k, cmd, nil, discardOut()))
 
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(eventTimeout)
 	for time.Now().Before(deadline) {
 		if b, err := os.ReadFile(out); err == nil {
 			assert.Equal(t, "inherited", strings.TrimSpace(string(b)),
@@ -419,7 +424,7 @@ func TestSupervisor_AdoptedStop_SIGKILLEscalation(t *testing.T) {
 		}
 	}()
 
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(eventTimeout)
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(marker); err == nil {
 			break
@@ -436,12 +441,13 @@ func TestSupervisor_AdoptedStop_SIGKILLEscalation(t *testing.T) {
 	elapsed := time.Since(start)
 
 	// Stop must have waited the full adoptedStopGrace before SIGKILL,
-	// so total elapsed is at least adoptedStopGrace. Upper bound is
-	// adoptedStopGrace + sigkillGrace + slack for scheduling.
+	// so total elapsed is at least adoptedStopGrace. The SIGKILL then
+	// ends it: a stop that waited out the grace a second time would
+	// take twice it.
 	assert.GreaterOrEqual(t, elapsed, adoptedStopGrace,
 		"Stop returned in %v, expected at least %v (grace not honored)", elapsed, adoptedStopGrace)
-	assert.Less(t, elapsed, adoptedStopGrace+sigkillGrace+2*time.Second,
-		"Stop took %v, expected at most %v (escalation not firing)", elapsed, adoptedStopGrace+sigkillGrace+2*time.Second)
+	assert.Less(t, elapsed, 2*adoptedStopGrace,
+		"Stop took %v, expected less than %v (escalation not firing)", elapsed, 2*adoptedStopGrace)
 
 	// Process must be gone right after Stop returns.
 	err := syscall.Kill(pid, 0)
@@ -457,7 +463,7 @@ func TestSupervisor_AdoptedStop_SIGKILLEscalation(t *testing.T) {
 		assert.True(t, ws.Signaled())
 		assert.Equal(t, syscall.SIGKILL, ws.Signal(),
 			"expected SIGKILL signal, got %v", ws.Signal())
-	case <-time.After(3 * time.Second):
+	case <-time.After(eventTimeout):
 		t.Fatal("SIGKILL'd child did not reach exit within observation window")
 	}
 }
@@ -474,14 +480,14 @@ func TestWaitProcessGone_ProcessAlreadyGone(t *testing.T) {
 	require.NoError(t, cmd.Process.Kill())
 	_ = cmd.Wait() // reaped
 
-	// Already gone — should return true almost instantly.
+	// Already gone — should return true without waiting out the timeout.
 	start := time.Now()
-	got, err := waitProcessGone(p, 1*time.Second)
+	got, err := waitProcessGone(p, eventTimeout)
 	require.NoError(t, err)
 	elapsed := time.Since(start)
 
 	assert.True(t, got, "waitProcessGone should return true for a reaped PID")
-	assert.Less(t, elapsed, 100*time.Millisecond, "should return fast, took %v", elapsed)
+	assert.Less(t, elapsed, eventTimeout, "waited out the timeout, took %v", elapsed)
 }
 
 func TestWaitProcessGone_ProcessOutlivesTimeout(t *testing.T) {
@@ -496,7 +502,8 @@ func TestWaitProcessGone_ProcessOutlivesTimeout(t *testing.T) {
 	p, err := procid.Lookup(pid)
 	require.NoError(t, err)
 
-	// Sleep is alive; short timeout — should return false after ~200ms.
+	// Sleep is alive; short timeout — should return false after ~200ms,
+	// long before the sleep's 30s are up.
 	start := time.Now()
 	got, err := waitProcessGone(p, 200*time.Millisecond)
 	require.NoError(t, err)
@@ -504,12 +511,7 @@ func TestWaitProcessGone_ProcessOutlivesTimeout(t *testing.T) {
 
 	assert.False(t, got, "waitProcessGone should return false for a live PID that outlives the timeout")
 	assert.GreaterOrEqual(t, elapsed, 200*time.Millisecond, "should wait the full timeout, took %v", elapsed)
-	assert.Less(t, elapsed, 500*time.Millisecond, "should return promptly after timeout, took %v", elapsed)
-}
-
-func TestRoleMutagen_DistinctValue(t *testing.T) {
-	assert.Equal(t, Role("mutagen"), RoleMutagen)
-	assert.NotEqual(t, RoleProxy, RoleMutagen)
+	assert.Less(t, elapsed, eventTimeout, "waited for the process, not the timeout, took %v", elapsed)
 }
 
 // RestartsOnExit is true for a process this supervisor spawned and will
@@ -523,11 +525,12 @@ func TestRestartsOnExit(t *testing.T) {
 	k := Key{ProjectID: "p", Role: RoleVM}
 	assert.False(t, s.RestartsOnExit(k), "unknown key")
 
-	require.NoError(t, s.Spawn(context.Background(), k, exec.Command("sh", "-c", "exit 1"), nil, discardOut()))
+	backoff := HoldRestartBackoffsForTest(t)
+	crash := filepath.Join(t.TempDir(), "crash")
+	require.NoError(t, s.Spawn(context.Background(), k, exec.Command("sh", "-c", untilExists(crash)+"; exit 1"), nil, discardOut()))
 	assert.True(t, s.RestartsOnExit(k))
-	// The child exits at once, and the backoff waits a second before
-	// running it again: catch it down between runs.
-	require.Eventually(t, func() bool { return !s.Status(k).Running }, 900*time.Millisecond, 10*time.Millisecond)
+	create(t, crash)
+	backoff.WaitEntered(t)
 	assert.True(t, s.RestartsOnExit(k), "down between runs, it will run again")
 
 	s.DisableRestart(k)
@@ -565,7 +568,7 @@ func TestRestartsOnExit_FalseOnceARestartFails(t *testing.T) {
 	require.NoError(t, os.Remove(script))
 	assert.True(t, s.RestartsOnExit(k))
 	require.NoError(t, os.WriteFile(crash, nil, 0o600))
-	require.Eventually(t, func() bool { return !s.RestartsOnExit(k) }, 10*time.Second, 50*time.Millisecond,
+	require.Eventually(t, func() bool { return !s.RestartsOnExit(k) }, eventTimeout, 50*time.Millisecond,
 		"a failed restart must clear RestartsOnExit")
 }
 
@@ -575,14 +578,15 @@ func TestRestartsOnExit_FalseOnceARestartFails(t *testing.T) {
 // so a -race run checks that the read does not race the restart.
 func TestRestartsOnExit_TrueAcrossASuccessfulRestart(t *testing.T) {
 	tmp := t.TempDir()
-	first, second := filepath.Join(tmp, "first"), filepath.Join(tmp, "second")
+	first, second, crash := filepath.Join(tmp, "first"), filepath.Join(tmp, "second"), filepath.Join(tmp, "crash")
 	s := New()
 	defer func() { _ = s.pm.Stop() }()
 
-	// Exits the first time, then stays up.
+	// Exits the first time, once the test says so, then stays up.
 	k := Key{ProjectID: "p", Role: RoleVM}
-	cmd := exec.Command("sh", "-c", "if [ -e "+first+" ]; then touch "+second+"; exec sleep 30; fi; touch "+first+"; exit 1")
+	cmd := exec.Command("sh", "-c", "if [ -e "+first+" ]; then touch "+second+"; exec sleep 30; fi; touch "+first+"; "+untilExists(crash)+"; exit 1")
 	require.NoError(t, s.Spawn(context.Background(), k, cmd, nil, discardOut()))
+	create(t, crash)
 
 	falseSeen := make(chan struct{}, 1)
 	done := make(chan struct{})
@@ -603,7 +607,7 @@ func TestRestartsOnExit_TrueAcrossASuccessfulRestart(t *testing.T) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(15 * time.Second):
+	case <-time.After(eventTimeout):
 		t.Fatal("the process was not run again")
 	}
 	assert.Empty(t, falseSeen, "RestartsOnExit read false during a restart that succeeded")
@@ -617,26 +621,27 @@ func TestRestartsOnExit_TrueAcrossASuccessfulRestart(t *testing.T) {
 // each run, and a process's command, and so its PID, never changes.
 func TestSpawn_EachRunIsAFreshManagedProcess(t *testing.T) {
 	tmp := t.TempDir()
-	first, second := filepath.Join(tmp, "first"), filepath.Join(tmp, "second")
+	first, second, crash := filepath.Join(tmp, "first"), filepath.Join(tmp, "second"), filepath.Join(tmp, "crash")
 	s := New()
 	defer func() { _ = s.pm.Stop() }()
 
 	k := Key{ProjectID: "p", Role: RoleVM}
-	cmd := exec.Command("sh", "-c", "if [ -e "+first+" ]; then touch "+second+"; exec sleep 30; fi; touch "+first+"; exit 1")
+	cmd := exec.Command("sh", "-c", "if [ -e "+first+" ]; then touch "+second+"; exec sleep 30; fi; touch "+first+"; "+untilExists(crash)+"; exit 1")
 	require.NoError(t, s.Spawn(context.Background(), k, cmd, nil, discardOut()))
 	before, ok := s.pm.ProcessByID(k.String())
 	require.True(t, ok)
 	beforePID, err := before.UnixPid()
 	require.NoError(t, err)
+	create(t, crash)
 
 	require.Eventually(t, func() bool {
 		_, err := os.Stat(second)
 		return err == nil
-	}, 15*time.Second, 20*time.Millisecond, "the process was not run again")
+	}, eventTimeout, 20*time.Millisecond, "the process was not run again")
 	require.Eventually(t, func() bool {
 		after, _ := s.pm.ProcessByID(k.String())
 		return after != before
-	}, 2*time.Second, 20*time.Millisecond, "the restart must be a fresh managed process")
+	}, eventTimeout, 20*time.Millisecond, "the restart must be a fresh managed process")
 	pid, err := before.UnixPid()
 	require.NoError(t, err)
 	assert.Equal(t, beforePID, pid, "the first run's process keeps its command")
@@ -680,7 +685,7 @@ func readPID(t *testing.T, path string) int {
 		}
 		pid, err = strconv.Atoi(strings.TrimSpace(string(b)))
 		return err == nil
-	}, 15*time.Second, 10*time.Millisecond, "no pid in %s", path)
+	}, eventTimeout, 10*time.Millisecond, "no pid in %s", path)
 	return pid
 }
 
@@ -690,23 +695,38 @@ func killOnCleanup(t *testing.T, pid int) {
 	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
 }
 
+// untilExists is a shell loop that waits until path exists. A first run
+// that must exit waits on a file the test creates once Spawn returns:
+// one reaped before Spawn looks it up fails Spawn instead, and how long
+// the test is held up between the two is up to the scheduler.
+func untilExists(path string) string {
+	return "while [ ! -e " + path + " ]; do sleep 0.01; done"
+}
+
+// create creates the empty file path.
+func create(t *testing.T, path string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+}
+
 // After the supervisor runs a crashed shim again, Stop reaches the
 // shim's new child: the shim ignores SIGTERM and its child runs in a
 // session of its own, so only a signal to the child's own PID ends it.
 func TestStop_AfterARestart_StopsTheShimsCurrentChild(t *testing.T) {
 	shim := buildShim(t)
 	tmp := t.TempDir()
-	first, second := filepath.Join(tmp, "first.pid"), filepath.Join(tmp, "second.pid")
+	first, second, crash := filepath.Join(tmp, "first.pid"), filepath.Join(tmp, "second.pid"), filepath.Join(tmp, "crash")
 	script := filepath.Join(tmp, "child")
 	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\n"+
 		"if [ -e "+first+" ]; then echo $$ > "+second+"; exec sleep 30; fi\n"+
-		"echo $$ > "+first+"; sleep 0.3; exit 1\n"), 0o755))
+		"echo $$ > "+first+"; "+untilExists(crash)+"; exit 1\n"), 0o755))
 	s := New()
 	defer func() { _ = s.pm.Stop() }()
 
 	k := Key{ProjectID: "p", Role: RoleProxy}
 	require.NoError(t, s.SpawnBehindShim(context.Background(), k, exec.Command(shim, script), nil, shimStore(t)))
 	killOnCleanup(t, readPID(t, first))
+	create(t, crash)
 	child := readPID(t, second)
 	killOnCleanup(t, child)
 
@@ -729,8 +749,7 @@ func TestSpawn_RefusesAPresentKey(t *testing.T) {
 		s := New()
 		defer func() { _ = s.pm.Stop() }()
 		k := Key{ProjectID: "p", Role: RoleVM}
-		require.NoError(t, s.Spawn(context.Background(), k, exec.Command("sh", "-c", "exit 1"), nil, discardOut()))
-		require.Eventually(t, func() bool { return !s.Status(k).Running }, 900*time.Millisecond, 10*time.Millisecond)
+		crashingOnce(t, s, k, t.TempDir())
 		assert.ErrorIs(t, s.Spawn(context.Background(), k, exec.Command("sleep", "30"), nil, discardOut()), ErrPresent)
 	})
 	t.Run("adopted", func(t *testing.T) {
@@ -745,19 +764,28 @@ func TestSpawn_RefusesAPresentKey(t *testing.T) {
 	})
 }
 
+// crashing is a spawn crashingOnce started, its first run exited and
+// its restart backoff held.
+type crashing struct {
+	counter string
+	out     *recordingOut
+	backoff *HeldRestartBackoffs
+}
+
 // crashingOnce spawns, for k, a process that records each start in a
-// counter file and exits 1 after 0.3s, and waits until its first run
-// has exited and the backoff (1s) is sleeping. It returns the counter.
-func crashingOnce(t *testing.T, s *Supervisor, k Key, tmp string) string {
+// counter file and exits 1, and waits until its first run has exited
+// and its restart backoff is held.
+func crashingOnce(t *testing.T, s *Supervisor, k Key, tmp string) crashing {
 	t.Helper()
-	counter := filepath.Join(tmp, "starts")
-	cmd := exec.Command("sh", "-c", "echo start >> "+counter+"; sleep 0.3; exit 1")
-	require.NoError(t, s.Spawn(context.Background(), k, cmd, nil, discardOut()))
-	require.Eventually(t, func() bool {
-		b, _ := os.ReadFile(counter)
-		return strings.Count(string(b), "start") == 1 && !s.Status(k).Running
-	}, 900*time.Millisecond, 10*time.Millisecond, "the first run did not exit")
-	return counter
+	backoff := HoldRestartBackoffsForTest(t)
+	counter, crash := filepath.Join(tmp, "starts"), filepath.Join(tmp, "crash")
+	out := &recordingOut{}
+	cmd := exec.Command("sh", "-c", "echo start >> "+counter+"; "+untilExists(crash)+"; exit 1")
+	require.NoError(t, s.Spawn(context.Background(), k, cmd, nil, out))
+	create(t, crash)
+	backoff.WaitEntered(t)
+	require.Equal(t, 1, starts(t, counter))
+	return crashing{counter: counter, out: out, backoff: backoff}
 }
 
 func starts(t *testing.T, counter string) int {
@@ -774,11 +802,14 @@ func TestDisableRestart_DuringABackoff_NoSecondRun(t *testing.T) {
 	s := New()
 	defer func() { _ = s.pm.Stop() }()
 	k := Key{ProjectID: "p", Role: RoleVM}
-	counter := crashingOnce(t, s, k, tmp)
+	c := crashingOnce(t, s, k, tmp)
 
 	s.DisableRestart(k)
-	time.Sleep(2 * time.Second)
-	assert.Equal(t, 1, starts(t, counter), "a run disabled during its backoff ran again")
+	c.backoff.Release()
+	// The output is closed once the spawn's watcher has decided against
+	// running it again.
+	closedOnce(t, c.out)
+	assert.Equal(t, 1, starts(t, c.counter), "a run disabled during its backoff ran again")
 	assert.False(t, s.Status(k).Running)
 }
 
@@ -788,11 +819,12 @@ func TestStop_DuringABackoff_NoSecondRun(t *testing.T) {
 	s := New()
 	defer func() { _ = s.pm.Stop() }()
 	k := Key{ProjectID: "p", Role: RoleVM}
-	counter := crashingOnce(t, s, k, tmp)
+	c := crashingOnce(t, s, k, tmp)
 
 	require.NoError(t, s.Stop(context.Background(), k))
-	time.Sleep(2 * time.Second)
-	assert.Equal(t, 1, starts(t, counter), "a run stopped during its backoff ran again")
+	c.backoff.Release()
+	closedOnce(t, c.out)
+	assert.Equal(t, 1, starts(t, c.counter), "a run stopped during its backoff ran again")
 	assert.False(t, s.Status(k).Present)
 }
 
@@ -805,10 +837,11 @@ func TestSpawn_DuringABackoff(t *testing.T) {
 		s := New()
 		defer func() { _ = s.pm.Stop() }()
 		k := Key{ProjectID: "p", Role: RoleVM}
-		counter := crashingOnce(t, s, k, tmp)
+		c := crashingOnce(t, s, k, tmp)
 
 		assert.ErrorIs(t, s.Spawn(context.Background(), k, exec.Command("sleep", "30"), nil, discardOut()), ErrPresent)
-		require.Eventually(t, func() bool { return starts(t, counter) == 2 }, 2*time.Second, 10*time.Millisecond,
+		c.backoff.Release()
+		require.Eventually(t, func() bool { return starts(t, c.counter) >= 2 }, eventTimeout, 10*time.Millisecond,
 			"the supervisor's restart did not run")
 	})
 	t.Run("after a Stop", func(t *testing.T) {
@@ -816,12 +849,13 @@ func TestSpawn_DuringABackoff(t *testing.T) {
 		s := New()
 		defer func() { _ = s.pm.Stop() }()
 		k := Key{ProjectID: "p", Role: RoleVM}
-		counter := crashingOnce(t, s, k, tmp)
+		c := crashingOnce(t, s, k, tmp)
 
 		require.NoError(t, s.Stop(context.Background(), k))
 		require.NoError(t, s.Spawn(context.Background(), k, exec.Command("sleep", "30"), nil, discardOut()))
-		time.Sleep(2 * time.Second)
-		assert.Equal(t, 1, starts(t, counter), "the replaced spawn ran again")
+		c.backoff.Release()
+		closedOnce(t, c.out)
+		assert.Equal(t, 1, starts(t, c.counter), "the replaced spawn ran again")
 		st := s.Status(k)
 		require.True(t, st.Running)
 		b, err := exec.Command("ps", "-o", "command=", "-p", strconv.Itoa(st.PID)).Output()
@@ -840,10 +874,9 @@ func TestRestart_IsLogged(t *testing.T) {
 	s := New()
 	defer func() { _ = s.pm.Stop() }()
 	k := Key{ProjectID: "p", Role: RoleVM}
-	counter := crashingOnce(t, s, k, tmp)
-	require.Eventually(t, func() bool { return starts(t, counter) == 2 }, 2*time.Second, 10*time.Millisecond)
-
-	require.Eventually(t, func() bool { return strings.Contains(buf.String(), "running again as pid") }, time.Second, 10*time.Millisecond)
+	c := crashingOnce(t, s, k, tmp)
+	c.backoff.Release()
+	require.Eventually(t, func() bool { return strings.Contains(buf.String(), "running again as pid") }, eventTimeout, 10*time.Millisecond)
 	assert.Contains(t, buf.String(), "supervisor: p/vm: exited unexpectedly (code 1); running again in 1s")
 }
 
@@ -854,21 +887,21 @@ func TestRestart_FailureIsLoggedAsAnError(t *testing.T) {
 	daemonlog.SetOutput(&buf)
 
 	tmp := t.TempDir()
-	script := filepath.Join(tmp, "crash")
-	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\nexit 1\n"), 0o755))
+	script, crash := filepath.Join(tmp, "crash"), filepath.Join(tmp, "go")
+	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\n"+untilExists(crash)+"\nexit 1\n"), 0o755))
 	s := New()
 	defer func() { _ = s.pm.Stop() }()
 	k := Key{ProjectID: "p", Role: RoleVM}
 	require.NoError(t, s.Spawn(context.Background(), k, exec.Command(script), nil, discardOut()))
 	require.NoError(t, os.Remove(script))
+	create(t, crash)
 	require.Eventually(t, func() bool {
 		return strings.Contains(buf.String(), "supervisor: p/vm: run again after an unexpected exit")
-	}, 3*time.Second, 20*time.Millisecond)
+	}, eventTimeout, 20*time.Millisecond)
 }
 
 // A restart's records carry the key's project, never the project of
-// the context the spawn was asked with; the mutagen daemon's key has
-// none, so its records carry no project.
+// the context the spawn was asked with.
 func TestRestart_RecordsCarryTheKeysProject(t *testing.T) {
 	keepLogDefaults(t)
 	var buf syncBuffer
@@ -877,12 +910,14 @@ func TestRestart_RecordsCarryTheKeysProject(t *testing.T) {
 	s := New()
 	defer func() { _ = s.pm.Stop() }()
 	spawnCtx := daemonlog.WithProject(context.Background(), "the-request")
-	for _, k := range []Key{{ProjectID: "p", Role: RoleVM}, {Role: RoleMutagen}} {
-		counter := filepath.Join(t.TempDir(), "starts")
-		cmd := exec.Command("sh", "-c", "echo start >> "+counter+"; sleep 0.3; exit 1")
-		require.NoError(t, s.Spawn(spawnCtx, k, cmd, nil, discardOut()))
-		t.Cleanup(func() { _ = s.Stop(context.Background(), k) })
-	}
+	k := Key{ProjectID: "p", Role: RoleVM}
+	tmp := t.TempDir()
+	ran, crash := filepath.Join(tmp, "ran"), filepath.Join(tmp, "crash")
+	// Exits the first time, once the test says so, then stays up.
+	cmd := exec.Command("sh", "-c", "if [ -e "+ran+" ]; then exec sleep 30; fi; touch "+ran+"; "+untilExists(crash)+"; exit 1")
+	require.NoError(t, s.Spawn(spawnCtx, k, cmd, nil, discardOut()))
+	t.Cleanup(func() { _ = s.Stop(context.Background(), k) })
+	create(t, crash)
 
 	projects := func(fragment string) []string {
 		var got []string
@@ -895,12 +930,10 @@ func TestRestart_RecordsCarryTheKeysProject(t *testing.T) {
 		return got
 	}
 	require.Eventually(t, func() bool {
-		return len(projects("running again as pid")) == 2
-	}, 5*time.Second, 20*time.Millisecond, "both keys were not run again:\n%s", buf.String())
+		return len(projects("running again as pid")) == 1
+	}, eventTimeout, 20*time.Millisecond, "the key was not run again:\n%s", buf.String())
 	assert.Equal(t, []string{"p"}, projects("supervisor: p/vm: exited unexpectedly"))
 	assert.Equal(t, []string{"p"}, projects("supervisor: p/vm: running again as pid"))
-	assert.Equal(t, []string{""}, projects("supervisor: /mutagen: exited unexpectedly"))
-	assert.Equal(t, []string{""}, projects("supervisor: /mutagen: running again as pid"))
 }
 
 // The real shim, spawned behind SpawnBehindShim, writes its child's
@@ -919,7 +952,7 @@ func TestSpawnBehindShim_TheChildsOutputReachesTheStore(t *testing.T) {
 		var err error
 		records, _, err = logstore.Since(store.Dir, time.Time{}, nil)
 		return err == nil && len(records) > 0
-	}, 15*time.Second, 20*time.Millisecond, "nothing reached the store")
+	}, eventTimeout, 20*time.Millisecond, "nothing reached the store")
 	require.Len(t, records, 1)
 	assert.Equal(t, "hello", records[0].Msg)
 	assert.Equal(t, "iron-proxy", records[0].Source)
@@ -954,7 +987,7 @@ func TestSpawnBehindShim_TheShimsFailuresReachTheDaemonLog(t *testing.T) {
 			}
 		}
 		return false
-	}, 15*time.Second, 20*time.Millisecond, "no store failure in the daemon log:\n%s", buf.String())
+	}, eventTimeout, 20*time.Millisecond, "no store failure in the daemon log:\n%s", buf.String())
 	assert.Equal(t, "ERROR", found.Level)
 	assert.Equal(t, "iron-proxy", found.Source)
 	assert.Equal(t, "p", found.Project)
@@ -969,8 +1002,7 @@ func TestSpawnBehindShim_ShimCommandLine(t *testing.T) {
 		store ShimStore
 		want  string
 	}{
-		"with project":    {ShimStore{Dir: "/s/web-proxy", Source: "iron-proxy", Project: "web"}, "--log-store /s/web-proxy --source iron-proxy --project web -- child -config c"},
-		"without project": {ShimStore{Dir: "/s/mutagen", Source: "mutagen"}, "--log-store /s/mutagen --source mutagen -- child -config c"},
+		"with project": {ShimStore{Dir: "/s/web-proxy", Source: "iron-proxy", Project: "web"}, "--log-store /s/web-proxy --source iron-proxy --project web -- child -config c"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			argsFile := filepath.Join(t.TempDir(), "args")
@@ -984,7 +1016,7 @@ func TestSpawnBehindShim_ShimCommandLine(t *testing.T) {
 			require.Eventually(t, func() bool {
 				b, err := os.ReadFile(argsFile)
 				return err == nil && strings.HasSuffix(string(b), "\n")
-			}, 5*time.Second, 10*time.Millisecond)
+			}, eventTimeout, 10*time.Millisecond)
 			b, err := os.ReadFile(argsFile)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want+"\n", string(b))
@@ -992,11 +1024,13 @@ func TestSpawnBehindShim_ShimCommandLine(t *testing.T) {
 	}
 }
 
-// A store with no Dir or no Source is refused before anything runs.
+// A store with no Dir, Source or Project is refused before anything
+// runs.
 func TestSpawnBehindShim_RefusesAnIncompleteStore(t *testing.T) {
 	for name, store := range map[string]ShimStore{
-		"no dir":    {Source: "iron-proxy", Project: "p"},
-		"no source": {Dir: t.TempDir(), Project: "p"},
+		"no dir":     {Source: "iron-proxy", Project: "p"},
+		"no source":  {Dir: t.TempDir(), Project: "p"},
+		"no project": {Dir: t.TempDir(), Source: "iron-proxy"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ran := filepath.Join(t.TempDir(), "ran")
@@ -1004,12 +1038,26 @@ func TestSpawnBehindShim_RefusesAnIncompleteStore(t *testing.T) {
 			defer func() { _ = s.pm.Stop() }()
 			k := Key{ProjectID: "p", Role: RoleProxy}
 			err := s.SpawnBehindShim(context.Background(), k, fakeShim(t, "/bin/sh", "touch "+ran+"; sleep 30 & wait"), nil, store)
-			assert.ErrorContains(t, err, "needs a Dir and a Source")
+			assert.ErrorContains(t, err, "needs a Dir, a Source and a Project")
 			assert.False(t, s.Status(k).Present)
 			_, serr := os.Stat(ran)
 			assert.ErrorIs(t, serr, os.ErrNotExist, "the shim ran")
 		})
 	}
+}
+
+// pexecStopTimeout is the StopTimeout spawn gives pexec: how long
+// pexec's Stop waits after its SIGTERM before it kills.
+const pexecStopTimeout = 10 * time.Second
+
+func TestSpawn_GivesPexecTheStopTimeoutTheTestsAssume(t *testing.T) {
+	s := New()
+	defer func() { _ = s.pm.Stop() }()
+	k := Key{ProjectID: "p", Role: RoleVM}
+	require.NoError(t, s.Spawn(context.Background(), k, exec.Command("sleep", "30"), nil, discardOut()))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	assert.Equal(t, pexecStopTimeout, s.managed[k].cfg.StopTimeout)
 }
 
 // A run behind a shim whose shim never starts a child fails to start,
@@ -1024,7 +1072,8 @@ func TestSpawnBehindShim_NoChild_Fails(t *testing.T) {
 	start := time.Now()
 	err := s.SpawnBehindShim(context.Background(), k, fakeShim(t, "/bin/sh", `trap "" TERM; echo $$ > `+pidFile+"; exec sleep 30"), nil, shimStore(t))
 	assert.ErrorContains(t, err, "started no child")
-	assert.Less(t, time.Since(start), shimChildTimeout+time.Second, "the shim was waited out, not killed")
+	// A shim waited out would add pexec's full stop timeout.
+	assert.Less(t, time.Since(start), shimChildTimeout+pexecStopTimeout, "the shim was waited out, not killed")
 	assert.False(t, s.Status(k).Present)
 	assert.ErrorIs(t, syscall.Kill(readPID(t, pidFile), 0), syscall.ESRCH, "the shim outlived the failed spawn")
 }
@@ -1051,14 +1100,15 @@ func (b *syncBuffer) String() string {
 // After a restart, Status reports the new run as running, with its PID.
 func TestStatus_ReportsTheRestartedRun(t *testing.T) {
 	tmp := t.TempDir()
-	first, second := filepath.Join(tmp, "first"), filepath.Join(tmp, "second")
+	first, second, crash := filepath.Join(tmp, "first"), filepath.Join(tmp, "second"), filepath.Join(tmp, "crash")
 	s := New()
 	defer func() { _ = s.pm.Stop() }()
 
-	// Exits the first time, then stays up.
+	// Exits the first time, once the test says so, then stays up.
 	k := Key{ProjectID: "p", Role: RoleVM}
-	cmd := exec.Command("sh", "-c", "if [ -e "+first+" ]; then echo $$ > "+second+"; exec sleep 30; fi; touch "+first+"; exit 1")
+	cmd := exec.Command("sh", "-c", "if [ -e "+first+" ]; then echo $$ > "+second+"; exec sleep 30; fi; touch "+first+"; "+untilExists(crash)+"; exit 1")
 	require.NoError(t, s.Spawn(context.Background(), k, cmd, nil, discardOut()))
+	create(t, crash)
 	restarted := readPID(t, second)
 
 	st := s.Status(k)
@@ -1105,9 +1155,9 @@ func TestRunBehindShim_EndedRunKeepsNoChildPID(t *testing.T) {
 	b, err := os.ReadFile(built)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(shim, b, 0o755))
-	childPID := filepath.Join(tmp, "child.pid")
+	childPID, crash := filepath.Join(tmp, "child.pid"), filepath.Join(tmp, "crash")
 	script := filepath.Join(tmp, "child")
-	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\necho $$ > "+childPID+"; sleep 0.3; exit 1\n"), 0o755))
+	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\necho $$ > "+childPID+"; "+untilExists(crash)+"; exit 1\n"), 0o755))
 	s := New()
 	defer func() { _ = s.pm.Stop() }()
 
@@ -1116,7 +1166,8 @@ func TestRunBehindShim_EndedRunKeepsNoChildPID(t *testing.T) {
 	readPID(t, childPID)
 	// The restart fails: the shim binary is gone.
 	require.NoError(t, os.Remove(shim))
-	require.Eventually(t, func() bool { return !s.RestartsOnExit(k) }, 5*time.Second, 20*time.Millisecond)
+	create(t, crash)
+	require.Eventually(t, func() bool { return !s.RestartsOnExit(k) }, eventTimeout, 20*time.Millisecond)
 
 	s.mu.Lock()
 	child := s.managed[k].child
@@ -1135,22 +1186,23 @@ func TestSpawnBehindShim_FailureStopsTheShimsChildren(t *testing.T) {
 	real, err := exec.LookPath("pgrep")
 	require.NoError(t, err)
 	bin := t.TempDir()
-	calls := filepath.Join(tmp, "pgrep-calls")
+	calls, failed := filepath.Join(tmp, "pgrep-calls"), filepath.Join(tmp, "pgrep-failed")
 	require.NoError(t, os.WriteFile(filepath.Join(bin, "pgrep"), []byte("#!/bin/sh\n"+
-		"if [ ! -e "+calls+" ]; then touch "+calls+"; while [ ! -s "+c2+" ]; do sleep 0.01; done; exit 2; fi\n"+
+		"if [ ! -e "+calls+" ]; then touch "+calls+"; while [ ! -s "+c2+" ]; do sleep 0.01; done; touch "+failed+"; exit 2; fi\n"+
 		"exec "+real+" \"$@\"\n"), 0o755))
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 
 	s := New()
 	defer func() { _ = s.pm.Stop() }()
 	k := Key{ProjectID: "p", Role: RoleProxy}
-	start := time.Now()
 	err = s.SpawnBehindShim(context.Background(), k, fakeShim(t, "/bin/sh",
 		"sleep 30 & echo $! > "+c1+"; sleep 30 & echo $! > "+c2+"; wait"), nil, shimStore(t))
 	require.Error(t, err)
 	// A child that waits as a zombie under a frozen shim costs stopProcess its
-	// full grace, under the supervisor's lock.
-	assert.Less(t, time.Since(start), adoptedStopGrace, "a child was waited out as a zombie")
+	// full grace, under the supervisor's lock, after the failed lookup.
+	failedAt, err := os.Stat(failed)
+	require.NoError(t, err)
+	assert.Less(t, time.Since(failedAt.ModTime()), adoptedStopGrace, "a child was waited out as a zombie")
 	for _, f := range []string{c1, c2} {
 		pid := readPID(t, f)
 		killOnCleanup(t, pid)
@@ -1181,7 +1233,7 @@ func TestRunBehindShim_ShimKilledFromOutside_StopsItsChild(t *testing.T) {
 	killOnCleanup(t, child)
 
 	require.NoError(t, syscall.Kill(shimPID, syscall.SIGKILL))
-	require.Eventually(t, func() bool { return syscall.Kill(child, 0) != nil }, 15*time.Second, 20*time.Millisecond,
+	require.Eventually(t, func() bool { return syscall.Kill(child, 0) != nil }, eventTimeout, 20*time.Millisecond,
 		"the killed shim's child is still running")
 	assert.Contains(t, buf.String(), "is still running; stopping it")
 	s.mu.Lock()
@@ -1258,7 +1310,7 @@ func TestStop_WaitsForAKilledShimsOrphanedChild(t *testing.T) {
 
 	require.NoError(t, syscall.Kill(shimPID, syscall.SIGKILL))
 	require.Eventually(t, func() bool { return strings.Contains(buf.String(), "is still running; stopping it") },
-		5*time.Second, 10*time.Millisecond, "the killed shim's child was not stopped")
+		eventTimeout, 10*time.Millisecond, "the killed shim's child was not stopped")
 	require.NoError(t, s.Stop(context.Background(), k))
 	assert.ErrorIs(t, syscall.Kill(child, 0), syscall.ESRCH, "Stop returned while the killed shim's child still ran")
 }
@@ -1394,7 +1446,7 @@ func TestAdopted_ExitIsReportedAsItHappens(t *testing.T) {
 	select {
 	case got := <-exits:
 		assert.Equal(t, k, got)
-	case <-time.After(5 * time.Second):
+	case <-time.After(eventTimeout):
 		t.Fatal("the adopted process's exit was not reported")
 	}
 	s.mu.Lock()
@@ -1414,7 +1466,7 @@ func TestAdopted_ExitBeforeTheHandlerIsReportedToIt(t *testing.T) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		return len(s.exitedBeforeHandler) == 1
-	}, 5*time.Second, 10*time.Millisecond)
+	}, eventTimeout, 10*time.Millisecond)
 
 	var got []Key
 	s.OnAdoptedExit(func(k Key) { got = append(got, k) })
@@ -1444,7 +1496,7 @@ func TestAdopted_StopIsNotReportedAsAnExit(t *testing.T) {
 	select {
 	case got := <-exits:
 		assert.Equal(t, other, got)
-	case <-time.After(5 * time.Second):
+	case <-time.After(eventTimeout):
 		t.Fatal("an unexpected exit was not reported")
 	}
 }
@@ -1465,7 +1517,7 @@ func TestAdopted_UnwatchedDeadEntryGivesWayToASpawn(t *testing.T) {
 		defer s.mu.Unlock()
 		_, ok := s.adoptedUnwatched[k]
 		return ok
-	}, 5*time.Second, 5*time.Millisecond)
+	}, eventTimeout, 5*time.Millisecond)
 	kill()
 	assert.False(t, s.Status(k).Present) // forgets the dead entry
 
@@ -1504,7 +1556,7 @@ func TestWaitExit_ReturnsAtOnceForAProcessThatNoLongerHoldsItsPID(t *testing.T) 
 		select {
 		case err := <-returned:
 			assert.NoError(t, err, name)
-		case <-time.After(2 * time.Second):
+		case <-time.After(eventTimeout):
 			t.Fatalf("%s: waitExit waited on the PID's current holder", name)
 		}
 	}
@@ -1572,13 +1624,13 @@ func TestStop_AChildThatSurvivesSIGKILLStillStopsTheShim(t *testing.T) {
 	pid := readPID(t, shimPID)
 	killOnCleanup(t, pid)
 	require.Eventually(t, func() bool { _, err := os.Stat(ready); return err == nil },
-		5*time.Second, 10*time.Millisecond, "the child never ignored SIGTERM")
+		eventTimeout, 10*time.Millisecond, "the child never ignored SIGTERM")
 
 	err := s.Stop(context.Background(), k)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "after SIGKILL")
 	require.Eventually(t, func() bool { return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) },
-		5*time.Second, 10*time.Millisecond, "the shim outlived Stop with no record of it")
+		eventTimeout, 10*time.Millisecond, "the shim outlived Stop with no record of it")
 	assert.True(t, s.Status(k).Present, "the key was freed while its child might still run")
 	assert.ErrorIs(t, s.Spawn(context.Background(), k, exec.Command("sleep", "30"), nil, discardOut()), ErrPresent)
 
@@ -1627,7 +1679,7 @@ func stubAdoptedExitWatch(t *testing.T, logged *syncBuffer) (started func()) {
 	t.Cleanup(func() {
 		close(done)
 		require.Eventually(t, func() bool { return strings.Contains(logged.String(), "the test is over") },
-			5*time.Second, 10*time.Millisecond, "the adopted-exit watch did not end")
+			eventTimeout, 10*time.Millisecond, "the adopted-exit watch did not end")
 	})
 	return func() { <-watching }
 }
@@ -1685,7 +1737,7 @@ func spawnZombieChildShim(t *testing.T, s *Supervisor, k Key, tmp string, proc *
 	pid := readPID(t, shimPID)
 	killOnCleanup(t, pid)
 	require.Eventually(t, func() bool { _, err := os.Stat(ready); return err == nil },
-		5*time.Second, 10*time.Millisecond, "the child never ignored SIGTERM")
+		eventTimeout, 10*time.Millisecond, "the child never ignored SIGTERM")
 	proc.release = make(chan struct{})
 	t.Cleanup(func() { close(proc.release) })
 	s.mu.Lock()
@@ -1703,7 +1755,7 @@ func secondStopReturns(t *testing.T, s *Supervisor, k Key) {
 	select {
 	case err := <-done:
 		require.NoError(t, err)
-	case <-time.After(10 * time.Second):
+	case <-time.After(eventTimeout):
 		t.Fatal("the second Stop asked pexec to stop the run again and hung")
 	}
 	assert.False(t, s.Status(k).Present)
@@ -1780,15 +1832,17 @@ func TestSpawn_ARunReapedBeforeItsLookupExitedAtOnce(t *testing.T) {
 	defer func() { _ = s.pm.Stop() }()
 	k := Key{ProjectID: "p", Role: RoleVM}
 	var crashes atomic.Int32
+	out := &recordingOut{}
 
-	err := s.Spawn(context.Background(), k, exec.Command("sh", "-c", "exit 1"), func() bool { crashes.Add(1); return true }, discardOut())
+	err := s.Spawn(context.Background(), k, exec.Command("sh", "-c", "exit 1"), func() bool { crashes.Add(1); return true }, out)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "exited at once")
 	assert.ErrorIs(t, err, ErrExitedAtOnce)
 	assert.Contains(t, err.Error(), "devm logs --project p")
 	assert.False(t, s.Status(k).Present)
 	assert.Empty(t, s.pm.ProcessIDs())
-	time.Sleep(1500 * time.Millisecond) // past the first restart backoff
+	// The output is closed once the run's exit handler has returned.
+	closedOnce(t, out)
 	assert.Zero(t, crashes.Load(), "a crash was reported for a run Spawn says never spawned")
 }
 
@@ -1800,13 +1854,14 @@ func TestRestart_ARunReapedBeforeItsLookupIsRunAgain(t *testing.T) {
 	s := New()
 	defer func() { _ = s.pm.Stop() }()
 	k := Key{ProjectID: "p", Role: RoleVM}
-	counter := filepath.Join(tmp, "starts")
+	counter, crash := filepath.Join(tmp, "starts"), filepath.Join(tmp, "crash")
 	require.NoError(t, s.Spawn(context.Background(), k,
-		exec.Command("sh", "-c", "echo start >> "+counter+"; sleep 0.3; exit 1"), nil, discardOut()))
+		exec.Command("sh", "-c", "echo start >> "+counter+"; "+untilExists(crash)+"; exit 1"), nil, discardOut()))
+	create(t, crash)
 	require.Eventually(t, func() bool {
 		b, _ := os.ReadFile(counter)
 		return strings.Count(string(b), "start") >= 3
-	}, 15*time.Second, 50*time.Millisecond, "the supervisor gave up after a run reaped before its lookup")
+	}, eventTimeout, 50*time.Millisecond, "the supervisor gave up after a run reaped before its lookup")
 	require.NoError(t, s.Stop(context.Background(), k))
 }
 
@@ -1827,7 +1882,7 @@ func TestSpawn_ALookupFailureEndsTheRun(t *testing.T) {
 	assert.Contains(t, err.Error(), "sysctl refused")
 	assert.EqualValues(t, 1, calls.Load())
 	require.Eventually(t, func() bool { return !running() },
-		15*time.Second, 50*time.Millisecond, "the run outlived its failed lookup")
+		eventTimeout, 50*time.Millisecond, "the run outlived its failed lookup")
 	assert.Empty(t, s.pm.ProcessIDs())
 	assert.False(t, s.Status(k).Present)
 }
@@ -1853,7 +1908,7 @@ func TestSpawn_APanicInTheFirstRunStillSettlesItsExitHandler(t *testing.T) {
 	go func() { proc.Wait(); close(ended) }()
 	select {
 	case <-ended:
-	case <-time.After(5 * time.Second):
+	case <-time.After(eventTimeout):
 		t.Fatal("the run's exit handler is still waiting for a Spawn that panicked")
 	}
 }

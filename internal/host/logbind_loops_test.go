@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -88,43 +87,4 @@ func TestAdoptionPasses_EachRecordCarriesItsProject(t *testing.T) {
 	for _, p := range []string{"ia", "ib"} {
 		assert.Equal(t, []string{p}, projectsOf(t, recs, "iron-proxy for "+p+" "), p)
 	}
-}
-
-// The mutagen monitor's session transitions over two projects each
-// carry their own project.
-func TestMutagenMonitor_EachTransitionCarriesItsProject(t *testing.T) {
-	cache := NewStateCache()
-	for _, p := range []string{"ma", "mb"} {
-		cache.AddProject(p)
-		cache.SetMacCwd(p, "/"+p)
-	}
-	records := captureRecords(t)
-
-	body := strings.Join([]string{
-		"ma|repo|devm-ma|HaltedOnRootDeletion|0",
-		"mb|repo|devm-mb|HaltedOnRootDeletion|0",
-		mutagenMonitorTickMarker,
-	}, "\n") + "\n"
-	require.True(t, subscribeMutagenMonitorFromReader(context.Background(), strings.NewReader(body), cache))
-
-	recs := records()
-	for _, p := range []string{"ma", "mb"} {
-		assert.Equal(t, []string{p}, projectsOf(t, recs, "mutagen: project="+p+" "), p)
-	}
-}
-
-// The monitor warns of an unknown session status once daemon-wide, so
-// the warning carries no project, though the session's transition does.
-func TestMutagenMonitor_UnknownStatusWarningCarriesNoProject(t *testing.T) {
-	cache := NewStateCache()
-	cache.AddProject("mu")
-	cache.SetMacCwd("mu", "/mu")
-	records := captureRecords(t)
-
-	body := "mu|repo|devm-mu|LogBindTestUnknownStatus|0\n" + mutagenMonitorTickMarker + "\n"
-	require.True(t, subscribeMutagenMonitorFromReader(context.Background(), strings.NewReader(body), cache))
-
-	recs := records()
-	assert.Equal(t, []string{""}, projectsOf(t, recs, `unrecognized session status "LogBindTestUnknownStatus"`))
-	assert.Equal(t, []string{"mu"}, projectsOf(t, recs, "mutagen: project=mu "))
 }

@@ -2,14 +2,13 @@ package schema
 
 import (
 	"fmt"
-	"path/filepath"
 
 	"github.com/mdubb86/devm/internal/scriptfile"
 	"gopkg.in/yaml.v3"
 )
 
-// RepoConfig declares a git repo to hydrate a volume from at cold-start.
-// Used at top level (Config.Repos, keyed by repo name).
+// RepoConfig declares a git repo devm clones onto its own volume image
+// at cold-start. Used at top level (Config.Repos, keyed by repo name).
 type RepoConfig struct {
 	// URL is the git clone URL. Nil at top level means "derive from
 	// `git remote get-url origin` in Mac cwd." Nil for a secondary is
@@ -18,62 +17,72 @@ type RepoConfig struct {
 
 	// Secret names an entry in the devm secret store. Iron-proxy
 	// substitutes __DEVM_SECRET_<name>__ in the Authorization header
-	// at clone time. Required at top level. Optional per-volume
-	// (inherits from top-level).
+	// at clone time.
 	Secret string `yaml:"secret,omitempty"`
 
-	// Label names the mutagen sync session for this repo.
+	// Label names the repo's guest directory, /home/devm/<label>.
 	Label *string `yaml:"label,omitempty"`
-
-	// Volume, when true, backs this repo with a devm-managed volume
-	// instead of a plain bind mount.
-	Volume *bool `yaml:"volume,omitempty"`
 
 	// Primary marks this repo as the project's primary workspace.
 	Primary *bool `yaml:"primary,omitempty"`
 
-	// Ignore lists mutagen sync ignore patterns.
-	Ignore []string `yaml:"ignore,omitempty"`
+	// Size caps the repo's volume image, whole GiB written "<N>G".
+	// Nil means DefaultVolumeSizeGiB.
+	Size *string `yaml:"size,omitempty"`
 
 	// Commands lists the devm.sh/devm.me.sh function names runnable
 	// against this repo via `run <name>`.
 	Commands []string `yaml:"commands,omitempty"`
 }
 
-var repoKnownFields = []string{"url", "secret", "label", "volume", "primary", "ignore", "commands"}
+var repoKnownFields = []string{"url", "secret", "label", "primary", "size", "commands"}
 
-// Volume is a per-project persistent store.
+// Volume is a per-project persistent store on its own volume image.
 type Volume struct {
 	// Path is the absolute guest mount point. Required.
 	Path string
-	// Label names the mutagen sync session for this volume.
-	Label *string
-	// Ignore lists mutagen sync ignore patterns.
-	Ignore []string
+	// Size caps the volume image, whole GiB written "<N>G". Nil means
+	// DefaultVolumeSizeGiB.
+	Size *string
 }
 
-var volumeKnownFields = []string{"path", "label", "ignore"}
+var volumeKnownFields = []string{"path", "size"}
 
-// ResolveLabel returns the mutagen sync label for a volumes.<name>
-// entry: an explicit `label:` wins; else the leaf dir of Path, run
-// through SanitizeDerivedLabel so dotfile-rooted paths like
-// /home/devm/.claude produce a usable default ("claude", not
-// ".claude" — which mutagen rejects and which would also point the
-// Mac-side mirror at a hidden dir the operator can't see).
-//
-// Single source of truth for volume-label derivation: schema
-// validation, mutagen session setup, and live reconcile all call
-// this method, so the three can never derive different labels.
-func (v Volume) ResolveLabel() string {
-	if v.Label != nil {
-		return *v.Label
+// DefaultVolumeSizeGiB is the cap of a repo or volume image with no
+// `size:`.
+const DefaultVolumeSizeGiB = 10
+
+// ParseVolumeSize parses a repo or volume `size:` ("20G") into bytes.
+func ParseVolumeSize(s string) (int64, error) {
+	n, err := parseGibibytes(s)
+	if err != nil {
+		return 0, fmt.Errorf("size %q: %v, e.g. \"20G\"", s, err)
 	}
-	return SanitizeDerivedLabel(filepath.Base(v.Path))
+	return int64(n) << 30, nil
+}
+
+// CapBytes returns the volume image's cap in bytes.
+func (v Volume) CapBytes() int64 { return capBytes(v.Size) }
+
+// CapBytes returns the repo's volume image cap in bytes.
+func (r RepoConfig) CapBytes() int64 { return capBytes(r.Size) }
+
+// capBytes panics on an unparseable size: Config.Validate refuses one,
+// so reaching it here means an unvalidated config.
+func capBytes(size *string) int64 {
+	if size == nil {
+		return DefaultVolumeSizeGiB << 30
+	}
+	n, err := ParseVolumeSize(*size)
+	if err != nil {
+		panic(fmt.Sprintf("schema: unvalidated size: %v", err))
+	}
+	return n
 }
 
 // UnmarshalYAML decodes either the scalar shape (bare guest path) or the
-// mapping shape (`{path: ..., label: ..., ignore: ...}`). Rejects unknown
-// keys in the mapping shape.
+// mapping shape (`{path: ..., size: ...}`). Rejects unknown keys in the
+// mapping shape.
 func (v *Volume) UnmarshalYAML(node *yaml.Node) error {
 	if node.Kind == yaml.ScalarNode {
 		v.Path = node.Value
@@ -86,17 +95,15 @@ func (v *Volume) UnmarshalYAML(node *yaml.Node) error {
 		return err
 	}
 	type raw struct {
-		Path   string   `yaml:"path"`
-		Label  *string  `yaml:"label,omitempty"`
-		Ignore []string `yaml:"ignore,omitempty"`
+		Path string  `yaml:"path"`
+		Size *string `yaml:"size,omitempty"`
 	}
 	var r raw
 	if err := node.Decode(&r); err != nil {
 		return err
 	}
 	v.Path = r.Path
-	v.Label = r.Label
-	v.Ignore = r.Ignore
+	v.Size = r.Size
 	return nil
 }
 
@@ -112,9 +119,8 @@ func (r *RepoConfig) UnmarshalYAML(node *yaml.Node) error {
 		URL      *string  `yaml:"url,omitempty"`
 		Secret   string   `yaml:"secret,omitempty"`
 		Label    *string  `yaml:"label,omitempty"`
-		Volume   *bool    `yaml:"volume,omitempty"`
 		Primary  *bool    `yaml:"primary,omitempty"`
-		Ignore   []string `yaml:"ignore,omitempty"`
+		Size     *string  `yaml:"size,omitempty"`
 		Commands []string `yaml:"commands,omitempty"`
 	}
 	var raw2 raw
@@ -124,9 +130,8 @@ func (r *RepoConfig) UnmarshalYAML(node *yaml.Node) error {
 	r.URL = raw2.URL
 	r.Secret = raw2.Secret
 	r.Label = raw2.Label
-	r.Volume = raw2.Volume
 	r.Primary = raw2.Primary
-	r.Ignore = raw2.Ignore
+	r.Size = raw2.Size
 	r.Commands = raw2.Commands
 	return nil
 }

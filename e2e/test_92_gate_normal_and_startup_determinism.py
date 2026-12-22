@@ -5,9 +5,10 @@ warm-attach branch on an already-provisioned VM.
 Exercises the composed provisioning script's boot-integrity gate
 behavior on the ordinary (non-adopt, non-daemon-less) path -- contrast
 with test_90 (daemon-less boot floor) and test_91 (adopt-in-place).
-Mutagen setup runs in the same provisioning window as `startup:`, ahead
-of `enforce` -- the workspace is hydrated before either the boot-
-integrity gate or the assertions below ever look at it:
+The volumes stage mounts the repo's volume, and the start clones into
+it, in the same provisioning window as `startup:`, ahead of `enforce`
+-- the workspace is hydrated before either the boot-integrity gate or
+the assertions below ever look at it:
 
   1. `test_normal_cold_start_and_startup_determinism`:
      - A project with `startup:`, a service, and `network.allow:
@@ -116,9 +117,9 @@ def test_normal_cold_start_and_startup_determinism(devm, workspace, sandbox_name
     )
     assert r.returncode == 0, f"cold-start failed:\n{r.stderr.decode()}"
 
-    # ---- startup: saw a populated $WORKSPACE: mutagen setup ran ahead of
-    # ---- startup: in the composed script's provisioning window, so the
-    # ---- workspace is already hydrated by the time startup: runs. ----
+    # ---- startup: saw a populated $WORKSPACE: the repo's volume was
+    # ---- mounted and cloned into ahead of startup: in the composed
+    # ---- script's provisioning window. ----
     # ---- The provisioning output, startup()'s included, streams to the
     # ---- start's stderr. ----
     start_err = r.stderr.decode(errors="replace")

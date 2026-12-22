@@ -223,7 +223,7 @@ func TestStop_TeardownRendersSteps(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 0, code)
 	assert.Equal(t, "[devm] removing routes\n"+
-		"[devm] stopping the vm\n[devm] terminating sync sessions\n[devm] deleting the vm\n[devm] removing the baseline\n"+
+		"[devm] stopping the vm\n[devm] deleting the vm\n[devm] removing the baseline\n"+
 		"[devm] removing the last start\n[devm] releasing the folder\n[devm] removing ssh keys\n[devm] removing leftover files\n",
 		out.String())
 	assert.Equal(t, "removeRoutes", ops.Calls()[1])
@@ -277,8 +277,8 @@ func blockStep(ops *host.StopOpsForTest, label string) (entered, release chan st
 // the teardown ends INTERRUPTED, saying what ran and how to finish it.
 func TestStop_FirstCtrlCInterruptsAfterTheStep(t *testing.T) {
 	ops := startResolveDaemon(t)
-	entered, release := blockStep(ops, "terminating sync sessions")
-	out := newShownWriter("[devm] terminating sync sessions\n")
+	entered, release := blockStep(ops, "deleting the vm")
+	out := newShownWriter("[devm] deleting the vm\n")
 	sig := make(chan os.Signal, 2)
 	done := runStopAsync(out, &hostv1.StopProjectRequest{Project: "p", Destroy: true, SkipSnapshot: true}, sig)
 
@@ -294,21 +294,21 @@ func TestStop_FirstCtrlCInterruptsAfterTheStep(t *testing.T) {
 	o := waitOutcome(t, done)
 	require.NoError(t, o.err)
 	assert.Equal(t, 130, o.code)
-	assert.Equal(t, "[devm] stopping the vm\n[devm] terminating sync sessions\n"+
+	assert.Equal(t, "[devm] stopping the vm\n[devm] deleting the vm\n"+
 		"stopping the teardown of p after the step it is on (Ctrl-C again to stop waiting)\n"+
-		"the teardown of p stopped after: stopping the vm, terminating sync sessions\n"+
+		"the teardown of p stopped after: stopping the vm, deleting the vm\n"+
 		"run `devm teardown` again to finish\n", out.String())
-	assert.NotContains(t, ops.Calls(), "step:deleting the vm")
+	assert.NotContains(t, ops.Calls(), "step:removing the baseline")
 }
 
 // The second Ctrl-C stops waiting and says the host goes on; the
 // teardown still stops at the next step.
 func TestStop_FirstCtrlCCancels_SecondStopsWaiting(t *testing.T) {
 	ops := startResolveDaemon(t)
-	entered, release := blockStep(ops, "terminating sync sessions")
+	entered, release := blockStep(ops, "deleting the vm")
 	unlocked := make(chan struct{})
 	ops.OnUnlock = func() { close(unlocked) }
-	out := newShownWriter("[devm] terminating sync sessions\n")
+	out := newShownWriter("[devm] deleting the vm\n")
 	sig := make(chan os.Signal, 2)
 	done := runStopAsync(out, &hostv1.StopProjectRequest{Project: "p", Destroy: true, SkipSnapshot: true}, sig)
 
@@ -324,11 +324,11 @@ func TestStop_FirstCtrlCCancels_SecondStopsWaiting(t *testing.T) {
 	o := waitOutcome(t, done)
 	require.NoError(t, o.err)
 	assert.Equal(t, 130, o.code)
-	assert.Equal(t, "[devm] stopping the vm\n[devm] terminating sync sessions\n"+
+	assert.Equal(t, "[devm] stopping the vm\n[devm] deleting the vm\n"+
 		"stopping the teardown of p after the step it is on (Ctrl-C again to stop waiting)\n"+
 		"stopped waiting; the host is still finishing teardown of p; `devm status` shows its state\n", out.String())
 
 	close(release)
 	waitClosed(t, unlocked, "the host to end the teardown")
-	assert.NotContains(t, ops.Calls(), "step:deleting the vm", "the cancel reached the host")
+	assert.NotContains(t, ops.Calls(), "step:removing the baseline", "the cancel reached the host")
 }

@@ -58,10 +58,6 @@ func TestRespawnDeadIronProxy_AfterVMStop_DoesNotRespawn(t *testing.T) {
 				PolicyTarget: "unix:///tmp/p.sock",
 			}))
 
-			origStopPhase := mutagenStopPhaseFn
-			t.Cleanup(func() { mutagenStopPhaseFn = origStopPhase })
-			mutagenStopPhaseFn = func(context.Context, identity.Config, string, bool) error { return nil }
-
 			spawned := 0
 			origSpawn := spawnIronProxyFn
 			t.Cleanup(func() { spawnIronProxyFn = origSpawn })
@@ -168,9 +164,13 @@ func TestRespawnDeadIronProxy_LeavesARestartToTheSupervisor(t *testing.T) {
 
 	sup := supervisor.New()
 	key := supervisor.Key{ProjectID: projectID, Role: supervisor.RoleProxy}
-	require.NoError(t, sup.Spawn(context.Background(), key, exec.Command("sh", "-c", "exit 1"), nil, discardOut()))
+	backoff := supervisor.HoldRestartBackoffsForTest(t)
+	crash := filepath.Join(t.TempDir(), "crash")
+	require.NoError(t, sup.Spawn(context.Background(), key, exec.Command("sh", "-c", untilExists(crash)+"; exit 1"), nil, discardOut()))
 	t.Cleanup(func() { _ = sup.Stop(context.Background(), key) })
-	require.Eventually(t, func() bool { return !sup.Status(key).Running }, 900*time.Millisecond, 10*time.Millisecond)
+	create(t, crash)
+	backoff.WaitEntered(t)
+	require.False(t, sup.Status(key).Running)
 	require.True(t, sup.RestartsOnExit(key))
 
 	cache := NewStateCache()
@@ -204,10 +204,12 @@ func TestRespawnDeadIronProxy_StopsAnEndedIronProxyFirst(t *testing.T) {
 
 	sup := supervisor.New()
 	key := supervisor.Key{ProjectID: projectID, Role: supervisor.RoleProxy}
-	script := filepath.Join(t.TempDir(), "crash")
-	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\nexit 1\n"), 0o755))
+	tmp := t.TempDir()
+	script, crash := filepath.Join(tmp, "crash"), filepath.Join(tmp, "go")
+	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\n"+untilExists(crash)+"\nexit 1\n"), 0o755))
 	require.NoError(t, sup.Spawn(context.Background(), key, exec.Command(script), nil, discardOut()))
 	require.NoError(t, os.Remove(script))
+	create(t, crash)
 	require.Eventually(t, func() bool { return !sup.RestartsOnExit(key) }, 5*time.Second, 20*time.Millisecond)
 	require.True(t, sup.Status(key).Present)
 

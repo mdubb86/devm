@@ -90,6 +90,15 @@ func (s *Server) handleVolumeList(w http.ResponseWriter, r *http.Request) {
 		})
 }
 
+// handleVolumeRemove serves POST /project/volumes/rm.
+func (s *Server) handleVolumeRemove(w http.ResponseWriter, r *http.Request) {
+	relayUnary(w, r, "project/volumes/rm",
+		func() *hostv1.VolumeRemoveRequest { return &hostv1.VolumeRemoveRequest{} },
+		func(ctx context.Context, req *hostv1.VolumeRemoveRequest) (*hostv1.VolumeRemoveResponse, error) {
+			return s.hostClient.VolumeRemove(ctx, req)
+		})
+}
+
 // handleValidateProject serves POST /project/validate.
 func (s *Server) handleValidateProject(w http.ResponseWriter, r *http.Request) {
 	relayUnary(w, r, "project/validate",

@@ -257,15 +257,15 @@ type guestRun struct {
 	err    error
 }
 
-// guestCmd is a cpSSH that runs each script under a local sh standing
+// guestCmd is a guestSSH that runs each script under a local sh standing
 // in for the guest, with a strict umask, and shims first on PATH:
 //   - sudo logs each call and runs its command, first making unlock
 //     readable and writable, as root could;
 //   - tar logs each call and runs macOS tar without
 //     --hard-dereference, which only the guest's GNU tar has.
 //
-// It returns the cpSSH and the paths of the sudo and tar logs.
-func guestCmd(t *testing.T, unlock string) (ssh cpSSH, sudoLog, tarLog string) {
+// It returns the guestSSH and the paths of the sudo and tar logs.
+func guestCmd(t *testing.T, unlock string) (ssh guestSSH, sudoLog, tarLog string) {
 	t.Helper()
 	bin := t.TempDir()
 	sudoLog, tarLog = filepath.Join(bin, "sudo.log"), filepath.Join(bin, "tar.log")
@@ -566,8 +566,8 @@ func TestCpUploadAndDownload_RoundTripThroughTheGuestScripts(t *testing.T) {
 	assert.Equal(t, os.FileMode(0o755), fileMode(t, filepath.Join(back, "run.sh")))
 }
 
-// fakeSSH is a cpSSH that ignores the script and runs shell instead.
-func fakeSSH(shell string) cpSSH {
+// fakeSSH is a guestSSH that ignores the script and runs shell instead.
+func fakeSSH(shell string) guestSSH {
 	return func(string) *exec.Cmd { return exec.Command("sh", "-c", shell) }
 }
 
@@ -586,7 +586,7 @@ func TestCpUpload_GuestFailureIsTheError(t *testing.T) {
 func TestCpUpload_MacSideFailureWins(t *testing.T) {
 	src := filepath.Join(t.TempDir(), "shrinks")
 	require.NoError(t, os.WriteFile(src, []byte("planned content"), 0o644))
-	ssh := cpSSH(func(string) *exec.Cmd {
+	ssh := guestSSH(func(string) *exec.Cmd {
 		// The plan is made; the file shrinks before it is sent.
 		require.NoError(t, os.WriteFile(src, []byte("x"), 0o644))
 		return exec.Command("sh", "-c", "cat > /dev/null; echo 'tar: unexpected EOF' >&2; exit 2")

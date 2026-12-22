@@ -30,8 +30,8 @@ func TestReconcile_ExhaustedPoolFailsBeforeHostWork(t *testing.T) {
 	assert.NotContains(t, errs.String(), "allocate project ip", "a full pool is a refusal, not a daemon failure")
 }
 
-// A name a session selector cannot carry is refused by the operator,
-// as the host refuses it, before the host is asked or an address is
+// A project name CheckName refuses is refused by the operator, as the
+// host refuses it, before the host is asked or an address is
 // allocated.
 func TestReconcile_BadNameIsRefusedBeforeTheHost(t *testing.T) {
 	stub := &relayStub{}

@@ -138,7 +138,7 @@ func FormatReconcileText(project string, r *hostv1.ReconcileProjectResponse) str
 		writeChangeSummaries(&b, teardown)
 		fmt.Fprintln(&b)
 		fmt.Fprintln(&b, "Teardown + recreate sandbox? On approval reconcile deletes the VM and starts a fresh one,")
-		fmt.Fprintln(&b, "which WIPES installed packages and everything outside synced repos and volumes, then re-runs install.")
+		fmt.Fprintln(&b, "which WIPES installed packages and everything on its disk outside its repos and volumes, then re-runs install.")
 		if sessions > 0 && !hangupPrinted {
 			fmt.Fprintf(&b, "Will hang up %d active session(s).\n", sessions)
 		}

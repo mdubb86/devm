@@ -1,8 +1,8 @@
 """172: primary + secondary repos (`repos:` map) both hydrate on
-cold-start, each into its own guest path and Mac mirror.
+cold-start, each into its own guest path.
 
-Declares a secondary entry in the `repos:` map with `volume: true`,
-backed by a DISTINCT public github repo from the primary's, so a
+Declares a secondary entry in the `repos:` map, backed by a DISTINCT
+public github repo from the primary's, so a
 passing test can't be explained by devm accidentally aliasing one
 clone destination onto the other. Both `devm shell -- ls` reads must
 see their own distinct content (Hello-World's README vs Spoon-Knife's
@@ -17,8 +17,6 @@ from __future__ import annotations
 import subprocess
 
 import pytest
-
-from helpers.mutagen_e2e import flush_all, mirror_path
 
 pytestmark = pytest.mark.devm
 
@@ -40,7 +38,6 @@ def test_multi_repo_both_mount(devm, workspace):
             },
             "secondary": {
                 "url": SECONDARY_URL,
-                "volume": True,
             },
         },
     )
@@ -72,7 +69,3 @@ def test_multi_repo_both_mount(devm, workspace):
         f"secondary Spoon-Knife tree missing index.html; got:\n{r.stdout.decode()}"
     )
 
-    flush_all(workspace.vm_name)
-
-    assert (mirror_path(workspace.vm_name, primary_label) / "README").exists()
-    assert (mirror_path(workspace.vm_name, secondary_label) / "index.html").exists()

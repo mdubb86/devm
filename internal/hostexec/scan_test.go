@@ -20,9 +20,7 @@ var processStarters = map[string]map[string]bool{
 	"go.viam.com/utils/pexec": {"NewManagedProcess": true, "ProcessConfig": true},
 	// devm's own wrappers that take the binary to run as a parameter:
 	// each use is a process start whose binary the caller chooses.
-	modulePath + "/internal/schema":  {"DefaultExec": true},
-	modulePath + "/internal/mutagen": {"OSExec": true},
-	modulePath + "/internal/host":    {"NewMutagenCLI": true},
+	modulePath + "/internal/schema": {"DefaultExec": true},
 }
 
 // binaryHolders are, per import path, devm's types that hold the binary
@@ -30,7 +28,6 @@ var processStarters = map[string]map[string]bool{
 // of the type, or an assignment to the field, chooses the binary, so
 // each counts as a process start.
 var binaryHolders = map[string]map[string]string{
-	modulePath + "/internal/mutagen":      {"CLI": "Binary"},
 	modulePath + "/internal/sandbox/tart": {"Tart": "Path"},
 }
 
@@ -202,7 +199,7 @@ func countPackage(fset *token.FileSet, root string, paths []string, counts map[s
 		}
 		// elided counts, in a literal of type t, each key or element
 		// literal that leaves its holder type out
-		// ([]mutagen.CLI{{Binary: …}}, map[tart.Tart]int{{…}: 1}), at
+		// ([]tart.Tart{{Path: …}}, map[tart.Tart]int{{…}: 1}), at
 		// any depth.
 		var elided func(fn string, lit *ast.CompositeLit, t typeIn)
 		elided = func(fn string, lit *ast.CompositeLit, t typeIn) {

@@ -15,6 +15,7 @@ import (
 
 	"github.com/mdubb86/devm/internal/daemonlog"
 	"github.com/mdubb86/devm/internal/devmbundle"
+	"github.com/mdubb86/devm/internal/guestexec"
 	"github.com/mdubb86/devm/internal/identity"
 	"github.com/mdubb86/devm/internal/logstore"
 	"github.com/mdubb86/devm/internal/sandbox/tart"
@@ -112,7 +113,7 @@ func TestApplyLive_SkipsRecreateKinds(t *testing.T) {
 	tr, _ := fakeTartForApplyLive(t, dir)
 	err := ApplyLive(context.Background(), tr, "x", []Change{
 		{Kind: KindImageChange},
-	}, schema.Config{}, nil, dir, dir, nil, nil, nil, nil, nil, identity.Config{}, nil, nil)
+	}, schema.Config{}, nil, dir, dir, nil, nil, nil, nil, identity.Config{}, nil, nil)
 	assert.NoError(t, err)
 }
 
@@ -126,7 +127,7 @@ func TestApplyLive_PortKindsAreNoOps(t *testing.T) {
 		{Kind: KindPortAdd, Service: "api", Key: "8080", New: "8080"},
 		{Kind: KindPortRemove, Service: "api", Key: "8080", Old: "8080"},
 		{Kind: KindPortChange, Service: "api", Key: "9090", Old: "8080", New: "9090"},
-	}, schema.Config{}, nil, dir, dir, nil, nil, nil, nil, nil, identity.Config{}, nil, nil)
+	}, schema.Config{}, nil, dir, dir, nil, nil, nil, nil, identity.Config{}, nil, nil)
 	assert.NoError(t, err)
 }
 
@@ -146,7 +147,7 @@ func TestApplyLive_EnvChange_PipesBundle_NoWorkspaceWrite(t *testing.T) {
 
 	err := ApplyLive(context.Background(), tr, "p-vm", []Change{
 		{Kind: KindEnvChange, Key: "FOO", Old: "old", New: "new"},
-	}, cfg, nil, dir, dir, nil, nil, nil, nil, nil, identity.Config{}, nil, nil)
+	}, cfg, nil, dir, dir, nil, nil, nil, nil, identity.Config{}, nil, nil)
 	require.NoError(t, err)
 
 	// No host-side .devm/ writes.
@@ -178,7 +179,7 @@ func TestApplyLive_ScriptChange_ShipsTheApprovedScriptOnly(t *testing.T) {
 	err := ApplyLive(context.Background(), tr, "p-vm", []Change{
 		{Kind: KindScriptChange, Key: "devm.sh"},
 		{Kind: KindScriptRemove, Key: "devm.me.sh"},
-	}, cfg, nil, dir, dir, nil, nil, nil, nil, nil, identity.Config{}, nil, nil)
+	}, cfg, nil, dir, dir, nil, nil, nil, nil, identity.Config{}, nil, nil)
 	require.NoError(t, err)
 
 	calls, err := os.ReadFile(log)
@@ -221,7 +222,7 @@ func TestApplyLive_HungBundlePipeEndsAtTheHostDeadline(t *testing.T) {
 
 	start := time.Now()
 	err := ApplyLive(context.Background(), tr, "p-vm", []Change{{Kind: KindEnvAdd, Key: "A", New: "1"}},
-		schema.Config{Project: schema.Project{Name: "p"}}, nil, dir, dir, nil, nil, nil, nil, nil, identity.Config{}, nil, nil)
+		schema.Config{Project: schema.Project{Name: "p"}}, nil, dir, dir, nil, nil, nil, nil, identity.Config{}, nil, nil)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Less(t, time.Since(start), 30*time.Second, "the pipe ends at the deadline, not when the guest returns")
@@ -249,7 +250,7 @@ func TestApplyLive_HungTemplateDispatcherEndsAtTheHostDeadline(t *testing.T) {
 
 	start := time.Now()
 	err := ApplyLive(context.Background(), tr, "p-vm", []Change{{Kind: KindTemplateChange, Service: "web", Detail: "/etc/foo", New: "installed"}},
-		cfg, nil, dir, dir, nil, nil, nil, nil, nil, identity.Config{}, nil, nil)
+		cfg, nil, dir, dir, nil, nil, nil, nil, identity.Config{}, nil, nil)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Contains(t, err.Error(), "install-templates")
@@ -263,7 +264,7 @@ func TestApplyLive_EnvAddAndRemove_AlsoPipeBundle_NoWorkspaceWrite(t *testing.T)
 		cfg := schema.Config{Env: map[string]schema.EnvValue{"K": {Literal: "v"}}}
 		err := ApplyLive(context.Background(), tr, "x", []Change{
 			{Kind: kind, Key: "K", New: "v"},
-		}, cfg, nil, dir, dir, nil, nil, nil, nil, nil, identity.Config{}, nil, nil)
+		}, cfg, nil, dir, dir, nil, nil, nil, nil, identity.Config{}, nil, nil)
 		require.NoError(t, err, "kind=%v", kind)
 
 		_, statErr := os.Stat(filepath.Join(dir, ".devm"))
@@ -280,7 +281,7 @@ func TestApplyLive_MultipleEnvChanges_SingleBundlePipe(t *testing.T) {
 		{Kind: KindEnvAdd, Key: "A", New: "1"},
 		{Kind: KindEnvChange, Key: "B", Old: "x", New: "2"},
 		{Kind: KindEnvAdd, Key: "C", New: "3"},
-	}, cfg, nil, dir, dir, nil, nil, nil, nil, nil, identity.Config{}, nil, nil)
+	}, cfg, nil, dir, dir, nil, nil, nil, nil, identity.Config{}, nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 1, countCalls(t, log, "exec -i"), "multiple env changes must still coalesce into a single bundle pipe")
 }
@@ -300,7 +301,7 @@ func TestApplyLive_PathChange_PipesBundle_NoWorkspaceWrite(t *testing.T) {
 
 	err := ApplyLive(context.Background(), tr, "p-vm", []Change{
 		{Kind: KindPathChange, Old: "", New: "/workspace/bin"},
-	}, cfg, nil, dir, dir, nil, nil, nil, nil, nil, identity.Config{}, nil, nil)
+	}, cfg, nil, dir, dir, nil, nil, nil, nil, identity.Config{}, nil, nil)
 	require.NoError(t, err)
 
 	_, statErr := os.Stat(filepath.Join(dir, ".devm"))
@@ -322,7 +323,7 @@ func TestApplyLive_RestartVMChange_NotLiveApplied(t *testing.T) {
 
 	err := ApplyLive(context.Background(), tr, "p-vm", []Change{
 		{Kind: KindMemoryChange},
-	}, cfg, nil, dir, dir, nil, nil, nil, nil, nil, identity.Config{}, nil, nil)
+	}, cfg, nil, dir, dir, nil, nil, nil, nil, identity.Config{}, nil, nil)
 	require.NoError(t, err)
 
 	_, statErr := os.Stat(filepath.Join(dir, ".devm"))
@@ -336,7 +337,7 @@ func TestApplyLive_NoEnvOrTemplateChange_DoesNotPipeBundle(t *testing.T) {
 	tr, log := fakeTartForApplyLive(t, dir)
 	err := ApplyLive(context.Background(), tr, "x", []Change{
 		{Kind: KindImageChange},
-	}, schema.Config{}, nil, dir, dir, nil, nil, nil, nil, nil, identity.Config{}, nil, nil)
+	}, schema.Config{}, nil, dir, dir, nil, nil, nil, nil, identity.Config{}, nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 0, countCalls(t, log, "exec -i"), "apply_live should not pipe a bundle when there's no env or template change")
 	_, statErr := os.Stat(filepath.Join(dir, ".devm"))
@@ -364,7 +365,7 @@ func TestApplyLive_TemplateChange_PipesBundleThenInvokesDispatcher(t *testing.T)
 		{Kind: KindTemplateChange, Service: "api", Detail: "/etc/bar", New: "installed"},
 	}
 	templates := map[string]string{"00-api-bar.sh": "API-INSTALLER", "01-web-foo.sh": "WEB-INSTALLER"}
-	assert.NoError(t, ApplyLive(context.Background(), tr, "x-sbx", changes, cfg, templates, dir, dir, nil, nil, nil, nil, nil, identity.Config{}, nil, nil))
+	assert.NoError(t, ApplyLive(context.Background(), tr, "x-sbx", changes, cfg, templates, dir, dir, nil, nil, nil, nil, identity.Config{}, nil, nil))
 	assert.True(t, logContains(t, log, "API-INSTALLER") && logContains(t, log, "WEB-INSTALLER"), "the bundle carries the given installers")
 
 	// Bundle piped exactly once regardless of how many templates changed...
@@ -399,7 +400,7 @@ func TestApplyLive_TemplateChange_WarnsPerTemplateInTheDaemonLog(t *testing.T) {
 	}
 	records := captureRecords(t)
 	ctx := daemonlog.WithProject(context.Background(), "p")
-	require.NoError(t, ApplyLive(ctx, tr, "x-sbx", changes, cfg, map[string]string{"01-web-foo.sh": "W"}, dir, dir, nil, nil, nil, nil, nil, identity.Config{}, nil, nil))
+	require.NoError(t, ApplyLive(ctx, tr, "x-sbx", changes, cfg, map[string]string{"01-web-foo.sh": "W"}, dir, dir, nil, nil, nil, nil, identity.Config{}, nil, nil))
 
 	var warns []logstore.Record
 	for _, r := range records() {
@@ -420,36 +421,17 @@ func TestApplyLive_TemplateChange_WarnsPerTemplateInTheDaemonLog(t *testing.T) {
 	}
 }
 
-// TestApplyLive_RepoLabelChange_RebuildsBundleAndUpdatesMutagen is a
-// regression test: a live repo label rename (KindRepoChange, Field
-// "Label") must rebuild the bundle — so commands.json's guestPath and
-// /etc/environment's $WORKSPACE reflect the rename — IN ADDITION TO
-// updating the mutagen session. Before this fix, KindRepoChange only
-// routed to the mutagen branch, leaving the bundle (and thus `run
-// <name>` from the new label's directory) stale.
-func TestApplyLive_RepoLabelChange_RebuildsBundleAndUpdatesMutagen(t *testing.T) {
+// Repo and volume changes are disk-image changes a start applies;
+// ApplyLive runs nothing in the guest for them.
+func TestApplyLive_RepoAndVolumeChanges_RunNothing(t *testing.T) {
 	dir := t.TempDir()
 	tr, log := fakeTartForApplyLive(t, dir)
-	cfg := schema.Config{Project: schema.Project{Name: "p"}}
-
 	changes := []Change{
-		{
-			Kind: KindRepoChange, Op: OpMutate, Field: "Label",
-			RepoBefore: &schema.RepoConfig{URL: strPtr("git@example.com:a/lib.git"), Label: strPtr("old")},
-			RepoAfter:  &schema.RepoConfig{URL: strPtr("git@example.com:a/lib.git"), Label: strPtr("new")},
-		},
+		{Kind: KindRepoChange, Op: OpMutate, Key: "lib", Field: "Label"},
+		{Kind: KindVolumeChange, Op: OpAdd, Key: "data", New: "/data", NewValue: schema.Volume{Path: "/data"}},
 	}
-	require.NoError(t, ApplyLive(context.Background(), tr, "x-sbx", changes, cfg, nil, dir, dir, nil, nil, nil, nil, nil, identity.Config{}, nil, nil))
-
-	// Bundle rebuilt: the repo change alone (no accompanying env/path
-	// change) must set bundleRebuildNeeded, or the guest's commands.json
-	// guestPath goes stale after a rename.
-	assert.Equal(t, 1, countCalls(t, log, "install.sh"), "expected exactly one bundle rebuild pipe")
-	// Mutagen path also fired: renameRepoLabel's moveGuestDir ran as a
-	// second, distinct ExecStdin call.
-	assert.Equal(t, 2, countCalls(t, log, "exec -i"), "expected bundle pipe + mutagen guest-dir move")
-	assert.True(t, logContains(t, log, "/home/devm/old") && logContains(t, log, "/home/devm/new"),
-		"mutagen path must move the guest dir from the old label to the new one")
+	require.NoError(t, ApplyLive(context.Background(), tr, "x-sbx", changes, schema.Config{Project: schema.Project{Name: "p"}}, nil, dir, dir, nil, nil, nil, nil, identity.Config{}, nil, nil))
+	assert.Equal(t, 0, countCalls(t, log, ""), "a repo or volume change must not exec anything in-guest")
 }
 
 // TestApplyLive_ServiceDirectChangeAlone_DoesNotExec pins the softnet
@@ -468,7 +450,7 @@ func TestApplyLive_ServiceDirectChangeAlone_DoesNotExec(t *testing.T) {
 		}),
 	}
 	changes := []Change{{Kind: KindServiceDirectChange, Service: "db"}}
-	require.NoError(t, ApplyLive(context.Background(), tr, "p", changes, cfg, nil, dir, dir, nil, nil, nil, nil, nil, identity.Config{}, nil, nil))
+	require.NoError(t, ApplyLive(context.Background(), tr, "p", changes, cfg, nil, dir, dir, nil, nil, nil, nil, identity.Config{}, nil, nil))
 	assert.Equal(t, 0, countCalls(t, log, ""), "a direct-only change must not exec anything in-guest")
 	assert.False(t, logContains(t, log, "flush chain inet devm_filter svc_ingress"))
 }
@@ -481,7 +463,7 @@ func TestApplyLive_NoDirectChange_DoesNotTouchSvcIngress(t *testing.T) {
 	cfg := schema.Config{Docker: &schema.DockerConfig{Enabled: true}}
 	err := ApplyLive(context.Background(), tr, "x", []Change{
 		{Kind: KindImageChange},
-	}, cfg, nil, dir, dir, nil, nil, nil, nil, nil, identity.Config{}, nil, nil)
+	}, cfg, nil, dir, dir, nil, nil, nil, nil, identity.Config{}, nil, nil)
 	require.NoError(t, err)
 	assert.False(t, logContains(t, log, "flush chain inet devm_filter svc_ingress"))
 }
@@ -510,7 +492,7 @@ func TestApplyLive_DispatchesKindNetworkAddToSetAllowlist(t *testing.T) {
 		{Kind: KindNetworkAdd, Key: "y.com", New: "y.com"},
 	}
 
-	err := ApplyLive(context.Background(), tr, "p-vm", changes, cfg, nil, dir, dir, nil, nil, nil, nil, nil, identity.Config{}, fakeClient, nil)
+	err := ApplyLive(context.Background(), tr, "p-vm", changes, cfg, nil, dir, dir, nil, nil, nil, nil, identity.Config{}, fakeClient, nil)
 	require.NoError(t, err)
 
 	require.Len(t, fakeClient.calls, 1, "SetAllowlist calls = %d, want 1 (batched)", len(fakeClient.calls))
@@ -544,11 +526,21 @@ func TestApplyLive_GuestOutputPastTheLimitFails(t *testing.T) {
 				}),
 			}
 			err := ApplyLive(context.Background(), tr, "p-vm", []Change{tc.change},
-				cfg, nil, dir, dir, nil, nil, nil, nil, nil, identity.Config{}, nil, nil)
+				cfg, nil, dir, dir, nil, nil, nil, nil, identity.Config{}, nil, nil)
 			var over *tart.OutputLimitError
 			require.ErrorAs(t, err, &over)
 		})
 	}
+}
+
+// recordingRepos is a fake GuestRepos logging each origin it sets.
+type recordingRepos struct {
+	calls []string
+}
+
+func (r *recordingRepos) SetOrigin(_ context.Context, _ guestexec.RunScript, label, guestPath, url string) error {
+	r.calls = append(r.calls, "origin "+label+" "+guestPath+" "+url)
+	return nil
 }
 
 // A re-approved origin sets the origin of the checkout the baseline
@@ -563,7 +555,7 @@ func TestApplyLive_OriginChange_SetsTheCheckoutsOrigin(t *testing.T) {
 
 	err := ApplyLive(context.Background(), tr, "p-vm", []Change{
 		{Kind: KindOriginChange, Key: "main", Old: "https://github.com/acme/proj.git", New: "https://gitlab.example.com/acme/proj.git", RepoBefore: &before},
-	}, schema.Config{Project: schema.Project{Name: "p"}}, nil, macCwd, dir, nil, nil, nil, nil, nil, identity.Config{}, nil, repos)
+	}, schema.Config{Project: schema.Project{Name: "p"}}, nil, macCwd, dir, nil, nil, nil, nil, identity.Config{}, nil, repos)
 	require.NoError(t, err)
 
 	assert.Equal(t, []string{"origin proj /home/devm/proj https://gitlab.example.com/acme/proj.git"}, repos.calls)

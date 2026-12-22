@@ -1,24 +1,21 @@
 """225: a `repos:` map with a URL-omitted primary and a URL-set
-secondary (`volume: true`) hydrates both, each with its own Mac mirror.
+secondary with an explicit `label:` hydrates both, each into its own
+guest directory.
 
 schema.PrimaryRepoName (internal/schema/schema.go) resolves
 the sole URL-nil entry as primary when no entry is explicitly marked
-`primary: true`. The secondary opts into mirroring via `volume: true`
--- without it, BuildEntities excludes a secondary entirely (secondary
-repos default to unmirrored).
+`primary: true`.
 """
 from __future__ import annotations
 import subprocess
 
 import pytest
 
-from helpers.mutagen_e2e import entity_sessions, flush_all, mirror_path
-
 pytestmark = pytest.mark.devm
 
 # Second public github repo used as the secondary. Small, stable, and
-# has a distinctive filename (`index.html`) we can pin the mirror
-# against. Any other tiny public repo would do.
+# has a distinctive filename (`index.html`) we can pin against. Any
+# other tiny public repo would do.
 SECONDARY_URL = "https://github.com/octocat/Spoon-Knife.git"
 
 
@@ -42,7 +39,6 @@ def test_repos_map_and_primary(devm, workspace):
             "main": {},  # url derived from `origin`
             "secondary": {
                 "url": SECONDARY_URL,
-                "volume": True,       # opt into mirroring
                 "label": secondary_label,
             },
         },
@@ -75,21 +71,12 @@ def test_repos_map_and_primary(devm, workspace):
         f"secondary label {secondary_label!r} missing in guest:\n{r.stderr.decode()}"
     )
 
-    # Both labels produce their own mutagen session.
-    for label in (primary_label, secondary_label):
-        sessions = entity_sessions(workspace.vm_name, label)
-        assert len(sessions) == 1, f"expected exactly one session for {label!r}, got {sessions}"
-
-    # Force a flush and pin distinctive files on each Mac-side mirror.
-    flush_all(workspace.vm_name)
-
-    # Hello-World's `README` (no extension).
-    primary_mirror = mirror_path(workspace.vm_name, primary_label)
-    assert (primary_mirror / "README").exists(), (
-        f"primary Mac mirror missing README at {primary_mirror}"
-    )
-    # Spoon-Knife ships an `index.html`.
-    secondary_mirror = mirror_path(workspace.vm_name, secondary_label)
-    assert (secondary_mirror / "index.html").exists(), (
-        f"secondary Mac mirror missing index.html at {secondary_mirror}"
-    )
+    # Each has its own content: Hello-World's `README`, Spoon-Knife's
+    # `index.html`.
+    for path in (f"/home/devm/{primary_label}/README",
+                 f"/home/devm/{secondary_label}/index.html"):
+        r = subprocess.run(
+            [devm.path, "exec", "test", "-f", path],
+            cwd=str(workspace.path), capture_output=True, timeout=60,
+        )
+        assert r.returncode == 0, f"{path} missing in the guest:\n{r.stderr.decode()}"

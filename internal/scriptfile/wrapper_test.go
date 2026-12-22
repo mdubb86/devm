@@ -20,14 +20,14 @@ func TestRenderWrapper_CustomPaths_SourcesThem(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, body, `source "/Users/me/proj/devm.sh"`)
 	assert.Contains(t, body, `source "/Users/me/proj/devm.me.sh"`)
-	assert.NotContains(t, body, "/home/devm/devm.sh")
+	assert.NotContains(t, body, "/opt/devm/devm.sh")
 }
 
 func TestRenderWrapper_EmptyPaths_UsesGuestConstants(t *testing.T) {
 	body, err := RenderWrapper(WrapperInput{FunctionName: "install"})
 	require.NoError(t, err)
-	assert.Contains(t, body, `source "/home/devm/devm.sh"`)
-	assert.Contains(t, body, `source "/home/devm/devm.me.sh"`)
+	assert.Contains(t, body, `source "/opt/devm/devm.sh"`)
+	assert.Contains(t, body, `source "/opt/devm/devm.me.sh"`)
 }
 
 func TestRenderWrapper_MinimalCall(t *testing.T) {
@@ -35,8 +35,8 @@ func TestRenderWrapper_MinimalCall(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, got, "#!/usr/bin/env bash")
 	assert.Contains(t, got, "set -eo pipefail")
-	assert.Contains(t, got, `source "/home/devm/devm.sh"`)
-	assert.Contains(t, got, `[ -f "/home/devm/devm.me.sh" ] && source "/home/devm/devm.me.sh"`)
+	assert.Contains(t, got, `source "/opt/devm/devm.sh"`)
+	assert.Contains(t, got, `[ -f "/opt/devm/devm.me.sh" ] && source "/opt/devm/devm.me.sh"`)
 	// Function invocation is the last non-empty line; positional args
 	// flow through via "$@" so callers that pass args reach the fn.
 	lines := nonEmptyLines(got)

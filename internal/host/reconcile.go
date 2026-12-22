@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 
@@ -11,7 +12,6 @@ import (
 	"github.com/mdubb86/devm/internal/devmca"
 	"github.com/mdubb86/devm/internal/guestexec"
 	"github.com/mdubb86/devm/internal/identity"
-	"github.com/mdubb86/devm/internal/mutagen"
 	"github.com/mdubb86/devm/internal/projectdir"
 	"github.com/mdubb86/devm/internal/reconcile"
 	"github.com/mdubb86/devm/internal/render"
@@ -98,10 +98,6 @@ type reconcileResult struct {
 // ApplyLiver is the daemon-internal contract for applying live changes
 // inside the guest. Real impl calls reconcile.ApplyLive; tests use a
 // fake to skip shelling out.
-//
-// identCfg feeds reconcile.ApplyLive's mutagen-session branch
-// (KindRepoChange/KindVolumeChange): it scopes mirror paths and the
-// mutagen data dir to this daemon's identity.
 type ApplyLiver interface {
 	ApplyLive(ctx context.Context, changes []reconcile.Change, cfg schema.Config, templates map[string]string, repoRoot, daemonRuntimeDir, vmName string, caPEM, sshAuthPub, sshHostPriv, sshHostPub []byte, identCfg identity.Config) error
 }
@@ -110,32 +106,21 @@ type ApplyLiver interface {
 type realApplyLiver struct{ tr *tart.Tart }
 
 func (r *realApplyLiver) ApplyLive(ctx context.Context, changes []reconcile.Change, cfg schema.Config, templates map[string]string, repoRoot, daemonRuntimeDir, vmName string, caPEM, sshAuthPub, sshHostPriv, sshHostPub []byte, identCfg identity.Config) error {
-	mutagenBin, err := mutagenEnsureFn(identCfg.RuntimeDir())
-	if err != nil {
-		return fmt.Errorf("apply live: mutagen: extract binary: %w", err)
-	}
-	mutagenCLI := NewMutagenCLI(identCfg, mutagenBin, mutagen.OSExec)
 	// A KindNetworkAdd/Remove change dispatches through the
 	// AllowlistSetter reconcile.ApplyLive is given. reconcile.ApplyLive
 	// can't construct one itself: internal/reconcile can't import
 	// internal/host (this package already imports reconcile), so
 	// AllowlistSetter is declared there as a local interface and
 	// satisfied here by inProcessAllowlistSetter.
-	return reconcile.ApplyLive(ctx, r.tr, vmName, changes, cfg, templates, repoRoot, daemonRuntimeDir, caPEM, sshAuthPub, sshHostPriv, sshHostPub, mutagenCLI, identCfg, inProcessAllowlistSetter{}, guestRepos{cli: mutagenCLI})
+	return reconcile.ApplyLive(ctx, r.tr, vmName, changes, cfg, templates, repoRoot, daemonRuntimeDir, caPEM, sshAuthPub, sshHostPriv, sshHostPub, identCfg, inProcessAllowlistSetter{}, guestRepos{})
 }
 
 // guestRepos satisfies reconcile.GuestRepos with the code a start
 // uses on a repo checkout in the guest.
-type guestRepos struct {
-	cli *mutagen.CLI
-}
+type guestRepos struct{}
 
-func (g guestRepos) CheckOnceSynced(ctx context.Context, exec reconcile.RunScript, projectID, label, guestPath, macMirror string) error {
-	return checkRepoOnceSynced(ctx, g.cli, projectID, RunScript(exec), &SessionEntity{Label: label, GuestPath: guestPath}, macMirror)
-}
-
-func (g guestRepos) SetOrigin(ctx context.Context, exec reconcile.RunScript, label, guestPath, url string) error {
-	return setOriginInGuest(ctx, RunScript(exec), &SessionEntity{Label: label, GuestPath: guestPath, Repo: &SessionRepoInfo{URL: url}})
+func (g guestRepos) SetOrigin(ctx context.Context, exec guestexec.RunScript, label, guestPath, url string) error {
+	return setOriginInGuest(ctx, exec, &RepoEntity{Label: label, GuestPath: guestPath, URL: url})
 }
 
 // inProcessAllowlistSetter satisfies reconcile.AllowlistSetter for
@@ -264,8 +249,8 @@ func (rc *reconciler) reconcileLocked(ctx context.Context, name, macCwd string, 
 	}
 
 	// What this reconcile applies is the config parsed from the
-	// approved bytes, never the working copy: the guest can rewrite the
-	// synced devm.yaml at any moment.
+	// approved bytes, never the working copy, which can be edited at
+	// any moment.
 	approved, err := loadApprovedConfig(cfg, name, macCwd)
 	if err := approvedConfigError(err); err != nil {
 		return reconcileResult{}, err
@@ -273,6 +258,11 @@ func (rc *reconciler) reconcileLocked(ctx context.Context, name, macCwd string, 
 	// The config passed approval: the folder is this project's now
 	// (a folder teardown released is bound again here).
 	if err := folderBindingError(BindFolder(cfg, name, macCwd, DaemonFolderSkip)); err != nil {
+		return reconcileResult{}, err
+	}
+	// A size below an image's fails the next start; refused now, before
+	// a restart stops a running VM that start could not bring back.
+	if err := refuseVolumeShrink(cfg, approved); err != nil {
 		return reconcileResult{}, err
 	}
 	_, bindings, err := egressPolicy(cfg, approved)
@@ -326,9 +316,6 @@ func (rc *reconciler) reconcileLocked(ctx context.Context, name, macCwd string, 
 	lastAppliedTemplates := oldSnap.TemplateContents
 	oldSecretHashes := oldSnap.SecretHashes
 	storedBundleFingerprint := oldSnap.BundleFingerprint
-	// Carried forward unless this reconcile creates or terminates a
-	// mutagen session, which re-derives it below.
-	expectedSessionLabels := oldSnap.ExpectedSessionLabels
 
 	changes, err := reconcile.ComputeAllChanges(
 		base, approved, macCwd, cfg.RuntimeDir(), lastAppliedTemplates,
@@ -475,24 +462,6 @@ func (rc *reconciler) reconcileLocked(ctx context.Context, name, macCwd string, 
 		// live-applied fields onto old_cfg so pending teardown
 		// changes keep re-surfacing.
 		merged := mergeLiveApplied(base, approved, live)
-		// A live reconcile that created or terminated mutagen
-		// sessions re-derives the expected session labels from the
-		// config it leaves applied, with volumeSync's formula,
-		// so the monitor neither misses a new session nor reports a
-		// removed one as missing.
-		if liveMutatesMutagenSessions(live) {
-			// Labels do not depend on the origin, which merged keeps
-			// at the baseline's (none, for a baseline recorded before
-			// origins were approved) until iron-proxy applies it.
-			labelled := merged
-			labelled.Files.Origin = approved.Files.Origin
-			entities, err := BuildEntities(&labelled, macCwd)
-			if err != nil {
-				return reconcileResult{}, fmt.Errorf("build entities for expected session labels: %w", err)
-			}
-			expectedSessionLabels = ExpectedSessionLabelsFromEntities(entities)
-			rc.cache.SetMutagenExpectedLabels(name, expectedSessionLabels)
-		}
 		// A piped bundle gave the guest exactly templates; with no
 		// pipe the guest keeps the installers the baseline records.
 		// Any change to a rendering is a template change, which
@@ -538,7 +507,6 @@ func (rc *reconciler) reconcileLocked(ctx context.Context, name, macCwd string, 
 		advanced.TemplateContents = mergedTemplates
 		advanced.MacCwd = macCwd
 		advanced.BundleFingerprint = CurrentBundleFingerprint(rc.cache)
-		advanced.ExpectedSessionLabels = expectedSessionLabels
 		if err := WriteStateSnapshot(cfg, name, advanced); err != nil {
 			return reconcileResult{}, fmt.Errorf("write state: %w", err)
 		}
@@ -572,25 +540,6 @@ func orphanWarnings(ctx context.Context, cfg identity.Config, projectID string) 
 	return warnings
 }
 
-// liveMutatesMutagenSessions reports whether applied carries any
-// change that live-reconcile routes through applyMutagenSessionChange
-// — i.e. a change that creates or terminates a mutagen sync session
-// and therefore invalidates the previously stamped
-// ExpectedSessionLabels. KindVolumeChange covers volume add / remove /
-// retarget; KindRepoChange covers a repo label rename or primary
-// toggle. Other BucketLive kinds (env, path, template, …) don't touch
-// the session set, so this is a no-op for them and the stored
-// expected-labels list carries forward unchanged.
-func liveMutatesMutagenSessions(applied []reconcile.Change) bool {
-	for _, c := range applied {
-		switch c.Kind {
-		case reconcile.KindVolumeChange, reconcile.KindRepoChange:
-			return true
-		}
-	}
-	return false
-}
-
 // mergeLiveApplied returns a cfg that equals old_cfg except in the
 // exact fields represented by the applied Change list — those come
 // from new_cfg. Pending teardown-required fields on the same service
@@ -599,9 +548,8 @@ func liveMutatesMutagenSessions(applied []reconcile.Change) bool {
 //
 // Granularity: env is by-key (top-level or per-service); path is
 // wholesale; network by-list-membership; per-service subfield changes
-// touch ONLY that subfield on the service; repos and commands (both
-// live inside Config.Repos) and volumes are wholesale on their
-// respective top-level map.
+// touch ONLY that subfield on the service; commands are per repo the
+// baseline has.
 func mergeLiveApplied(old, new schema.Config, applied []reconcile.Change) schema.Config {
 	merged := old
 	// A piped bundle gave the guest new's devm.sh and devm.me.sh, and
@@ -625,6 +573,7 @@ func mergeLiveApplied(old, new schema.Config, applied []reconcile.Change) schema
 		}
 	}
 
+	reposCopied := false
 	for _, c := range applied {
 		switch c.Kind {
 		case reconcile.KindEnvAdd, reconcile.KindEnvRemove, reconcile.KindEnvChange:
@@ -655,11 +604,19 @@ func mergeLiveApplied(old, new schema.Config, applied []reconcile.Change) schema
 			merged.Cron = new.Cron
 		case reconcile.KindNetworkAdd, reconcile.KindNetworkRemove:
 			merged.Network = new.Network
-		case reconcile.KindRepoChange, reconcile.KindCommandsChange:
-			// Both live inside Config.Repos; wholesale replace covers both.
-			merged.Repos = new.Repos
-		case reconcile.KindVolumeChange:
-			merged.Volumes = new.Volumes
+		case reconcile.KindCommandsChange:
+			// Only the commands: the repo's other fields, and a repo the
+			// baseline lacks, are a restart's to apply.
+			r, ok := merged.Repos[c.Repo]
+			if !ok {
+				continue
+			}
+			if !reposCopied {
+				merged.Repos = maps.Clone(merged.Repos)
+				reposCopied = true
+			}
+			r.Commands = new.Repos[c.Repo].Commands
+			merged.Repos[c.Repo] = r
 		case reconcile.KindTemplateChange:
 			svc, _ := merged.Services.Get(c.Service)
 			if newSvc, ok := new.Services.Get(c.Service); ok {

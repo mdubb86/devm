@@ -167,25 +167,6 @@ def test_refuses_a_project_whose_path_leaves_the_slot(rundir, tmp_path):
     assert (outside / PROJECT).exists()
 
 
-def test_a_read_only_mirror_is_opened_up_and_removed(rundir, monkeypatch):
-    # A Go module cache: read-only dirs, one not even listable.
-    mod = rundir / PROJECT / "Hello-World" / "go" / "pkg" / "mod"
-    (mod / "m@v1").mkdir(parents=True)
-    (mod / "m@v1" / "f.go").write_text("package m")
-    (mod / "sealed").mkdir()
-    (mod / "sealed" / "g").touch()
-    (mod / "m@v1").chmod(0o555)
-    (mod / "sealed").chmod(0o000)
-    mod.chmod(0o555)
-    _fake_teardown(monkeypatch, [])
-    try:
-        project_teardown.teardown_project("devm", rundir, PROJECT, timeout=1)
-        assert not (rundir / PROJECT).exists()
-    finally:
-        if (rundir / PROJECT).exists():
-            subprocess.run(["chmod", "-R", "u+rwX", str(rundir / PROJECT)])
-
-
 def test_an_interrupted_tests_project_logs_stay_as_evidence(rundir, monkeypatch):
     # A Ctrl-C or SIGTERM ends the session with fixtures torn down from
     # pytest_sessionfinish: the project is torn down, but nothing settles

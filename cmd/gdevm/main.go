@@ -5,8 +5,7 @@
 //
 // Subcommands:
 //
-//	devm resolve     <path>
-//	devm propose     [--reason <text>]
+//	devm propose
 //	devm run         <command>
 //	devm passthrough <duration> --reason <text>
 //	devm upgrade
@@ -16,8 +15,8 @@
 //	devm serve
 //	devm ssh-agent-bridge --sock <path> --mac-host <ip> --mac-port <int>
 //
-// Each subcommand reaches the Mac-side daemon over softnet (propose,
-// passthrough) or reads the local guest command manifest
+// Each subcommand reaches the Mac-side daemon over softnet (passthrough)
+// or reads the local guest command manifest
 // and re-execs bash (run). The per-subcommand main body is factored
 // into <sub>Main funcs so tests exercise them without spawning a
 // subprocess. `serve` is the exception: it's a long-running guest-side
@@ -39,8 +38,6 @@ func main() {
 	switch sub {
 	case "pop":
 		os.Exit(popMain(args))
-	case "resolve":
-		os.Exit(resolveMain(args))
 	case "propose":
 		os.Exit(proposeMain(args))
 	case "run":
@@ -81,11 +78,8 @@ Subcommands:
   pop          Open a file on the Mac. The daemon builds a filestash
                URL (or preview URL for HTML) and opens it in the Mac's
                default browser.
-  resolve      Print the Mac-side mirror path for a guest path. Exit 2
-               if the path is not inside any known workspace. Read-only:
-               the daemon performs a registry lookup and nothing else.
-  propose      Signal that a devm.yaml (or devm.me.yaml, devm.sh,
-               devm.me.sh) edit is ready for the Mac-side reviewer.
+  propose      Refuses: config is edited on the Mac, where devm
+               reconcile applies it.
   run          Invoke a named function from this project's command
                manifest. The function runs as a child of devm serve
                so its lifetime is independent of your shell. Flags:

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -64,10 +65,10 @@ type fakeStartOps struct {
 	sockErr error
 	// stopErr, when set, is stopVM's failure.
 	stopErr error
-	// terminateErr, when set, is terminateSessions' failure.
-	terminateErr error
-	// teardownFlushErr, when set, is the teardown flush's failure.
-	teardownFlushErr error
+	// deleteErr, when set, is deleteVM's failure.
+	deleteErr error
+	// mountErr, when set, is mountVolumes' failure.
+	mountErr error
 	// destroySteps, when set, is what destroyProjectSteps answers.
 	destroySteps []stopStep
 	// locked is whether lockProject's lock is held.
@@ -147,26 +148,13 @@ func (f *fakeStartOps) beginProvisioning(ctx context.Context, _ string) error {
 	return nil
 }
 
-func (f *fakeStartOps) volumeSync(ctx context.Context, _, _ string) ([]string, error) {
-	f.record(ctx, "volumeSync")
-	return []string{"devm-proj-ws"}, nil
+func (f *fakeStartOps) mountVolumes(ctx context.Context, _, _ string) error {
+	f.record(ctx, "mountVolumes")
+	return f.mountErr
 }
 
 func (f *fakeStartOps) repoClone(ctx context.Context, _, _ string) error {
 	f.record(ctx, "repoClone")
-	return nil
-}
-
-func (f *fakeStartOps) flushProject(ctx context.Context, _ string, purpose FlushProjectPurpose) error {
-	switch purpose {
-	case FlushForInitialSync:
-		f.record(ctx, "flushProject(initial)")
-	case FlushBeforeTeardownPurpose:
-		f.record(ctx, "flushProject(teardown)")
-		return f.teardownFlushErr
-	default:
-		return fmt.Errorf("unknown purpose %q", purpose)
-	}
 	return nil
 }
 
@@ -182,14 +170,9 @@ func (f *fakeStartOps) stopVM(ctx context.Context, _ string, destroy bool) error
 	return f.stopErr
 }
 
-func (f *fakeStartOps) terminateSessions(ctx context.Context, _ string) error {
-	f.record(ctx, "terminateSessions")
-	return f.terminateErr
-}
-
 func (f *fakeStartOps) deleteVM(ctx context.Context, _ string) error {
 	f.record(ctx, "deleteVM")
-	return nil
+	return f.deleteErr
 }
 
 func (f *fakeStartOps) lockProject(string) func() {
@@ -222,12 +205,6 @@ func (f *fakeStartOps) destroyProjectSteps() []stopStep {
 		{label: stopVMLabel, run: func(ctx context.Context, name string) error {
 			if err := f.stopVM(ctx, name, true); err != nil {
 				return fmt.Errorf("stop VM %s: %w", name, err)
-			}
-			return nil
-		}},
-		{label: "terminating sync sessions", failLater: true, run: func(ctx context.Context, name string) error {
-			if err := f.terminateSessions(ctx, name); err != nil {
-				return fmt.Errorf("terminate mutagen sessions: %w", err)
 			}
 			return nil
 		}},
@@ -431,13 +408,13 @@ func TestHostStartColdStartOrder(t *testing.T) {
 	assert.Nil(t, res.Error)
 	f.assertResultLast(t, res)
 	assert.Equal(t, []string{
-		"vmStatus", "approvedConfig", "startVM", "guest true", "requireIronProxyState", "RunBundle exec",
-		"beginProvisioning", "volumeSync", "repoClone", "flushProject(initial)",
+		"vmStatus", "approvedConfig", "startVM", "guest true", "requireIronProxyState", "mountVolumes",
+		"RunBundle exec", "beginProvisioning", "repoClone",
 		"RunUser exec", "endProvisioning", "RunEnforced exec",
 	}, f.log.list())
 	assert.Equal(t, []string{"starting up", "starting vm", "waiting for vm ready", "provisioning", "ready"}, f.steps())
 	assert.Equal(t, []string{
-		"RunBundle says hi", "::devm:stage:volume-sync::", "::devm:stage:repo-clone::",
+		"::devm:stage:volumes::", "RunBundle says hi", "::devm:stage:repo-clone::",
 		"RunUser says hi", "RunEnforced says hi",
 	}, f.lines())
 	var warnings []string
@@ -458,7 +435,46 @@ func TestHostStartColdStartOrder(t *testing.T) {
 	assert.Equal(t, "fp-test", baseline.BundleFingerprint)
 	assert.Equal(t, []string{"127.42.0.7"}, f.ops.addresses(), "startVM is given the request's address")
 	assert.Equal(t, f.req.MacCwd, baseline.MacCwd)
-	assert.Equal(t, []string{"devm-proj-ws"}, baseline.ExpectedSessionLabels)
+}
+
+// The stage markers of a start, as the CLI shows them: the volumes are
+// mounted before the bundle writes into the guest, then the repos are
+// cloned into them, then the user's stages.
+func TestProvision_StageOrder(t *testing.T) {
+	f := newStartFixture(t)
+	f.guest.onScript = func(_ context.Context, phase string, c guestexec.Command) (int, error) {
+		marker := map[string]string{"RunBundle": "bundle", "RunUser": "install", "RunEnforced": "services"}[phase]
+		_, err := io.WriteString(c.Stdout, "::devm:stage:"+marker+"::\n")
+		return 0, err
+	}
+
+	res := f.run(context.Background())
+
+	require.Equal(t, hostv1.StartState_START_STATE_SUCCEEDED, res.GetState(), "error: %s", res.GetError())
+	assert.Equal(t, []string{
+		"::devm:stage:volumes::", "::devm:stage:bundle::", "::devm:stage:repo-clone::",
+		"::devm:stage:install::", "::devm:stage:services::",
+	}, f.lines())
+	calls := f.log.list()
+	assert.Equal(t, []string{"mountVolumes", "RunBundle exec", "beginProvisioning", "repoClone", "RunUser exec"},
+		calls[slices.Index(calls, "mountVolumes"):slices.Index(calls, "RunUser exec")+1])
+}
+
+// A volumes stage that fails stops the start before the bundle writes
+// into the guest, any repo is cloned or any user stage runs, and names
+// the stage.
+func TestProvision_VolumesFailureStopsTheStart(t *testing.T) {
+	f := newStartFixture(t)
+	f.ops.mountErr = errors.New("volumes: mount script exit 1: volume data: disk /dev/vdb is missing")
+
+	res := f.run(context.Background())
+
+	require.Equal(t, hostv1.StartState_START_STATE_FAILED, res.GetState())
+	assert.Equal(t, "volumes: mount script exit 1: volume data: disk /dev/vdb is missing", res.GetError(), "the stage is named once")
+	calls := f.log.list()
+	assert.NotContains(t, calls, "RunBundle exec")
+	assert.NotContains(t, calls, "repoClone")
+	assert.NotContains(t, calls, "RunUser exec")
 }
 
 func TestHostStartAdoptInPlace(t *testing.T) {
@@ -471,7 +487,7 @@ func TestHostStartAdoptInPlace(t *testing.T) {
 	require.Equal(t, hostv1.StartState_START_STATE_SUCCEEDED, res.GetState(), "error: %s", res.GetError())
 	assert.Equal(t, []string{
 		"vmStatus", "probe devm.target", "probe dirty", "approvedConfig", "applyIronProxy", "requireIronProxyState",
-		"RunBundle exec", "beginProvisioning", "volumeSync", "repoClone", "flushProject(initial)",
+		"mountVolumes", "RunBundle exec", "beginProvisioning", "repoClone",
 		"RunUser exec", "endProvisioning", "RunEnforced exec",
 	}, f.log.list())
 	assert.Equal(t, []string{"starting up", "adopting running vm", "provisioning", "ready"}, f.steps())
@@ -506,9 +522,9 @@ func TestHostStartDirtyVMTornDownThenColdStart(t *testing.T) {
 	calls := f.log.list()
 	assert.Equal(t, []string{
 		"vmStatus", "probe devm.target", "probe dirty", "approvedConfig",
-		"stopVM(destroy=true)", "terminateSessions", "deleteVM",
+		"stopVM(destroy=true)", "deleteVM",
 		"startVM", "guest true",
-	}, calls[:9])
+	}, calls[:8])
 	assert.Equal(t, []string{"starting up", "recovering (teardown + fresh start)", "starting vm", "waiting for vm ready", "provisioning", "ready"}, f.steps())
 }
 
@@ -522,8 +538,8 @@ func TestHostStartNeverProvisionedRecreated(t *testing.T) {
 	require.Equal(t, hostv1.StartState_START_STATE_SUCCEEDED, res.GetState(), "error: %s", res.GetError())
 	calls := f.log.list()
 	assert.Equal(t, []string{
-		"vmStatus", "approvedConfig", "stopVM(destroy=true)", "terminateSessions", "deleteVM", "startVM", "guest true",
-	}, calls[:7])
+		"vmStatus", "approvedConfig", "stopVM(destroy=true)", "deleteVM", "startVM", "guest true",
+	}, calls[:6])
 	assert.Equal(t, []string{"starting up", "recreating (never finished provisioning)", "starting vm", "waiting for vm ready", "provisioning", "ready"}, f.steps())
 }
 
@@ -555,23 +571,23 @@ func TestHostStartRollbackFailureIsLoggedOnce(t *testing.T) {
 	errs := captureDaemonErrors(t)
 	f := newStartFixture(t)
 	f.guest.onScript = failRunUser
-	f.ops.terminateErr = errors.New("mutagen said no")
+	f.ops.deleteErr = errors.New("tart said no")
 
 	res := f.run(context.Background())
 
 	require.Equal(t, hostv1.StartState_START_STATE_FAILED, res.GetState())
-	assert.Contains(t, res.GetError(), "mutagen said no")
+	assert.Contains(t, res.GetError(), "tart said no")
 	logged := errs.String()
 	assert.Equal(t, 1, strings.Count(logged, "goroutine stack:"), logged)
 	assert.Contains(t, logged, "START_STATE_FAILED")
-	assert.Contains(t, logged, "mutagen said no")
+	assert.Contains(t, logged, "tart said no")
 }
 
 // A cancelled start is not an error, but a cleanup that failed is.
 func TestHostStartCancelWhoseCleanupFailedIsAnError(t *testing.T) {
 	errs := captureDaemonErrors(t)
 	f := newStartFixture(t)
-	f.ops.terminateErr = errors.New("mutagen said no")
+	f.ops.deleteErr = errors.New("tart said no")
 	ctx, cancel := context.WithCancel(context.Background())
 	f.guest.onScript = func(ctx context.Context, phase string, _ guestexec.Command) (int, error) {
 		if phase != "RunUser" {
@@ -587,7 +603,7 @@ func TestHostStartCancelWhoseCleanupFailedIsAnError(t *testing.T) {
 	logged := errs.String()
 	assert.Equal(t, 1, strings.Count(logged, "goroutine stack:"), logged)
 	assert.Contains(t, logged, "START_STATE_CANCELLED")
-	assert.Contains(t, logged, "mutagen said no")
+	assert.Contains(t, logged, "tart said no")
 }
 
 func TestHostStartCancelIsNotAnError(t *testing.T) {
@@ -637,7 +653,7 @@ func TestHostStartFailureTearsDownFreshVM(t *testing.T) {
 	require.NotNil(t, res.Error)
 	assert.True(t, strings.HasPrefix(*res.Error, "provision: "), *res.Error)
 	calls := f.log.list()
-	assert.Equal(t, []string{"RunUser exec", "endProvisioning", "flushProject(teardown)", "stopVM(destroy=true)", "terminateSessions", "deleteVM"}, calls[len(calls)-6:])
+	assert.Equal(t, []string{"RunUser exec", "endProvisioning", "stopVM(destroy=true)", "deleteVM"}, calls[len(calls)-4:])
 	baseline, err := ReadStateSnapshot(f.ident, startTestProject)
 	require.NoError(t, err)
 	assert.Nil(t, baseline, "the deleted VM's baseline is removed")
@@ -656,7 +672,7 @@ func TestHostStartFailurePreservesExistingDisk(t *testing.T) {
 
 	require.Equal(t, hostv1.StartState_START_STATE_FAILED, res.GetState())
 	calls := f.log.list()
-	assert.Equal(t, []string{"RunUser exec", "endProvisioning", "flushProject(teardown)", "stopVM(destroy=false)"}, calls[len(calls)-4:])
+	assert.Equal(t, []string{"RunUser exec", "endProvisioning", "stopVM(destroy=false)"}, calls[len(calls)-3:])
 	assert.NotContains(t, calls, "deleteVM")
 	baseline, err := ReadStateSnapshot(f.ident, startTestProject)
 	require.NoError(t, err)
@@ -677,7 +693,7 @@ func TestHostStartFailureRestrictsEgressBeforeStopping(t *testing.T) {
 
 	require.Equal(t, hostv1.StartState_START_STATE_FAILED, res.GetState())
 	calls := f.log.list()
-	assert.Equal(t, []string{"RunUser exec", "endProvisioning", "flushProject(teardown)", "stopVM(destroy=false)"}, calls[len(calls)-4:])
+	assert.Equal(t, []string{"RunUser exec", "endProvisioning", "stopVM(destroy=false)"}, calls[len(calls)-3:])
 	assert.True(t, f.ops.liveCtx["endProvisioning"], "egress is restricted on a live context")
 }
 
@@ -741,8 +757,8 @@ func TestHostStartCancelDuringProvisioningRollsBack(t *testing.T) {
 	require.NotNil(t, res.Stage)
 	assert.Equal(t, "provisioning", *res.Stage)
 	calls := f.log.list()
-	assert.Equal(t, []string{"RunUser exec", "endProvisioning", "flushProject(teardown)", "stopVM(destroy=true)", "terminateSessions", "deleteVM"}, calls[len(calls)-6:])
-	for _, call := range []string{"endProvisioning", "flushProject(teardown)", "stopVM(destroy=true)", "terminateSessions", "deleteVM"} {
+	assert.Equal(t, []string{"RunUser exec", "endProvisioning", "stopVM(destroy=true)", "deleteVM"}, calls[len(calls)-4:])
+	for _, call := range []string{"endProvisioning", "stopVM(destroy=true)", "deleteVM"} {
 		assert.True(t, f.ops.liveCtx[call], "%s runs with a live context", call)
 	}
 }
@@ -828,7 +844,7 @@ func reservedHostnameCfg(f *startFixture) schema.Config {
 }
 
 // vmChanges are the calls that boot, adopt, stop or delete a VM.
-var vmChanges = []string{"startVM", "applyIronProxy", "stopVM(destroy=true)", "stopVM(destroy=false)", "terminateSessions", "deleteVM", "flushProject(teardown)"}
+var vmChanges = []string{"startVM", "applyIronProxy", "stopVM(destroy=true)", "stopVM(destroy=false)", "deleteVM"}
 
 // A reserved hostname in the approved config is refused before the start
 // changes any VM: a running VM is never adopted, stopped or torn down,
@@ -924,7 +940,7 @@ func TestHostStartReservedHostnameAfterReapprovalRollsBack(t *testing.T) {
 	assert.Contains(t, *res.Error, `service "fileserver"`)
 	calls := f.log.list()
 	assert.NotContains(t, calls, "requireIronProxyState", "nothing is provisioned")
-	assert.Equal(t, []string{"stopVM(destroy=true)", "terminateSessions", "deleteVM"}, calls[len(calls)-3:])
+	assert.Equal(t, []string{"stopVM(destroy=true)", "deleteVM"}, calls[len(calls)-2:])
 }
 
 // transportThenOK fails its first command with a transport error, then

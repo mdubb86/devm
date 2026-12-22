@@ -10,8 +10,6 @@ from typing import Any
 
 import yaml
 
-from .mutagen_e2e import mirror_path
-
 
 # github.com/octocat/Hello-World is github's canonical demo repo: public,
 # tiny (a single README-ish file), and stable. Tests that need to observe
@@ -60,22 +58,6 @@ class Workspace:
         `Hello-World`, and every test that had computed the label from
         `path.name + "-repo"` silently broke). Read this instead."""
         return "Hello-World"
-
-    def volume_path(self, name: str | None = None) -> Path:
-        """Return the Mac-side volume storage path for a project volume.
-
-        name=None -> primary volume. The primary label is derived from
-        `bare_repo_url()` via `schema.BareCloneName`; for the current
-        fixture (github.com/octocat/Hello-World.git) that resolves to
-        `bare_repo_label()` = "Hello-World".
-
-        The path is helpers.mutagen_e2e.mirror_path's
-        <RuntimeDir>/<projectID>/<label>; projectID is the devm.yaml
-        project name, which equals vm_name here.
-        """
-        if name is None:
-            name = self.bare_repo_label()
-        return mirror_path(self.vm_name, name)
 
     def write_devmyaml(self, *, no_repo: bool = False, **sections: Any) -> None:
         """Write a fresh devm.yaml. Extra sections (install, services, env,
@@ -132,9 +114,10 @@ class Workspace:
                 "name": self.vm_name,
             },
         }
-        # git is a hard requirement in-guest for mutagen cold-start clone.
-        # Base image doesn't ship it yet; declare here so RunOpen apt-installs
-        # it before SetupVolumesPhase runs. Remove once the base image bakes git in.
+        # git is a hard requirement in-guest for the repo clone. Base
+        # image doesn't ship it yet; declare here so it is apt-installed
+        # before the repo-clone stage runs. Remove once the base image
+        # bakes git in.
         if not no_repo and "packages" not in sections:
             cfg["packages"] = ["git"]
         # bare_repo_url() points at github.com's canonical demo repo; guest

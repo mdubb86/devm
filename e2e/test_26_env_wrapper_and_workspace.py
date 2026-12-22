@@ -23,9 +23,6 @@ Pins, in one boot:
   - A user-declared `env:` kv (FROM_KIT_60) reaches install(), a
     service, and direct wrapper exec.
   - WORKSPACE reaches install(), a service, and direct wrapper exec.
-  - Workspace *contents* (not just the env var) reach the VM: a file
-    written into the primary repo's Mac-side mirror after start shows up
-    under $WORKSPACE in the guest once volume sync flushes.
 
 What this doesn't cover (tested elsewhere):
   - env reaching an already-running VM via live `devm reconcile` (no
@@ -42,7 +39,6 @@ import subprocess
 import pytest
 
 from helpers import COLD_START_TEST_TIMEOUT, Shell, stop_and_wait_stopped
-from helpers.mutagen_e2e import flush_all
 from helpers.tart import TartSandbox
 
 pytestmark = pytest.mark.devm
@@ -137,18 +133,6 @@ def test_env_and_workspace_propagation(workspace, devm, sandbox_name):
     assert r.ok, f"wrapper exec (FROM_KIT_60) failed: {r.stderr}"
     assert r.stdout == EXPECTED_KIT, (
         f"FROM_KIT_60 via with-devm-env was {r.stdout!r}"
-    )
-
-    # ---- workspace content visibility: Mac mirror -> guest. Written
-    # after cold start because volume sync refuses a primary mirror that
-    # is not yet a git checkout. ----
-    sentinel = workspace.volume_path() / "MOUNT_SENTINEL_56"
-    sentinel.write_text("present\n")
-    flush_all(workspace.vm_name)
-    r = tart_sandbox.exec_shell(f"cat {ws}/MOUNT_SENTINEL_56")
-    assert r.ok, f"workspace sentinel not visible at {ws}/MOUNT_SENTINEL_56: {r.stderr}"
-    assert r.stdout.strip() == "present", (
-        f"sentinel content unexpected: {r.stdout!r}"
     )
 
     # ---- Interactive shell checks: $WORKSPACE expansion in a cfg.Env

@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"syscall"
 	"testing"
-	"time"
 
 	"github.com/mdubb86/devm/internal/identity"
 	"github.com/mdubb86/devm/internal/route"
@@ -212,9 +211,13 @@ func TestApplyIronProxy_StopsAPresentButDownIronProxy(t *testing.T) {
 	writePreExistingIronProxyConfig(t, projectID, softnet.HostLoopIP, httpPort, httpsPort, dnsPort)
 
 	key := supervisor.Key{ProjectID: projectID, Role: supervisor.RoleProxy}
-	require.NoError(t, sup.Spawn(context.Background(), key, exec.Command("sh", "-c", "exit 1"), nil, discardOut()))
-	require.Eventually(t, func() bool { st := sup.Status(key); return st.Present && !st.Running },
-		900*time.Millisecond, 10*time.Millisecond, "the crashed iron-proxy is not down between runs")
+	backoff := supervisor.HoldRestartBackoffsForTest(t)
+	crash := filepath.Join(t.TempDir(), "crash")
+	require.NoError(t, sup.Spawn(context.Background(), key, exec.Command("sh", "-c", untilExists(crash)+"; exit 1"), nil, discardOut()))
+	create(t, crash)
+	backoff.WaitEntered(t)
+	st := sup.Status(key)
+	require.True(t, st.Present && !st.Running, "the crashed iron-proxy is not down between runs")
 
 	var presentAtSpawn bool
 	origSpawn := spawnIronProxyFn

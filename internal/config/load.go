@@ -132,8 +132,8 @@ func Parse(dir string, f schema.ConfigFiles) (schema.Config, error) {
 	// PersistentEnv, kit-env render) read the resolved cfg.Env.
 	//
 	// $WORKSPACE expands to the primary repo's GUEST path (e.g.
-	// /home/devm/<label>) — NOT the Mac cwd. Under mutagen-volumes the
-	// guest no longer mirrors the Mac's absolute path; every place
+	// /home/devm/<label>) — NOT the Mac cwd. The guest does not mirror
+	// the Mac's absolute path; every place
 	// $WORKSPACE surfaces is a guest-side context (devm.sh's install()/
 	// startup(), service envs) so it must resolve to a path the guest can
 	// chdir into. Repo-less projects fall back to /home/devm.
@@ -209,7 +209,7 @@ var ErrRefusedConfigFile = errors.New("config file refused")
 // MaxConfigFileBytes caps a config file devm reads. Real config files
 // are a few KiB and the largest devm.sh scripts tens of KiB; 1 MiB is
 // far past any of them, and bounds what one read can pull into the
-// daemon from a file the guest can write through the config sync.
+// daemon.
 const MaxConfigFileBytes = 1 << 20
 
 // ConfigFileTooLargeError means a config file is over MaxConfigFileBytes.
@@ -226,10 +226,9 @@ func (e *ConfigFileTooLargeError) Unwrap() error { return ErrRefusedConfigFile }
 
 // NotRegularFileError means a config file's directory entry is not a
 // regular file: a symlink, a directory, a FIFO or a device. devm reads
-// only regular files there. The config files sync both ways with the
-// guest, so a link would let the guest point a config name at another
-// file in the folder (a .env, .git/config) and have the daemon read it,
-// and show it for approval, under the config file's name.
+// only regular files there: a link would point a config name at another
+// file (a .env, .git/config) and have the daemon read it, and show it
+// for approval, under the config file's name.
 type NotRegularFileError struct {
 	Path string
 	Mode fs.FileMode

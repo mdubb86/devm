@@ -45,7 +45,8 @@ func TestFormatReconcileText_RecreatePending(t *testing.T) {
 	assert.Contains(t, out, "1 change(s) require recreate:\n  ~ base image\n")
 	assert.Contains(t, out, "Teardown + recreate sandbox?")
 	assert.Contains(t, out, "On approval reconcile deletes the VM and starts a fresh one")
-	assert.NotContains(t, out, "volume data", "synced repos and volumes live Mac-side and survive teardown")
+	assert.Contains(t, out, "everything on its disk outside its repos and volumes")
+	assert.NotContains(t, out, "volume data", "repos and volumes are disk images on the Mac that survive teardown")
 	assert.Contains(t, out, "Will hang up 1 active session")
 	assert.NotContains(t, out, "require restart")
 }

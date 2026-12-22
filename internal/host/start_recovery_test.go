@@ -52,7 +52,7 @@ func TestRecoverWithBaselineKeepsDisk(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{startTestProject}, recovered)
 
-	assert.Equal(t, []string{"endProvisioning", "flushProject(teardown)", "stopVM(destroy=false)"}, f.log.list())
+	assert.Equal(t, []string{"endProvisioning", "stopVM(destroy=false)"}, f.log.list())
 	assertRecovered(t, f, was)
 	baseline, err := ReadStateSnapshot(f.ident, startTestProject)
 	require.NoError(t, err)
@@ -67,7 +67,7 @@ func TestRecoverWithoutBaselineTearsDown(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{startTestProject}, recovered)
 
-	assert.Equal(t, []string{"endProvisioning", "flushProject(teardown)", "stopVM(destroy=true)", "terminateSessions", "deleteVM"}, f.log.list())
+	assert.Equal(t, []string{"endProvisioning", "stopVM(destroy=true)", "deleteVM"}, f.log.list())
 	assertRecovered(t, f, was)
 }
 

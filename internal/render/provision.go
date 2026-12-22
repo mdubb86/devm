@@ -19,7 +19,7 @@ const (
 // needs baked in. The daemon builds this from schema.Config, then
 // RenderProvisionBundleScript/RenderProvisionUserScript/
 // RenderProvisionEnforcedScript turn it into the three bash scripts run
-// around mutagen sync setup and the softnet ENFORCED flip.
+// around the volume and repo stages and the softnet ENFORCED flip.
 type ProvisionScriptInput struct {
 	FirstBoot bool
 	Packages  []string // apt packages (first boot only)
@@ -91,12 +91,12 @@ const DefaultStepTimeoutSeconds = 600
 const serviceHealthPollSeconds = 10
 
 // RenderProvisionBundleScript composes the bundle-extract prerequisites that
-// must be in place before mutagen sync can run: the in-progress marker
+// must be in place before the volume and repo stages run: the in-progress marker
 // WRITE, extraction of the devm bundle tar (piped in on stdin) to /opt/devm,
-// running its install.sh (CA install, PATH symlinks, mutagen-agent, systemd
+// running its install.sh (CA install, PATH symlinks, systemd
 // units, ssh material), and the unconditional guest-nft flush. It is
 // delivered as `bash -c '<this>'` with the bundle tar on stdin, run while
-// softnet is OPEN — before mutagen sync setup and before
+// softnet is OPEN — before the volume and repo stages and before
 // RenderProvisionUserScript. Always executed, every boot: install.sh is
 // idempotent (cmp -s guards), and the nft flush must clear the base image's
 // policy-drop lock regardless of whether this boot has any user-phase work.
@@ -124,7 +124,7 @@ func RenderProvisionBundleScript(in ProvisionScriptInput) []byte {
 	// (2) extract the bundle (tar on stdin) and run the extractor for CA/symlinks
 	p("sudo mkdir -p %s", guestpath.Root)
 	p("sudo tar -xC %s", guestpath.Root)  // consumes stdin
-	p("sudo %s", guestpath.InstallScript) // CA install + PATH symlink + mutagen-agent
+	p("sudo %s", guestpath.InstallScript) // CA install + PATH symlink
 
 	// The base image bakes a policy-drop nftables lock (image/builder.go's
 	// nftables-locked.conf) into every fresh clone. softnet is the egress
@@ -149,8 +149,8 @@ func RenderProvisionBundleScript(in ProvisionScriptInput) []byte {
 // provisioning: packages, install:, the docker feature, template
 // installation, and startup:. It is delivered as `bash -c '<this>'` with NO
 // stdin — RenderProvisionBundleScript already extracted /opt/devm and ran
-// install.sh — run while softnet is still OPEN, after mutagen sync has
-// hydrated the workspace and before the ENFORCED flip. Stages are marked
+// install.sh — run while softnet is still OPEN, after the repo stage has
+// cloned the workspace and before the ENFORCED flip. Stages are marked
 // with `::devm:stage:<name>::` on stdout; the daemon parses them to drive
 // the spinner AND to classify a failure by the stage it reached. `set -eo
 // pipefail` makes any failing command abort the script immediately.

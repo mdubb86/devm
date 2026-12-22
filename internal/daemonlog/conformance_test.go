@@ -28,7 +28,6 @@ var stdlibLogAllowed = map[string]reviewedSite{
 var literalContexts = map[string]reviewedSite{
 	"internal/host/folder_binding.go:DaemonFolderSkip":               {1, "the folder-binding scan skips a record of any folder, not the caller's project's; its callback takes no context"},
 	"internal/host/host_watch.go:watcherDropped":                     {1, "daemon-wide watch stream; takes no context"},
-	"internal/host/mutagen.go:startDetached":                         {2, "the mutagen daemon's wait goroutine: daemon-wide, no request"},
 	"internal/host/proxy.go:ProxyServer.StartLANListener":            {1, "the daemon-wide LAN listener's serve loop serves every project and outlives the request that bound it"},
 	"internal/host/softnet_reap.go:reapOrphanSoftnets":               {9, "startup reap of softnets no project owns"},
 	"internal/host/softnet_reap.go:removeKilledSoftnetSock":          {6, "startup reap of softnets no project owns"},

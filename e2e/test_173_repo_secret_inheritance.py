@@ -46,7 +46,6 @@ def test_secrets_declared_independently_per_entry(devm, workspace):
             "secondary": {
                 "url": "https://example.test/team/proj-b.git",
                 "secret": "s2",
-                "volume": True,
             },
         },
     )

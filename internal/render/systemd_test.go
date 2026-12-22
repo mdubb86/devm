@@ -27,7 +27,7 @@ func TestRenderService_ExecFuncEmitsWrapper(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "/opt/devm/service-wrappers/worker.sh", wrapperPath)
 	assert.Contains(t, string(unit), "ExecStart=/opt/devm/service-wrappers/worker.sh")
-	assert.Contains(t, string(wrapperBody), `source "/home/devm/devm.sh"`)
+	assert.Contains(t, string(wrapperBody), `source "/opt/devm/devm.sh"`)
 	assert.Contains(t, string(wrapperBody), "run-worker")
 }
 

@@ -3,20 +3,16 @@
 Pins:
 1. Cold-start with `repos.main:` clones into the guest at
    `/home/devm/<label>/` (label defaults to the bare-clone name derived
-   from the URL -- the fixture's default `repos:` block points at a
-   hermetic local `file://` bare repo).
-2. The guest sees the cloned content there.
-3. After a `mutagen sync flush`, the Mac-side mirror at
-   `~/Library/Application Support/devm-e2e/<project>/<label>/` is
-   populated with the same content -- proof the mutagen session is
-   actually wired up, not just that the guest-side clone ran.
-4. A `commands.<name>.startup: true` command fires post-hydration and
-   its output is visible both in the guest and, after a flush, in the
-   Mac mirror.
+   from the URL).
+2. The guest sees the cloned content there, and install() already sees
+   it.
+3. A `commands.<name>.startup: true` command fires post-hydration and
+   its output is visible in the guest.
+4. The clone lives on the repo's own volume image, named for the
+   `repos:` key, under the project's volumes directory.
 
 There's no `.vm` symlink and no live bind mount at the Mac cwd: the
-guest path and the Mac cwd are independent, connected only by
-mutagen's two-way sync.
+guest path and the Mac cwd are independent.
 """
 from __future__ import annotations
 import subprocess
@@ -24,7 +20,7 @@ import subprocess
 import pytest
 import yaml
 
-from helpers.mutagen_e2e import entity_sessions, mirror_path, sync_flush
+from helpers.slot import RUNTIME_DIR
 
 pytestmark = pytest.mark.devm
 
@@ -45,8 +41,8 @@ def test_repo_workspace_cold_start(devm, workspace, sandbox_name):
         "#!/usr/bin/env bash\n"
         "set -eo pipefail\n"
         "install() {\n"
-        # This install() step reads a file that only exists once mutagen
-        # has hydrated $WORKSPACE with the cloned repo. If cold-start ran
+        # This install() step reads a file that only exists once the
+        # repo is cloned into $WORKSPACE. If cold-start ran
         # install() before hydration finished, this fails and `devm
         # start` exits non-zero -- the return-code check below is the
         # ordering proof. README ships in the hello-world bare repo.
@@ -96,17 +92,5 @@ def test_repo_workspace_cold_start(devm, workspace, sandbox_name):
         f"github.com; got: {cfg.get('network')!r}"
     )
 
-    # Mac mirror populated after a flush.
-    sessions = entity_sessions(workspace.vm_name, label)
-    assert len(sessions) == 1, f"expected exactly one session for {label!r}, got {sessions}"
-    r = sync_flush(sessions[0]["identifier"])
-    assert r.returncode == 0, f"mutagen sync flush failed:\n{r.stderr}"
-
-    mirror = mirror_path(workspace.vm_name, label)
-    assert (mirror / "README").exists(), (
-        f"primary Mac mirror {mirror} missing cloned README"
-    )
-
-    # Mac mirror sees the sentinel too (proves the command ran under the
-    # sync-completed workspace, not on an unsynced empty dir).
-    assert (mirror / "startup-sentinel").exists()
+    image = RUNTIME_DIR / workspace.vm_name / "volumes" / "main.img"
+    assert image.is_file(), f"no volume image for repos.main at {image}"

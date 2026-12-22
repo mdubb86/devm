@@ -806,13 +806,9 @@ func newUninstallCmd(cfg identity.Config) *cobra.Command {
 	}
 }
 
-// removeRuntimeDir deletes cfg's runtime dir once the mutagen daemon
-// that runs out of it has stopped. The privileged script has already
-// booted the devm daemon out, so nothing starts another one.
+// removeRuntimeDir deletes cfg's runtime dir. The privileged script has
+// already booted the devm daemon out, so nothing writes to it again.
 func removeRuntimeDir(cfg identity.Config) error {
-	if err := host.StopMutagenDaemonByLock(cfg); err != nil {
-		return fmt.Errorf("stop mutagen daemon before removing the runtime dir: %w", err)
-	}
 	runtimeDir := cfg.RuntimeDir()
 	if err := os.RemoveAll(runtimeDir); err != nil {
 		return fmt.Errorf("remove runtime dir %s: %w", runtimeDir, err)
@@ -1052,8 +1048,7 @@ var restartServiceFn = func() error { return runKardianosUnderSudo("restart") }
 
 // restartServeTimeout bounds how long `devm service restart` waits for
 // the new daemon to answer: it serves only after its startup adoption
-// pass, which stops the previous mutagen daemon (up to its 10 s stop
-// grace) among other steps.
+// pass.
 var restartServeTimeout = 60 * time.Second
 
 // healthChecker is the part of *client.Client waitDaemonServing uses.

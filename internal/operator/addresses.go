@@ -65,7 +65,7 @@ func loadAddressBook(cfg identity.Config) (*addressBook, error) {
 	pool := cfg.PoolIPs()
 	owner := make(map[string]string, len(addrs))
 	for _, project := range slices.Sorted(maps.Keys(addrs)) {
-		if err := projectname.ValidID(project); err != nil {
+		if err := projectname.ValidProjectName(project); err != nil {
 			return nil, fmt.Errorf("address book %s: %w", path, err)
 		}
 		ip := addrs[project]
@@ -85,7 +85,7 @@ func loadAddressBook(cfg identity.Config) (*addressBook, error) {
 // address when it has none. Fails when the pool is exhausted, and for a
 // project name the book could not load back.
 func (b *addressBook) allocate(project string) (string, error) {
-	if err := projectname.ValidID(project); err != nil {
+	if err := projectname.ValidProjectName(project); err != nil {
 		return "", fmt.Errorf("address book: %w", err)
 	}
 	b.mu.Lock()

@@ -353,7 +353,7 @@ func newAddressKeeper(book *addressBook, view *operatorView, listeners listenerH
 // bound. A project name the host would refuse is a
 // *operatorBadRequest, and the book never sees it.
 func (k *addressKeeper) begin(project string) (ip string, end func(settled *uint64), err error) {
-	if err := projectname.ValidSessionProject(project); err != nil {
+	if err := projectname.ValidProjectName(project); err != nil {
 		return "", nil, &operatorBadRequest{Err: err}
 	}
 	k.mu.Lock()

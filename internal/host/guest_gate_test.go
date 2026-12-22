@@ -43,30 +43,6 @@ var missingAppliedConfigs = []struct {
 	}},
 }
 
-func TestPropose_GuestGateFailsClosedWithoutAppliedConfig(t *testing.T) {
-	for _, tc := range missingAppliedConfigs {
-		t.Run(tc.name, func(t *testing.T) {
-			logs := captureDaemonErrors(t)
-			h, cfg, cache := buildProposeHandler(t)
-			macCwd := t.TempDir()
-			require.NoError(t, os.WriteFile(filepath.Join(macCwd, "devm.yaml"), []byte(validDevmYAML), 0o644))
-			cache.AddProject("proj")
-			cache.SetMacCwd("proj", macCwd)
-			tc.setup(t, cfg)
-
-			rr := postPropose(h, "/propose", map[string]any{"reason": "x"})
-
-			assert.Equal(t, http.StatusForbidden, rr.Code, "body: %s", rr.Body.String())
-			assert.Contains(t, rr.Body.String(), "cannot read the applied config to check guest.propose")
-			assert.Contains(t, rr.Body.String(), "devm reconcile")
-			assert.Contains(t, logs.String(), "guest.propose gate for proj")
-			_, ok, err := ReadLastProposal(cfg, "proj")
-			require.NoError(t, err)
-			assert.False(t, ok, "a refused proposal must not write attribution")
-		})
-	}
-}
-
 func TestPassthroughReq_GuestGateFailsClosedWithoutAppliedConfig(t *testing.T) {
 	for _, tc := range missingAppliedConfigs {
 		t.Run(tc.name, func(t *testing.T) {
@@ -91,23 +67,18 @@ func TestPassthroughReq_GuestGateFailsClosedWithoutAppliedConfig(t *testing.T) {
 	}
 }
 
-// TestGuestGates_GuestEditToWorkingCopyDoesNotOpenGate pins that the
-// gates read the config as last applied to the sandbox: a guest that
-// rewrites the synced devm.yaml to enable a gate is still refused.
-func TestGuestGates_GuestEditToWorkingCopyDoesNotOpenGate(t *testing.T) {
+// TestGuestGates_WorkingCopyEditDoesNotOpenGate pins that the gates
+// read the config as last applied to the sandbox: a devm.yaml edited to
+// enable a gate, but not applied, is still refused.
+func TestGuestGates_WorkingCopyEditDoesNotOpenGate(t *testing.T) {
 	off := false
-	const opened = "project:\n  name: myproj\nguest:\n  propose: true\n  passthrough: true\n"
+	const opened = "project:\n  name: myproj\nguest:\n  passthrough: true\n"
 
-	ph, cfg, cache := buildProposeHandler(t)
-	writeAppliedGuest(t, cfg, schema.Guest{Propose: &off, Passthrough: &off})
+	th, cfg, cache := buildPassthroughHandler(t)
+	writeAppliedGuest(t, cfg, schema.Guest{Passthrough: &off})
 	writeMacCwdFile(t, cache, "devm.yaml", opened)
 
-	rr := postPropose(ph, "/propose", map[string]any{"reason": "x"})
-	assert.Equal(t, http.StatusForbidden, rr.Code, "body: %s", rr.Body.String())
-	assert.Contains(t, rr.Body.String(), "guest.propose is disabled")
-
-	th := handlePassthroughRequestForProject(cfg, cache, "proj")
-	rr = postPassthrough(th, map[string]any{"reason": "x", "duration_seconds": 60})
+	rr := postPassthrough(th, map[string]any{"reason": "x", "duration_seconds": 60})
 	assert.Equal(t, http.StatusForbidden, rr.Code, "body: %s", rr.Body.String())
 	assert.Contains(t, rr.Body.String(), "guest.passthrough is disabled")
 }
@@ -157,46 +128,6 @@ func TestGuestGates_ReconcileAppliesGateChange(t *testing.T) {
 	assert.Equal(t, http.StatusAccepted, rr.Code, "body: %s", rr.Body.String())
 }
 
-// TestPropose_GuestListenerIgnoresClaimedMacSource pins that the source of
-// a proposal comes from the listener that received it: a guest that
-// claims "source": "mac" is still gated by guest.propose and, when
-// allowed, recorded as the guest.
-func TestPropose_GuestListenerIgnoresClaimedMacSource(t *testing.T) {
-	h, cfg, cache := buildProposeHandler(t)
-	off := false
-	writeAppliedGuest(t, cfg, schema.Guest{Propose: &off})
-	writeMacCwdFile(t, cache, "devm.yaml", validDevmYAML)
-
-	rr := postPropose(h, "/propose", map[string]any{"source": "mac", "reason": "x"})
-	assert.Equal(t, http.StatusForbidden, rr.Code, "body: %s", rr.Body.String())
-	assert.Contains(t, rr.Body.String(), "guest.propose is disabled")
-
-	writeAppliedGuest(t, cfg, schema.Guest{})
-	rr = postPropose(h, "/propose", map[string]any{"source": "mac", "reason": "x"})
-	require.Equal(t, http.StatusOK, rr.Code, "body: %s", rr.Body.String())
-	meta, ok, err := ReadLastProposal(cfg, "proj")
-	require.NoError(t, err)
-	require.True(t, ok)
-	assert.Equal(t, "guest", meta.Source)
-}
-
-// TestPropose_GuestListenerNeverUsesBodyCwdAsMacPath pins that a guest's
-// cwd is attribution only: with no Mac cwd known for the project, a
-// guest request naming a real Mac directory (and claiming to be the Mac)
-// fails the precondition instead of scanning that directory.
-func TestPropose_GuestListenerNeverUsesBodyCwdAsMacPath(t *testing.T) {
-	h, cfg, _ := buildProposeHandler(t)
-	macDir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(macDir, "devm.yaml"), []byte(validDevmYAML), 0o644))
-
-	rr := postPropose(h, "/propose", map[string]any{"source": "mac", "cwd": macDir})
-
-	assert.Equal(t, http.StatusPreconditionFailed, rr.Code, "body: %s", rr.Body.String())
-	_, ok, err := ReadLastProposal(cfg, "proj")
-	require.NoError(t, err)
-	assert.False(t, ok)
-}
-
 // TestPassthroughReq_RecordsGuestWhateverTheBodyClaims pins that the
 // guest-API passthrough request is always recorded as the guest's.
 func TestPassthroughReq_RecordsGuestWhateverTheBodyClaims(t *testing.T) {
@@ -213,8 +144,8 @@ func TestPassthroughReq_RecordsGuestWhateverTheBodyClaims(t *testing.T) {
 }
 
 // TestGuestGates_ReconcileOfUnapprovedWorkingCopyLeavesGate pins that a
-// reconcile of a working copy that drifted from the approval — e.g. a
-// guest edit synced to the Mac — is refused and leaves the gate as it
+// reconcile of a working copy that drifted from the approval — e.g. an
+// edit made after it — is refused and leaves the gate as it
 // was applied.
 func TestGuestGates_ReconcileOfUnapprovedWorkingCopyLeavesGate(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())

@@ -1,12 +1,11 @@
 """210: cold-start hydration clones the primary repo IN THE GUEST.
 
-The mutagen-volumes model hydrates repos entirely inside the guest:
-`CloneRepoInGuest` (internal/host/mutagen_cold_start.go) runs
-`git clone <URL> /home/devm/<label>` as the guest's devm user during
-the begin-provisioning window — softnet is FORWARDING (iron-proxy in
-the path) with authority in passthrough mode; the clone reaches origin
-through iron-proxy, with the secrets transform available for private
-repos though not needed for Hello-World.
+Repos are hydrated entirely inside the guest: the start runs
+`git clone <URL> /home/devm/<label>` as the guest's devm user into the
+repo's empty volume during the begin-provisioning window — softnet is
+FORWARDING (iron-proxy in the path) with authority in passthrough mode;
+the clone reaches origin through iron-proxy, with the secrets transform
+available for private repos though not needed for Hello-World.
 
 Pins:
   - `.git` exists in the guest at `/home/devm/<label>/` after
@@ -23,8 +22,6 @@ from __future__ import annotations
 import subprocess
 
 import pytest
-
-from helpers.mutagen_e2e import mirror_path
 
 pytestmark = pytest.mark.devm
 
@@ -59,14 +56,4 @@ def test_cold_start_guest_clone(devm, workspace):
     assert r.returncode == 0, r.stderr.decode()
     assert "README" in r.stdout.decode(), (
         f"expected README in cloned tree; got:\n{r.stdout.decode()}"
-    )
-
-    # The Mac-side mirror is already populated by the time `devm start`
-    # returns -- WaitForInitialSync blocks start on the initial sync
-    # completing, so no manual `sync flush` is needed here.
-    mirror = mirror_path(workspace.vm_name, label)
-    assert (mirror / "README").exists(), (
-        f"Mac mirror {mirror} missing cloned README right after "
-        f"`devm start` returned -- WaitForInitialSync should have "
-        f"already brought it in sync"
     )

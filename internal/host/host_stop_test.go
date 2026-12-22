@@ -16,7 +16,6 @@ import (
 
 	"github.com/mdubb86/devm/internal/hostapi/hostv1"
 	"github.com/mdubb86/devm/internal/identity"
-	"github.com/mdubb86/devm/internal/mutagen"
 	"github.com/mdubb86/devm/internal/route"
 	"github.com/mdubb86/devm/internal/sandbox/tart"
 	"github.com/mdubb86/devm/internal/schema"
@@ -193,10 +192,10 @@ func TestStopProject_DestroyWithoutDropRoutesKeepsReservedRoutes(t *testing.T) {
 // runs.
 func TestDestroyProjectSteps_Order(t *testing.T) {
 	assert.Equal(t, []string{
-		stopVMLabel, "terminating sync sessions", "deleting the vm", "removing the baseline",
+		stopVMLabel, "deleting the vm", "removing the baseline",
 		"removing the last start", "releasing the folder", "removing ssh keys", "removing leftover files",
 	}, destroyLabels())
-	assert.Equal(t, []string{stopVMLabel, "terminating sync sessions", "deleting the vm", "removing the baseline"}, destroyLabels()[:vmTeardownSteps])
+	assert.Equal(t, []string{stopVMLabel, "deleting the vm", "removing the baseline"}, destroyLabels()[:vmTeardownSteps])
 }
 
 func TestStopProject_CancelsRunningStartFirst(t *testing.T) {
@@ -446,30 +445,11 @@ func TestStopProject_StepFailureStopsTheTeardown(t *testing.T) {
 
 	require.Equal(t, hostv1.StopState_STOP_STATE_FAILED, res.GetState())
 	assert.Equal(t, "disk full", res.GetError())
-	assert.Equal(t, destroyLabels()[:3], res.GetStepsDone())
+	assert.Equal(t, destroyLabels()[:2], res.GetStepsDone())
 	assert.NotContains(t, f.ops.Calls(), "step:removing the last start")
 }
 
-// Sessions the teardown could not terminate fail it, but only after
-// every other step has run.
-func TestStopProject_SessionTerminationFailureFailsAfterCleanup(t *testing.T) {
-	f := newStopFixture(t)
-	f.ops.StepErr = map[string]error{"terminating sync sessions": errors.New("session devm-proj-ws left")}
-
-	_, res := f.stop(t, &hostv1.StopProjectRequest{Project: stopTestProject, Destroy: true})
-
-	require.Equal(t, hostv1.StopState_STOP_STATE_FAILED, res.GetState())
-	assert.Equal(t, "session devm-proj-ws left", res.GetError())
-	var want []string
-	for _, label := range destroyLabels() {
-		if label != "terminating sync sessions" {
-			want = append(want, label)
-		}
-	}
-	assert.Equal(t, want, res.GetStepsDone())
-}
-
-// A plain stop never terminates sessions or deletes anything.
+// A plain stop never deletes anything.
 func TestStopProject_PreserveRunsNoTeardownStep(t *testing.T) {
 	f := newStopFixture(t)
 
@@ -548,7 +528,7 @@ func TestStopProject_RefusedWhileAStopRuns(t *testing.T) {
 }
 
 // invalidProjectText is the host's rejection of the project name "p,x".
-const invalidProjectText = `invalid project name "p,x": "p,x" must be letters, digits, '-', '_' or '.', starting and ending with a letter or digit`
+const invalidProjectText = `invalid project name "p,x": "p,x" must be letters, digits and '-', starting and ending with a letter or digit`
 
 func TestStopProject_InvalidProjectIsInvalidArgument(t *testing.T) {
 	f := newStopFixture(t)
@@ -677,15 +657,14 @@ func TestStartRollback_UsesSharedSteps(t *testing.T) {
 
 	require.Equal(t, hostv1.StartState_START_STATE_FAILED, res.GetState())
 	calls := f.log.list()
-	assert.Equal(t, []string{"flushProject(teardown)", "shared:a", "shared:b", "shared:c", "shared:d"}, calls[len(calls)-5:])
-	assert.NotContains(t, calls, "shared:e")
+	assert.Equal(t, []string{"endProvisioning", "shared:a", "shared:b", "shared:c"}, calls[len(calls)-4:])
+	assert.NotContains(t, calls, "shared:d")
 	assert.False(t, f.ops.holdsLock())
 }
 
 // realDestroyOps is ProjectOps over routes (nil: none) and a tart that
 // lists no VM and says any VM it is asked to delete does not exist, with
-// no mutagen session and no VM process: everything the teardown removes
-// is already gone.
+// no VM process: everything the teardown removes is already gone.
 func realDestroyOps(t *testing.T, routes *route.Routes) *ProjectOps {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "tart-fake")
@@ -694,13 +673,9 @@ func realDestroyOps(t *testing.T, routes *route.Routes) *ProjectOps {
 	tr := tart.New()
 	tr.Path = bin
 
-	origStopPhase := mutagenStopPhaseFn
-	t.Cleanup(func() { mutagenStopPhaseFn = origStopPhase })
-	mutagenStopPhaseFn = func(context.Context, identity.Config, string, bool) error { return nil }
 	origStopProcess := stopVMProcessFn
 	t.Cleanup(func() { stopVMProcessFn = origStopProcess })
 	stopVMProcessFn = func(context.Context, *supervisor.Supervisor, vmStopper, string) error { return nil }
-	useFakeExec(t, fakeExecSpec{Stdout: map[string]string{"sync list": "[]\n"}})
 
 	return NewProjectOps(identity.Prod, supervisor.New(), tr, 0, NewProjectLocks(), nil, routes, NewStateCache(), nil)
 }
@@ -784,25 +759,6 @@ func TestReapPerProjectArtifacts_FailureIsAWarning(t *testing.T) {
 		func(string) {}, func(string) {})
 	assert.NoError(t, runErr)
 	assert.Equal(t, []string{"removing leftover files"}, done)
-}
-
-// A teardown's session termination acts on its daemon's identity: an e2e
-// teardown removes the e2e slot's session configs and never the prod
-// slot's.
-func TestTerminateSessions_UsesTheDaemonsIdentity(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	useFakeExec(t, fakeExecSpec{Stdout: map[string]string{"sync list": "[]\n"}})
-	paths := map[string]string{}
-	for _, ident := range []identity.Config{identity.E2E, identity.Prod} {
-		path := mutagen.ConfigFilePath(filepath.Join(ident.RuntimeDir(), "mutagen", "sessions"), stopTestProject, "app")
-		require.NoError(t, mutagen.WriteConfigFile(path, mutagen.ComposeConfig(nil)))
-		paths[ident.Name] = path
-	}
-
-	require.NoError(t, (&ProjectOps{cfg: identity.E2E}).terminateSessions(t.Context(), stopTestProject))
-
-	assert.NoFileExists(t, paths[identity.E2E.Name])
-	assert.FileExists(t, paths[identity.Prod.Name])
 }
 
 // A step's warning reaches the daemon's error log while the CLI is

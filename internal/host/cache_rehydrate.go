@@ -9,21 +9,15 @@ import (
 
 // rehydrateCacheFromStateSnapshots restores per-project cache fields
 // from persisted StateSnapshot files on daemon-restart adopt. Only
-// fields that were written once at startVM or volumeSync time
-// and never re-derived by the watchdog need this — everything the
-// watchdog reconciles (VMState, IronProxyHealth, ApproveState) and
-// everything the mutagen-monitor subscriber owns (MutagenHealth) gets
-// refreshed on the next RunOnce / tick and doesn't belong here.
+// fields that were written once at startVM time and never re-derived
+// by the watchdog need this — everything the watchdog reconciles
+// (VMState, IronProxyHealth, ApproveState) gets refreshed on the next
+// RunOnce and doesn't belong here.
 //
-// Currently that's MacCwd and ExpectedSessionLabels. MacCwd, because
-// the propose/passthrough/approve handlers reject requests with 412
-// "project not started" when it's empty, so a running-VM project whose
-// daemon was restarted becomes silently unusable for guest-initiated
-// flows without this rehydrate. ExpectedSessionLabels, because the
-// mutagen monitor's missing-session detection and the monitor-exit
-// aggregate-fail path both diff against the expected set — without it,
-// an adopted-running project's sessions aren't noticed as missing until
-// the user next runs `devm start`.
+// Currently that's MacCwd: the passthrough/approve handlers reject
+// requests with 412 "project not started" when it's empty, so a
+// running-VM project whose daemon was restarted becomes silently
+// unusable for guest-initiated flows without this rehydrate.
 //
 // Best-effort per project: a missing or unparseable snapshot logs and
 // the project keeps running with the fields unset — the user recovers
@@ -42,9 +36,6 @@ func rehydrateCacheFromStateSnapshots(ctx context.Context, cfg identity.Config, 
 		}
 		if snap.MacCwd != "" {
 			cache.SetMacCwd(id, snap.MacCwd)
-		}
-		if snap.ExpectedSessionLabels != nil {
-			cache.SetMutagenExpectedLabels(id, snap.ExpectedSessionLabels)
 		}
 	}
 }

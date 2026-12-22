@@ -76,7 +76,7 @@ func TestStopRelay_PreviewStopCancel(t *testing.T) {
 
 // A project name the host rejects is a 400 carrying its reason.
 func TestStopRelay_InvalidProjectIs400(t *testing.T) {
-	const text = `invalid project name "p,x": "p,x" must be letters, digits, '-', '_' or '.', starting and ending with a letter or digit`
+	const text = `invalid project name "p,x": "p,x" must be letters, digits and '-', starting and ending with a letter or digit`
 	stub := &relayStub{}
 	stub.answerStream(hostv1.HostService_StopProject_FullMethodName, status.Error(codes.InvalidArgument, text))
 	stub.answer(hostv1.HostService_StopPreview_FullMethodName, nil, status.Error(codes.InvalidArgument, text))

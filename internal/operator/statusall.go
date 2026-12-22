@@ -52,7 +52,6 @@ func projectStatusFromProto(p *hostv1.ProjectSummary) wire.ProjectStatus {
 		Proxy:               proxyHealthFromProto(p.GetProxy()),
 		MacCwd:              p.GetMacCwd(),
 		ProxyListenerHealth: p.GetProxyListenerHealth(),
-		MutagenHealth:       mutagenStatusFromProto(p.GetMutagenHealth()),
 		Orphaned:            p.GetOrphaned(),
 		LastStart:           lastStartFromProto(p.GetLastStart()),
 	}
@@ -73,17 +72,6 @@ func proxyHealthFromProto(h *hostv1.ProxyHealth) wire.ProxyHealth {
 		out.PortClash = &wire.IronProxyPortClash{Listener: c.GetListener(), Proto: c.GetProto(), Addr: c.GetAddr(), SeenAt: c.GetSeenAt().AsTime().Local()}
 	}
 	return out
-}
-
-func mutagenStatusFromProto(m *hostv1.MutagenStatus) *wire.MutagenStatusJSON {
-	if m == nil {
-		return nil
-	}
-	sessions := make(map[string]wire.MutagenSessionHealthJSON, len(m.GetSessions()))
-	for label, s := range m.GetSessions() {
-		sessions[label] = wire.MutagenSessionHealthJSON{State: wire.MutagenState(s.GetState()), Reason: s.GetReason(), Conflicts: int(s.GetConflicts())}
-	}
-	return &wire.MutagenStatusJSON{State: wire.MutagenState(m.GetState()), Sessions: sessions, Hint: m.GetHint()}
 }
 
 // lastStartFromProto keeps a start's times in UTC: the daemon records

@@ -46,7 +46,6 @@ func (sr *statusAllReader) read(ctx context.Context) ([]*hostv1.ProjectSummary, 
 			VmRunning:           row.VMState == VMRunning,
 			Proxy:               proxyHealthProto(row.IronProxyHealth),
 			ProxyListenerHealth: row.ProxyListenerHealth,
-			MutagenHealth:       mutagenStatusProto(row.MutagenHealth, name),
 			LastStart:           lastStartProto(sr.lastStart(ctx, name)),
 		}
 		if row.MacCwd != "" {
@@ -123,29 +122,6 @@ func proxyHealthProto(h wire.ProxyHealth) *hostv1.ProxyHealth {
 	}
 	if c := h.PortClash; c != nil {
 		out.PortClash = &hostv1.PortClash{Listener: c.Listener, Proto: c.Proto, Addr: c.Addr, SeenAt: timestamppb.New(c.SeenAt)}
-	}
-	return out
-}
-
-// mutagenStatusProto is h's verdict for projectID, or nil when no sync
-// session of it was ever observed.
-func mutagenStatusProto(h *MutagenHealth, projectID string) *hostv1.MutagenStatus {
-	if h == nil {
-		return nil
-	}
-	out := &hostv1.MutagenStatus{
-		State:    string(h.Aggregate()),
-		Sessions: make(map[string]*hostv1.MutagenSessionHealth, len(h.Sessions)),
-	}
-	for label, s := range h.Sessions {
-		sh := &hostv1.MutagenSessionHealth{State: string(s.State), Conflicts: int32(s.Conflicts)}
-		if s.Reason != "" {
-			sh.Reason = proto.String(s.Reason)
-		}
-		out.Sessions[label] = sh
-	}
-	if hint := h.Hint(projectID); hint != "" {
-		out.Hint = proto.String(hint)
 	}
 	return out
 }

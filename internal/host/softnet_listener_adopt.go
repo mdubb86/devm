@@ -15,7 +15,7 @@ import (
 // child processes survive alongside their VMs but retain their last
 // setPolicy from the OLD daemon — so their :81 forward still points
 // at a TCP port the old daemon's listener was bound to, which is now
-// dead. Without this rebind, devm propose / passthrough /
+// dead. Without this rebind, devm pop / passthrough /
 // upgrade / recipes all get connection-refused until the user runs
 // `devm stop && devm start` on each project.
 //

@@ -17,6 +17,7 @@ import (
 	"github.com/mdubb86/devm/internal/identity"
 	"github.com/mdubb86/devm/internal/recipes"
 	"github.com/mdubb86/devm/internal/reconcile"
+	"github.com/mdubb86/devm/internal/render"
 	"github.com/mdubb86/devm/internal/repohelpers"
 	"github.com/mdubb86/devm/internal/route"
 	"github.com/mdubb86/devm/internal/sandbox/tart"
@@ -207,6 +208,12 @@ func (o *ProjectOps) tearDownProject(stopCtx context.Context, name string, destr
 	shutdownSoftnet(stopCtx, name)
 	softnetState.del(name)
 
+	// The VM has no disks attached now. A VM started next without devm
+	// (a direct `tart run`) has none either, so a record left behind
+	// would claim disks it does not have.
+	if err := clearBootDisks(o.cfg, name); err != nil {
+		return fmt.Errorf("forget the disks the VM was started with: %w", err)
+	}
 	return nil
 }
 
@@ -267,6 +274,14 @@ func (o *ProjectOps) startVM(ctx context.Context, req VMStartRequest) (VMStartRe
 		return VMStartResponse{}, fmt.Errorf("approve state: %w", err)
 	}
 
+	// Every repo and volume is a disk image kept across teardown, made
+	// or grown to its declared size before anything touches the VM: a
+	// size below an image's fails the start here.
+	volDisks, err := ensureVolumeDisks(ctx, o.cfg, approved, req.MacCwd)
+	if err != nil {
+		return VMStartResponse{}, err
+	}
+
 	// A VM process the supervisor still holds for the project (one
 	// that crashed and is waiting out its backoff, or that the
 	// supervisor has already run again) is stopped with
@@ -277,6 +292,13 @@ func (o *ProjectOps) startVM(ctx context.Context, req VMStartRequest) (VMStartRe
 		if err := stopVMProcess(context.WithoutCancel(ctx), o.sup, o.tr, req.Name); err != nil {
 			return VMStartResponse{}, fmt.Errorf("stop the VM process the supervisor holds: %w", err)
 		}
+	}
+	// No VM runs now (startVM starts only a VM that is not running), so
+	// a record left by one that ended without a stop (it crashed, or the
+	// Mac restarted) is forgotten: a start that fails before the VM boots
+	// leaves none.
+	if err := clearBootDisks(o.cfg, req.Name); err != nil {
+		return VMStartResponse{}, fmt.Errorf("forget the disks an earlier VM was started with: %w", err)
 	}
 
 	// Clone if absent.
@@ -336,13 +358,13 @@ func (o *ProjectOps) startVM(ctx context.Context, req VMStartRequest) (VMStartRe
 		return VMStartResponse{}, err
 	}
 
-	// Run options: softnet NIC, no graphics. softnet is the daemon's
-	// sole egress path for every VM it launches. Volumes, repos and
-	// extra mounts reach the guest through mutagen sync sessions
-	// (SetupVolumesPhase), not VM shares.
+	// Run options: softnet NIC, no graphics, and every volume image as
+	// a disk. softnet is the daemon's sole egress path for every VM it
+	// launches. mountVolumes mounts the disks once the guest is up.
 	opts := tart.RunOpts{
 		NoGraphics: true,
 		NetSoftnet: true,
+		Disks:      volDisks.Disks,
 	}
 
 	cmd, err := o.tr.Run(ctx, req.Name, opts)
@@ -369,6 +391,15 @@ func (o *ProjectOps) startVM(ctx context.Context, req VMStartRequest) (VMStartRe
 	env = append(env, "SOFTNET_CONTROL_SOCK="+sock)
 	cmd.Env = env
 	softnetState.put(req.Name, sock)
+
+	// Recorded before the VM boots: the volumes stage, and anything else
+	// asking what the VM has attached, reads it, never a config approved
+	// while the VM runs.
+	if err := recordBootDisks(o.cfg, req.Name, volDisks); err != nil {
+		softnetState.del(req.Name)
+		return VMStartResponse{}, fmt.Errorf("record the disks the VM starts with: %w", err)
+	}
+	daemonlog.Infof(ctx, "volumes: %s starts with %s", req.Name, describeBoot(volDisks.Boot))
 
 	key := supervisor.Key{ProjectID: req.Name, Role: supervisor.RoleVM}
 	if err := o.sup.Spawn(ctx, key, cmd, vmCrashCallback(o.cache, req.Name), daemonlog.LineWriter(daemonlog.SourceVM, req.Name)); err != nil {
@@ -466,8 +497,8 @@ func (o *ProjectOps) startVM(ctx context.Context, req VMStartRequest) (VMStartRe
 	// Bind the per-project guest-API HTTP listener. Softnet
 	// forwards guest 192.168.127.1:81 → this port via
 	// ForwardTargets.GuestAPI in endpointFrom below. One
-	// mux serves every devm → Mac call (/pop, /propose,
-	// /passthrough, /refresh-bundle, /recipes/*).
+	// mux serves every devm → Mac call (/pop, /passthrough,
+	// /refresh-bundle, /recipes/*, /snapshot/*).
 	guestAPILn, guestAPIPort, err := listenGuestAPI()
 	if err != nil {
 		return VMStartResponse{}, fmt.Errorf("bind guest-api listener: %w", err)
@@ -666,59 +697,57 @@ func (o *ProjectOps) beginProvisioning(_ context.Context, name string) error {
 	return nil
 }
 
-// volumeSync establishes a mutagen sync session for every entity
-// (volumes and repos alike) — the uniform half of workspace hydration
-// — and returns the label of every session the project now expects.
-// Called after beginProvisioning and before repoClone.
-func (o *ProjectOps) volumeSync(ctx context.Context, name, macCwd string) ([]string, error) {
+// mountVolumes sets up and mounts every repo and volume disk the VM was
+// started with (bootVolumeMounts), as root in the guest, then records
+// each one it set up for the first time as ready, so a later start never
+// formats it again. Called first in provisioning, before RunBundle
+// writes into the guest. Its errors start with "volumes:".
+func (o *ProjectOps) mountVolumes(ctx context.Context, name, macCwd string) error {
 	unlock := o.locks.Lock(name)
 	defer unlock()
 
-	applying, err := startConfig(o.cfg, "volume sync", name)
+	applying, err := startConfig(o.cfg, "volumes", name)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	entities, err := BuildEntities(applying, macCwd)
+	imgs, mounts, err := bootVolumeMounts(o.cfg, *applying, macCwd)
 	if err != nil {
-		return nil, fmt.Errorf("build entities: %w", err)
+		return fmt.Errorf("volumes: %w", err)
 	}
-
-	mutagenBin, err := mutagenEnsureFn(o.cfg.RuntimeDir())
-	if err != nil {
-		return nil, fmt.Errorf("mutagen: extract binary: %w", err)
+	if len(mounts) == 0 {
+		return nil
 	}
-	mutagenCLI := NewMutagenCLI(o.cfg, mutagenBin, nil)
-
-	expectedLabels, err := SetupVolumesPhase(ctx, mutagenCLI, o.cfg, name, macCwd, entities,
-		tartGuestExec(ctx, tart.NewGuestExec(o.tr), name, reconcile.GuestExecTimeout, reconcile.GuestScriptOutputLimit))
-	if err != nil {
-		return nil, fmt.Errorf("volume sync: %w", err)
-	}
-	// The monitor diffs observed sessions against this set from its
-	// next tick. The start records it in the baseline it promotes;
-	// a baseline already there is updated now, so a daemon restart
-	// before that promotion, or a start that fails after this
-	// point, still rehydrates the sessions mutagen now has. No
-	// baseline is created here: a VM without one never finished a
-	// start.
-	o.cache.SetMutagenExpectedLabels(name, expectedLabels)
-	snap, err := ReadStateSnapshot(o.cfg, name)
-	if err != nil {
-		return nil, fmt.Errorf("read baseline: %w", err)
-	}
-	if snap != nil {
-		snap.ExpectedSessionLabels = expectedLabels
-		if err := WriteStateSnapshot(o.cfg, name, *snap); err != nil {
-			return nil, fmt.Errorf("record expected session labels: %w", err)
+	exec := tartGuestExec(ctx, o.guest, name, reconcile.GuestExecTimeout, tart.ExecOutputLimit)
+	stdout, stderr, exitCode, err := exec(render.VolumeMountScript(mounts))
+	for _, line := range strings.Split(strings.TrimSpace(stdout), "\n") {
+		if line != "" {
+			daemonlog.Infof(ctx, "volumes: %s", line)
 		}
 	}
-	return expectedLabels, nil
+	if err != nil {
+		return fmt.Errorf("volumes: run the mount script: %w", err)
+	}
+	if exitCode != 0 {
+		return fmt.Errorf("volumes: mount script exit %d: %s", exitCode, strings.TrimSpace(stderr))
+	}
+	// Recorded before anything else writes to the volumes: a disk left
+	// not ready is set up from scratch on the next start, wiping what was
+	// written since.
+	for _, m := range mounts {
+		if m.Ready {
+			continue
+		}
+		if err := imgs.MarkReady(m.Name); err != nil {
+			return fmt.Errorf("volumes: record volume %s as set up: %w", m.Name, err)
+		}
+	}
+	return nil
 }
 
-// repoClone runs a cold-start git clone, through iron-proxy, for every
-// repo entity where the relevant sides are empty. Called after
-// volumeSync — the mutagen sessions it establishes pick up the
-// freshly-cloned guest content on their own.
+// repoClone clones each repo, through iron-proxy, into its volume when
+// the volume is empty. A repo already there keeps its work; it gets a
+// new origin only when its approved URL changed. Called after
+// mountVolumes. Its errors start with "repo clone:".
 func (o *ProjectOps) repoClone(ctx context.Context, name, macCwd string) error {
 	unlock := o.locks.Lock(name)
 	defer unlock()
@@ -727,9 +756,9 @@ func (o *ProjectOps) repoClone(ctx context.Context, name, macCwd string) error {
 	if err != nil {
 		return err
 	}
-	entities, err := BuildEntities(applying, macCwd)
+	repos, err := RepoEntities(applying, macCwd)
 	if err != nil {
-		return fmt.Errorf("build entities: %w", err)
+		return fmt.Errorf("repo clone: %w", err)
 	}
 
 	// The repo URLs the baseline applied: on a VM with a baseline, a
@@ -737,21 +766,19 @@ func (o *ProjectOps) repoClone(ctx context.Context, name, macCwd string) error {
 	// changed; on one without, it always does.
 	baseline, err := ReadStateSnapshot(o.cfg, name)
 	if err != nil {
-		return fmt.Errorf("read baseline: %w", err)
+		return fmt.Errorf("repo clone: read baseline: %w", err)
 	}
 	applied, err := appliedRepos(baseline, macCwd)
 	if err != nil {
-		return err
-	}
-
-	mutagenBin, err := mutagenEnsureFn(o.cfg.RuntimeDir())
-	if err != nil {
-		return fmt.Errorf("mutagen: extract binary: %w", err)
-	}
-
-	if err := SetupReposPhase(ctx, NewMutagenCLI(o.cfg, mutagenBin, nil), o.cfg, name, entities, applied,
-		tartGuestExec(ctx, tart.NewGuestExec(o.tr), name, reconcile.GuestExecTimeout, reconcile.GuestScriptOutputLimit), guestGitCACertPath()); err != nil {
 		return fmt.Errorf("repo clone: %w", err)
+	}
+
+	exec := tartGuestExec(ctx, o.guest, name, reconcile.GuestExecTimeout, tart.ExecOutputLimit)
+	for i := range repos {
+		e := &repos[i]
+		if err := cloneRepoIfEmpty(ctx, exec, e, applied, guestGitCACertPath()); err != nil {
+			return fmt.Errorf("repo clone: repo %s: %w", e.Label, err)
+		}
 	}
 	return nil
 }
@@ -775,31 +802,16 @@ func (o *ProjectOps) stopVM(ctx context.Context, name string, destroy bool) erro
 	return o.stopVMLocked(ctx, name, destroy)
 }
 
-// stopVMLocked flushes and pauses the project's mutagen sessions, then
-// tears down what its start brought up. destroy also forgets the
-// project's egress policy and drops its cache row. The caller holds the
-// project lock.
+// stopVMLocked tears down what the project's start brought up. destroy
+// also forgets the project's egress policy and drops its cache row. The
+// caller holds the project lock.
 func (o *ProjectOps) stopVMLocked(ctx context.Context, name string, destroy bool) error {
 	defer egressPassthroughState.del(name)
 
-	// Flush + pause this project's mutagen sessions before anything
-	// below touches the guest's network or power state — mutagen's
-	// transport is tart exec (see cmd/tart-mutagen-ssh), which needs
-	// the guest running and reachable, and gracefulStopVM's in-guest
-	// poweroff (further down) ends that. Best-effort: mutagen's own
-	// journal handles a crash mid-flush, so a failure here just means
-	// sessions resume unflushed on the next start instead of failing
-	// the stop. The guest's agent is one end of every flush, so it
-	// ends when ctx does, or when a session stops making progress:
-	// the project lock is not held on it.
-	if err := mutagenStopPhaseFn(ctx, o.cfg, name, vmRunningForFlush(ctx, o.tr, "stop", name)); err != nil {
-		daemonlog.Errorf(ctx, "mutagen stop phase for %s: %v (continuing)", name, err)
-	}
-
-	// From here the stop tears the project down, and it finishes
-	// even if its caller goes away: each step has its own bound, and
-	// a stop cut short would skip the in-guest poweroff (`tart stop`
-	// alone crashes the guest) or leave routes dialing a released IP.
+	// The stop finishes even if its caller goes away: each step has its
+	// own bound, and a stop cut short would skip the in-guest poweroff
+	// (`tart stop` alone crashes the guest) or leave routes dialing a
+	// released IP.
 	stopCtx := context.WithoutCancel(ctx)
 	if err := o.tearDownProject(stopCtx, name, destroy); err != nil {
 		return err
@@ -814,18 +826,6 @@ func (o *ProjectOps) stopVMLocked(ctx context.Context, name string, destroy bool
 		}
 	}
 	return nil
-}
-
-// terminateSessions permanently terminates every mutagen session of the
-// project. Session names are deterministic (SessionName), so a session
-// that outlived its VM would be warm-attached by the next start, skipping
-// the sync safety check, while mutagen kept redialing the deleted VM.
-func (o *ProjectOps) terminateSessions(ctx context.Context, name string) error {
-	mutagenBin, err := mutagenEnsureFn(o.cfg.RuntimeDir())
-	if err != nil {
-		return fmt.Errorf("mutagen: extract binary: %w", err)
-	}
-	return TeardownPhase(ctx, NewMutagenCLI(o.cfg, mutagenBin, nil), o.cfg, name)
 }
 
 // deleteVMLocked deletes the project's VM disk. Only a VM tart shows
@@ -1168,30 +1168,6 @@ func (o *ProjectOps) applyIronProxyLocked(ctx context.Context, req applyIronProx
 		SecretHashes: hashes,
 		Warnings:     warnings,
 	}, nil
-}
-
-// flushProject flushes all of a project's sync sessions for a start
-// (purpose), under the project lock as every other flush runs: a stop
-// or start cannot pause or resume a session between the flush's read
-// of it and its reconnect.
-func (o *ProjectOps) flushProject(ctx context.Context, name string, purpose FlushProjectPurpose) error {
-	if purpose != FlushForInitialSync && purpose != FlushBeforeTeardownPurpose {
-		return &BadRequestError{Err: fmt.Errorf("unknown purpose %q", purpose)}
-	}
-	cli, err := flushCLIFn(o.cfg)
-	if err != nil {
-		return err
-	}
-
-	unlock := o.locks.Lock(name)
-	defer unlock()
-	switch purpose {
-	case FlushForInitialSync:
-		err = FlushAll(ctx, cli, name)
-	case FlushBeforeTeardownPurpose:
-		err = FlushBeforeTeardown(ctx, cli, name, vmRunningForFlush(ctx, o.tr, "start", name))
-	}
-	return err
 }
 
 // sshBundleFields produces the four SSH blobs install.sh needs to stage

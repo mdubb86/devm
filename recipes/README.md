@@ -39,7 +39,7 @@ A recipe touches at most two files:
   block.
 - **`devm.sh`** — a plain bash function library. Two names are magic:
   `install()` runs once per VM lifetime, `startup()` runs on every
-  boot — both after the workspace is hydrated, still under open
+  boot — both after the repos are cloned, still under open
   egress. Everything else is a plain function, callable from
   `install()`/`startup()`, from a `services.<name>.exec:` reference,
   or via `run <name>` when listed in a `repos.<name>.commands:` array.

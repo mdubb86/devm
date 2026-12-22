@@ -16,17 +16,15 @@ import (
 
 // otherDevmPrefixes are the files whose "devm-" literal names
 // something other than a VM's ssh host: service names devm reserves
-// for itself, and mutagen session names.
+// for itself.
 var otherDevmPrefixes = map[string]bool{
-	"internal/schema/schema.go":        true,
-	"internal/mutagen/session_name.go": true,
+	"internal/schema/schema.go": true,
 }
 
 // TestTheHostAliasIsSpelledOnlyHere pins that For and Project are the
 // one source of the devm-<project> host alias: no other non-test code
 // under cmd/ or internal/ holds the string "devm-" on its own (to join
-// or strip it) or a template spelling devm-{{...}}. Session names
-// (mutagen.SessionName) are a different name.
+// or strip it) or a template spelling devm-{{...}}.
 func TestTheHostAliasIsSpelledOnlyHere(t *testing.T) {
 	var found []string
 	for _, root := range []string{"../../cmd", "../../internal"} {

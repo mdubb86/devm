@@ -77,18 +77,6 @@ type BuildInput struct {
 	// no file emitted.
 	CommandsManifest []byte
 
-	// MutagenAgentLinuxArm64 is the linux/arm64 mutagen-agent binary
-	// bytes. Pre-installed in the guest so mutagen's transport skips its
-	// SCP bootstrap. Empty ⇒ no file emitted (test-only; production
-	// always populates via mutagen.LinuxArm64Agent()).
-	MutagenAgentLinuxArm64 []byte
-
-	// MutagenVersion is the pinned mutagen version (e.g. "0.18.1", no
-	// "v" prefix). Used to render install.sh's mutagen-agent install
-	// path. Empty ⇒ Build fails loud — this field must always be set in
-	// real bundles.
-	MutagenVersion string
-
 	// SizingConf is the body of /etc/devm/sizing.conf — the two-line
 	// swap=/build_cache= directive file consumed by install.sh's sizing
 	// setup. Populated unconditionally by build_input_for.go via
@@ -165,7 +153,7 @@ func Build(in BuildInput) ([]byte, error) {
 		}
 	}
 
-	installBody, err := render.RenderInstallScript(in.MutagenVersion)
+	installBody, err := render.RenderInstallScript()
 	if err != nil {
 		return nil, fmt.Errorf("render install.sh: %w", err)
 	}
@@ -363,11 +351,6 @@ func Build(in BuildInput) ([]byte, error) {
 
 	if len(in.CommandsManifest) > 0 {
 		if err := writeEntry(tw, "commands.json", 0o644, in.CommandsManifest); err != nil {
-			return nil, err
-		}
-	}
-	if len(in.MutagenAgentLinuxArm64) > 0 {
-		if err := writeEntry(tw, "bin/mutagen-agent", 0o755, in.MutagenAgentLinuxArm64); err != nil {
 			return nil, err
 		}
 	}

@@ -907,7 +907,7 @@ func TestAddressBook_AllocateRefusesAnInvalidProjectName(t *testing.T) {
 	_, err := book.allocate("../evil")
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), `invalid project id "../evil"`)
+	assert.Contains(t, err.Error(), `invalid project name "../evil"`)
 	assert.Empty(t, book.all())
 	_, statErr := os.Stat(addressesPath())
 	assert.True(t, errors.Is(statErr, os.ErrNotExist), "the book wrote its file")
@@ -918,7 +918,7 @@ func TestAddressBook_AllocateRefusesAnInvalidProjectName(t *testing.T) {
 // sees it.
 func TestBegin_InvalidProjectNeverReachesTheBook(t *testing.T) {
 	const name = "p,x"
-	want := projectname.ValidSessionProject(name)
+	want := projectname.ValidProjectName(name)
 	require.Error(t, want)
 	host := &fakeStartHost{}
 	cl, _, book := startTestServerWithBook(t, host)

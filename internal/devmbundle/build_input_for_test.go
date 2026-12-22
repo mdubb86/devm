@@ -26,8 +26,6 @@ func TestBuildInputFor_PopulatesDevmAndCommandsManifest(t *testing.T) {
 	assert.Equal(t, []byte("ssh-pub"), in.SSHAuthorizedPubkey)
 	assert.NotEmpty(t, in.GuestDevm, "must include devm bytes")
 	assert.NotEmpty(t, in.CommandsManifest, "must render commands manifest even with empty repos")
-	assert.NotEmpty(t, in.MutagenAgentLinuxArm64, "must include mutagen agent")
-	assert.NotEmpty(t, in.MutagenVersion, "must set mutagen version")
 	assert.Empty(t, in.DockerRuncShim, "docker: false → no runc shim")
 }
 

@@ -35,7 +35,7 @@ type approvals struct {
 // files in mac_cwd, the folder it runs in, against their approval.
 func (s *hostService) ApproveReview(ctx context.Context, req *hostv1.ApproveReviewRequest) (*hostv1.ApproveReviewResponse, error) {
 	project := req.GetProject()
-	if err := projectname.ValidID(project); err != nil {
+	if err := projectname.ValidProjectName(project); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if err := checkMacCwd(req.GetMacCwd()); err != nil {
@@ -49,7 +49,7 @@ func (s *hostService) ApproveReview(ctx context.Context, req *hostv1.ApproveRevi
 // current ones, and the host approves those bytes or nothing.
 func (s *hostService) Approve(ctx context.Context, req *hostv1.ApproveRequest) (*hostv1.ApproveResponse, error) {
 	project := req.GetProject()
-	if err := projectname.ValidID(project); err != nil {
+	if err := projectname.ValidProjectName(project); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if err := checkMacCwd(req.GetMacCwd()); err != nil {
@@ -174,8 +174,7 @@ func (a *approvals) approve(ctx context.Context, req *hostv1.ApproveRequest) (*h
 		return nil, err
 	}
 	// The user approved what they were shown. A file rewritten since
-	// (the guest can write all four through the config sync) is not
-	// approved by that answer.
+	// is not approved by that answer.
 	origin, err := approvalOrigin(macCwd, current)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "approve: %v", err)
@@ -292,7 +291,7 @@ func proposalMessage(m *ProposalMetadata) (*hostv1.ProposalMetadata, error) {
 	if err != nil {
 		return nil, fmt.Errorf("its timestamp: %w", err)
 	}
-	out := &hostv1.ProposalMetadata{Timestamp: timestamppb.New(recorded), Source: m.Source, Kinds: m.Kinds}
+	out := &hostv1.ProposalMetadata{Timestamp: timestamppb.New(recorded), Kinds: m.Kinds}
 	if m.Cwd != "" {
 		out.Cwd = proto.String(m.Cwd)
 	}

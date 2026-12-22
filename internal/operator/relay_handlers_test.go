@@ -186,6 +186,15 @@ func relayRoutes() []relayRoute {
 			},
 		},
 		{
+			pattern: "/project/volumes/rm", method: hostv1.HostService_VolumeRemove_FullMethodName,
+			want: &hostv1.VolumeRemoveRequest{Project: "p", MacCwd: "/w", Name: "old"}, resp: &hostv1.VolumeRemoveResponse{FreedBytes: 42},
+			call: func(t *testing.T, ctx context.Context, c *client.Client, _ string) {
+				freed, err := c.VolumeRemove(ctx, "p", "/w", "old")
+				require.NoError(t, err)
+				assert.Equal(t, int64(42), freed)
+			},
+		},
+		{
 			pattern: "/project/volumes", method: hostv1.HostService_VolumeList_FullMethodName,
 			want: &hostv1.VolumeListRequest{Project: "p", MacCwd: "/w"},
 			events: []proto.Message{
@@ -571,6 +580,10 @@ func TestRelayHelpers_MapHostFailures(t *testing.T) {
 		}},
 		"project/volumes": {hostv1.HostService_VolumeList_FullMethodName, true, func(ctx context.Context, c *client.Client) error {
 			_, err := c.VolumeList(ctx, "p", "/w", func(string) {})
+			return err
+		}},
+		"project/volumes/rm": {hostv1.HostService_VolumeRemove_FullMethodName, false, func(ctx context.Context, c *client.Client) error {
+			_, err := c.VolumeRemove(ctx, "p", "/w", "old")
 			return err
 		}},
 		"project/run": {hostv1.HostService_RunFunction_FullMethodName, true, func(ctx context.Context, c *client.Client) error {

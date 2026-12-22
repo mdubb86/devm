@@ -34,9 +34,9 @@ npx skills add mdubb86/devm -g --agent claude-code
 > flags. Putting the flags first errors with "Missing required argument:
 > source".
 
-That drops two skills under `~/.claude/skills/`: a small discovery
-stub (`devm`) and a reference card (`using-devm`). Claude Code
-auto-activates them when working with `devm.yaml`, then the stub
+That drops one skill under `~/.claude/skills/`: a small discovery
+stub (`devm`). Claude Code auto-activates it when working with
+`devm.yaml`, then the stub
 calls `devm skills list` / `devm skills get <name>` to fetch the
 workflow content from this binary (so it stays version-locked).
 
@@ -58,28 +58,31 @@ devm version      # current version + build info
 devm upgrade      # self-update (no-op for brew installs)
 ```
 
-**Your project needs a `repo:` block in `devm.yaml`** — devm hydrates the
-sandbox's workspace via `git clone` at first cold-start. Simplest form:
+**Your project needs a `repos:` block in `devm.yaml`** — devm clones each
+repo into its own disk image at the first start, and the clone survives
+`devm teardown`. Simplest form:
 
 ```yaml
-repo:
-  secret: gh_token        # names a secret in devm's store; iron-proxy substitutes it in the git-clone Authorization header
+repos:
+  main:
+    secret: gh_token      # names a secret in devm's store; iron-proxy substitutes it in the git-clone Authorization header
 ```
 
 When `url:` is omitted, devm derives it from `git remote get-url origin`
-in the project directory. See `devm skills get schema` for the full
-shape (multi-repo, per-volume overrides).
+in the project directory. `devm.yaml` is edited on the Mac; a change
+applies after `devm approve` and `devm reconcile` there. See `devm skills get schema`
+for the full shape (multiple repos, `volumes:`, sizes).
 
 ## devm.yaml affordances
 
-A few things devm does so your `devm.yaml` doesn't have to:
+A few things devm does so your `devm.yaml` and `devm.sh` don't have to:
 
-* **`apt-get update` already ran.** Devm's bootstrap step runs `apt-get update`
-  before any of your `install:` entries, so they can `apt-get install -y <pkg>`
+* **`apt-get update` already ran.** On first boot devm refreshes the apt indexes
+  before `packages:` and `install()`, so `install()` can `apt-get install -y <pkg>`
   directly.
-* **Failures surface with captured output.** Each `install:` and `startup:` step
-  is wrapped: stdout+stderr is captured, exit codes are tracked, and `devm shell`
-  prints a structured error showing which step failed and what it printed.
+* **Failures surface with captured output.** `install()` and `startup()` run under
+  a timeout with their output captured; when one fails, `devm start` names the
+  stage and prints what it wrote.
 * **The `ncurses-term` package is installed** (modern terminfo for TUIs).
 
 ## Hiding devm.yaml from git
@@ -95,7 +98,7 @@ echo devm.me.yaml >> .git/info/exclude
 
 ## Docker builds and iron-proxy
 
-When you enable `docker: true` in `devm.yaml`, devm installs upstream
+When you set `docker.enabled: true` in `devm.yaml`, devm installs upstream
 `buildkitd` v0.28.1 as a systemd service, points its OCI worker at
 `devm-runc-shim`, and registers it with buildx as builder `devm`. The
 Docker CLI shim (`/usr/local/bin/docker`, shadowing the real docker at

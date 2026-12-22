@@ -3,17 +3,17 @@
 Four independent failure kinds, each its own fresh workspace (via
 pytest parametrization over function-scoped fixtures):
 
-  - bad_secret: `repo.secret` names a secret never registered with
-    `devm secret set`. The same name is also bound via `env:` +
+  - bad_secret: `repos.main.secret` names a secret never registered
+    with `devm secret set`. The same name is also bound via `env:` +
     `network.allow[].secrets` (a realistic pattern — one secret used
     both to clone AND to authenticate guest-side tooling), which is
-    what actually trips the existing "missing secrets" preflight
-    before any VM is even created.
-  - missing_origin: no explicit `repo.url:` and the Mac cwd isn't a
+    what actually trips the "missing secrets" preflight before any VM
+    is even created.
+  - missing_origin: `repos.main` has no `url:` and the Mac cwd isn't a
     git repo at all, so URL derivation has nothing to read.
-  - wrong_url: `repo.url:` points at a `file://` path that doesn't
+  - wrong_url: `repos.main.url` points at a `file://` path that doesn't
     exist.
-  - network_fail: `repo.url:` is an https:// URL to a host that
+  - network_fail: `repos.main.url` is an https:// URL to a host that
     cannot resolve.
 
 Each must exit non-zero with a clear, failure-specific error, and must
@@ -26,10 +26,7 @@ import pytest
 
 from helpers.tart import TartSandbox
 
-pytestmark = [
-    pytest.mark.devm,
-    pytest.mark.skip(reason="Task 28: pending mutagen-volumes fixture migration"),
-]
+pytestmark = pytest.mark.devm
 
 
 @pytest.mark.timeout(300)
@@ -43,9 +40,11 @@ def test_repo_hydration_fails_loud(devm, workspace, sandbox_name, case):
         workspace.devm_yaml_path.write_text(f"""\
 project:
   name: {workspace.vm_name}
-repo:
-  url: {workspace.bare_repo_url()}
-  secret: unregistered_repo_secret
+repos:
+  main:
+    url: {workspace.bare_repo_url()}
+    primary: true
+    secret: unregistered_repo_secret
 env:
   DUMMY: !secret unregistered_repo_secret
 network:
@@ -56,20 +55,20 @@ network:
 """)
         expect_substr = "missing secrets"
     elif case == "missing_origin":
-        # No `git init` in workspace.path, and no explicit repo.url:.
-        workspace.write_devmyaml(repo={"secret": "e2e_default"})
-        expect_substr = "not a git repository"
+        # No `git init` in workspace.path, and no `url:`.
+        workspace.write_devmyaml(repos={"main": {}})
+        expect_substr = "no git `origin` was approved"
     elif case == "wrong_url":
         workspace.write_devmyaml(
-            repo={"url": "file:///nonexistent-path-xyz.git", "secret": "e2e_default"},
+            repos={"main": {"url": "file:///nonexistent-path-xyz.git", "primary": True}},
         )
         expect_substr = "git clone"
     elif case == "network_fail":
         workspace.write_devmyaml(
-            repo={
+            repos={"main": {
                 "url": "https://this-host-will-not-resolve.invalid/foo.git",
-                "secret": "e2e_default",
-            },
+                "primary": True,
+            }},
         )
         expect_substr = "git clone"
     else:

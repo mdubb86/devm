@@ -24,7 +24,6 @@ def test_multi_repo_startup_commands_see_hydrated(devm, workspace):
             },
             "secondary": {
                 "url": SECONDARY_URL,
-                "volume": True,
                 "commands": ["check-secondary"],
             },
         },

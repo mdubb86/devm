@@ -390,7 +390,7 @@ See `devm skills get schema` for the full snapshot field reference.
 - **First `supabase start` is slow** (~5-10 min pulling ~10 container
   images through iron-proxy). Subsequent starts reuse the local docker
   image cache.
-- **After `devm teardown`, run the full rehydration in one shot** —
+- **After `devm teardown`, run the full rebuild in one shot** —
   `supabase start && supabase db reset` (+ `playwright install chromium`
   if the project uses Playwright, since `~/.cache/ms-playwright` is
   VM-local). Ordering bugs (a test that reads `.env` before the step

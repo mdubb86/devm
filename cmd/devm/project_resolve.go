@@ -16,9 +16,9 @@ import (
 // resolveProject is how every command that acts on a project finds it
 // (TestEveryProjectCommandResolvesThroughResolveProject): the project
 // folder found from the cwd, and the project the daemon says the folder
-// belongs to. The guest can rewrite the synced devm.yaml, project.name
-// included, so the name it gives stands only when the folder's record
-// holds it; the daemon refuses it otherwise.
+// belongs to. The folder's devm.yaml can be edited at any time,
+// project.name included, so the name it gives stands only when the
+// folder's record holds it; the daemon refuses it otherwise.
 func resolveProject(ident identity.Config) (LocalProject, error) {
 	found, err := discoverProjectFn()
 	if err != nil {

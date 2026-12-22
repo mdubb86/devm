@@ -34,6 +34,7 @@ const (
 	HostService_SecretList_FullMethodName         = "/devm.host.v1.HostService/SecretList"
 	HostService_SecretDelete_FullMethodName       = "/devm.host.v1.HostService/SecretDelete"
 	HostService_VolumeList_FullMethodName         = "/devm.host.v1.HostService/VolumeList"
+	HostService_VolumeRemove_FullMethodName       = "/devm.host.v1.HostService/VolumeRemove"
 	HostService_PurgePlan_FullMethodName          = "/devm.host.v1.HostService/PurgePlan"
 	HostService_Purge_FullMethodName              = "/devm.host.v1.HostService/Purge"
 	HostService_RecipesList_FullMethodName        = "/devm.host.v1.HostService/RecipesList"
@@ -94,6 +95,9 @@ type HostServiceClient interface {
 	// VolumeList and RunFunction wait for the project's lock, saying so
 	// first when another command holds it, and end with their result.
 	VolumeList(ctx context.Context, in *VolumeListRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[VolumeListEvent], error)
+	// VolumeRemove deletes an orphaned volume image: one no longer
+	// declared in the approved config and not attached to a running VM.
+	VolumeRemove(ctx context.Context, in *VolumeRemoveRequest, opts ...grpc.CallOption) (*VolumeRemoveResponse, error)
 	PurgePlan(ctx context.Context, in *PurgePlanRequest, opts ...grpc.CallOption) (*PurgePlanResponse, error)
 	Purge(ctx context.Context, in *PurgeRequest, opts ...grpc.CallOption) (*PurgeResponse, error)
 	// The host's recipes cache. List, search, get and the asset calls
@@ -367,6 +371,16 @@ func (c *hostServiceClient) VolumeList(ctx context.Context, in *VolumeListReques
 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type HostService_VolumeListClient = grpc.ServerStreamingClient[VolumeListEvent]
+
+func (c *hostServiceClient) VolumeRemove(ctx context.Context, in *VolumeRemoveRequest, opts ...grpc.CallOption) (*VolumeRemoveResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(VolumeRemoveResponse)
+	err := c.cc.Invoke(ctx, HostService_VolumeRemove_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
 
 func (c *hostServiceClient) PurgePlan(ctx context.Context, in *PurgePlanRequest, opts ...grpc.CallOption) (*PurgePlanResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
@@ -750,6 +764,9 @@ type HostServiceServer interface {
 	// VolumeList and RunFunction wait for the project's lock, saying so
 	// first when another command holds it, and end with their result.
 	VolumeList(*VolumeListRequest, grpc.ServerStreamingServer[VolumeListEvent]) error
+	// VolumeRemove deletes an orphaned volume image: one no longer
+	// declared in the approved config and not attached to a running VM.
+	VolumeRemove(context.Context, *VolumeRemoveRequest) (*VolumeRemoveResponse, error)
 	PurgePlan(context.Context, *PurgePlanRequest) (*PurgePlanResponse, error)
 	Purge(context.Context, *PurgeRequest) (*PurgeResponse, error)
 	// The host's recipes cache. List, search, get and the asset calls
@@ -891,6 +908,9 @@ func (UnimplementedHostServiceServer) SecretDelete(context.Context, *SecretDelet
 }
 func (UnimplementedHostServiceServer) VolumeList(*VolumeListRequest, grpc.ServerStreamingServer[VolumeListEvent]) error {
 	return status.Error(codes.Unimplemented, "method VolumeList not implemented")
+}
+func (UnimplementedHostServiceServer) VolumeRemove(context.Context, *VolumeRemoveRequest) (*VolumeRemoveResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method VolumeRemove not implemented")
 }
 func (UnimplementedHostServiceServer) PurgePlan(context.Context, *PurgePlanRequest) (*PurgePlanResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method PurgePlan not implemented")
@@ -1263,6 +1283,24 @@ func _HostService_VolumeList_Handler(srv interface{}, stream grpc.ServerStream) 
 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type HostService_VolumeListServer = grpc.ServerStreamingServer[VolumeListEvent]
+
+func _HostService_VolumeRemove_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(VolumeRemoveRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(HostServiceServer).VolumeRemove(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: HostService_VolumeRemove_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(HostServiceServer).VolumeRemove(ctx, req.(*VolumeRemoveRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
 
 func _HostService_PurgePlan_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(PurgePlanRequest)
@@ -1916,6 +1954,10 @@ var HostService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "SecretDelete",
 			Handler:    _HostService_SecretDelete_Handler,
+		},
+		{
+			MethodName: "VolumeRemove",
+			Handler:    _HostService_VolumeRemove_Handler,
 		},
 		{
 			MethodName: "PurgePlan",

@@ -2,11 +2,9 @@ package devmbundle
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/mdubb86/devm/internal/docker"
 	"github.com/mdubb86/devm/internal/guestbin"
-	"github.com/mdubb86/devm/internal/mutagen"
 	"github.com/mdubb86/devm/internal/render"
 	"github.com/mdubb86/devm/internal/schema"
 )
@@ -41,25 +39,19 @@ func BuildInputFor(
 	if err != nil {
 		return BuildInput{}, fmt.Errorf("render commands manifest: %w", err)
 	}
-	mutagenAgent, err := mutagen.LinuxArm64Agent()
-	if err != nil {
-		return BuildInput{}, fmt.Errorf("extract mutagen agent: %w", err)
-	}
 	in := BuildInput{
-		Cfg:                    cfg,
-		Templates:              templates,
-		TLD:                    tld,
-		CARootPEM:              caPEM,
-		SSHAuthorizedPubkey:    sshAuthPub,
-		SSHHostPriv:            sshHostPriv,
-		SSHHostPub:             sshHostPub,
-		GuestDevm:              guestbin.Devm(),
-		CommandsManifest:       commandsManifest,
-		MutagenAgentLinuxArm64: mutagenAgent,
-		MutagenVersion:         strings.TrimPrefix(mutagen.EmbeddedVersion(), "v"),
-		SizingConf:             render.RenderSizingConf(cfg),
-		DevmSh:                 cfg.Files.DevmSH,
-		DevmMeSh:               cfg.Files.DevmMeSH,
+		Cfg:                 cfg,
+		Templates:           templates,
+		TLD:                 tld,
+		CARootPEM:           caPEM,
+		SSHAuthorizedPubkey: sshAuthPub,
+		SSHHostPriv:         sshHostPriv,
+		SSHHostPub:          sshHostPub,
+		GuestDevm:           guestbin.Devm(),
+		CommandsManifest:    commandsManifest,
+		SizingConf:          render.RenderSizingConf(cfg),
+		DevmSh:              cfg.Files.DevmSH,
+		DevmMeSh:            cfg.Files.DevmMeSH,
 	}
 	if cfg.DockerEnabled() {
 		in.DockerRuncShim = docker.Shim()

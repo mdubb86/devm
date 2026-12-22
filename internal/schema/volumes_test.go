@@ -83,15 +83,58 @@ func TestVolumes_RejectsDuplicateTargetPaths(t *testing.T) {
 }
 
 func TestVolumes_RejectsInvalidName(t *testing.T) {
-	// Names must be [a-z0-9][a-z0-9._-]* — mount tag `vol_<name>` and
-	// filesystem path segment both must be safe.
+	// Names must be [a-z0-9][a-z0-9._-]*: the image's file name and the
+	// guest's staging path segment both must be safe.
 	c := Config{
 		Project: Project{Name: "p"},
 		Volumes: map[string]Volume{"Bad Name!": {Path: "/data"}},
 	}
 	err := c.Validate()
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), `volumes: name "Bad Name!" must match [a-z0-9][a-z0-9._-]*`)
+	assert.Contains(t, err.Error(), `volumes: name "Bad Name!" must match [a-z0-9][a-z0-9._-]* and be at most 64 characters`)
+}
+
+// A name is at most MaxVolumeNameLen characters: one more is refused,
+// for a repo and for a volume alike, and by ValidVolumeName, which the
+// image store and the host check names with.
+func TestVolumes_NameLengthBoundary(t *testing.T) {
+	longest := strings.Repeat("a", MaxVolumeNameLen)
+	tooLong := longest + "b"
+	assert.True(t, ValidVolumeName(longest))
+	assert.False(t, ValidVolumeName(tooLong))
+
+	ok := Config{Project: Project{Name: "p"}, Volumes: map[string]Volume{longest: {Path: "/data"}}}
+	require.NoError(t, ok.Validate())
+
+	vol := Config{Project: Project{Name: "p"}, Volumes: map[string]Volume{tooLong: {Path: "/data"}}}
+	err := vol.Validate()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `volumes: name "`+tooLong+`" must match [a-z0-9][a-z0-9._-]* and be at most 64 characters`)
+
+	url := "https://example.com/app.git"
+	repo := Config{Project: Project{Name: "p"}, Repos: map[string]RepoConfig{tooLong: {URL: &url, Primary: boolPtr(true)}}}
+	err = repo.Validate()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `repos: name "`+tooLong+`" must match [a-z0-9][a-z0-9._-]* and be at most 64 characters`)
+}
+
+// A repo label, explicit or derived, is at most 255 characters, the
+// guest filesystem's file-name limit.
+func TestRepoLabel_LengthBoundary(t *testing.T) {
+	url := "https://example.com/app.git"
+	label := func(l string) Config {
+		return Config{Project: Project{Name: "p"}, Repos: map[string]RepoConfig{"app": {URL: &url, Label: &l, Primary: boolPtr(true)}}}
+	}
+	require.NoError(t, label(strings.Repeat("a", 255)).Validate())
+	err := label(strings.Repeat("a", 256)).Validate()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "must be at most 255 letters, digits")
+
+	derived := "https://example.com/" + strings.Repeat("b", 256) + ".git"
+	c := Config{Project: Project{Name: "p"}, Repos: map[string]RepoConfig{"app": {URL: &derived, Primary: boolPtr(true)}}}
+	err = c.Validate()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "must be at most 255 letters, digits")
 }
 
 func TestVolumes_RejectsOverlapWithRepoClones(t *testing.T) {
@@ -138,18 +181,17 @@ func TestVolumes_RejectsOverlapWithRepoClones(t *testing.T) {
 }
 
 func TestVolumes_YAMLRoundTrip(t *testing.T) {
-	// Bare scalar shape decodes to Volume.Path with Label/Ignore left nil.
+	// Bare scalar shape decodes to Volume.Path with Size left nil.
 	yamlIn := "project:\n  name: p\nvolumes:\n  pg: /var/lib/pg\n"
 	var c Config
 	require.NoError(t, unmarshalYAML([]byte(yamlIn), &c))
 	assert.Equal(t, "/var/lib/pg", c.Volumes["pg"].Path)
-	assert.Nil(t, c.Volumes["pg"].Label)
-	assert.Nil(t, c.Volumes["pg"].Ignore)
+	assert.Nil(t, c.Volumes["pg"].Size)
 }
 
 func TestVolume_KnownFields_NewShape(t *testing.T) {
 	assert.ElementsMatch(t,
-		[]string{"path", "label", "ignore"},
+		[]string{"path", "size"},
 		volumeKnownFields,
 	)
 }
@@ -158,22 +200,18 @@ func TestVolume_UnmarshalYAML_Scalar(t *testing.T) {
 	var v Volume
 	require.NoError(t, yaml.Unmarshal([]byte(`/home/devm/.claude`), &v))
 	assert.Equal(t, "/home/devm/.claude", v.Path)
-	assert.Nil(t, v.Label)
-	assert.Nil(t, v.Ignore)
+	assert.Nil(t, v.Size)
 }
 
 func TestVolume_UnmarshalYAML_FullShape(t *testing.T) {
 	y := `path: /home/devm/.claude
-label: claude
-ignore:
-  - Cache/
+size: 20G
 `
 	var v Volume
 	require.NoError(t, yaml.Unmarshal([]byte(y), &v))
 	assert.Equal(t, "/home/devm/.claude", v.Path)
-	require.NotNil(t, v.Label)
-	assert.Equal(t, "claude", *v.Label)
-	assert.Equal(t, []string{"Cache/"}, v.Ignore)
+	require.NotNil(t, v.Size)
+	assert.Equal(t, "20G", *v.Size)
 }
 
 func TestVolume_UnmarshalYAML_RejectsRepoField(t *testing.T) {

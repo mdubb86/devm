@@ -142,19 +142,6 @@ func TestStateSnapshotMacCwdRoundTrips(t *testing.T) {
 	assert.Equal(t, "/Users/dev/projects/p", got.MacCwd)
 }
 
-func TestStateSnapshotExpectedSessionLabelsRoundTrips(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	want := StateSnapshot{
-		Cfg:                   schema.Config{Project: schema.Project{Name: "p"}},
-		ExpectedSessionLabels: []string{"config-sync", "app", "pg-data"},
-	}
-	require.NoError(t, WriteStateSnapshot(identity.Prod, "p", want))
-	got, err := ReadStateSnapshot(identity.Prod, "p")
-	require.NoError(t, err)
-	require.NotNil(t, got)
-	assert.Equal(t, []string{"config-sync", "app", "pg-data"}, got.ExpectedSessionLabels)
-}
-
 func names(entries []os.DirEntry) []string {
 	out := make([]string, 0, len(entries))
 	for _, e := range entries {

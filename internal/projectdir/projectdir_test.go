@@ -24,7 +24,7 @@ func TestIsStore_IgnoresCase(t *testing.T) {
 // TestStoresListsEveryConstant parses this package's source and fails
 // when a store constant is missing from Stores, or Stores names
 // something that is not one of the constants — a store left off the
-// list would not be reserved against mirror labels.
+// list would escape TestStoresAreNamedOnlyHere.
 func TestStoresListsEveryConstant(t *testing.T) {
 	file, err := parser.ParseFile(token.NewFileSet(), "projectdir.go", nil, 0)
 	require.NoError(t, err)
@@ -73,8 +73,16 @@ func TestStoresAreNamedOnlyHere(t *testing.T) {
 	// Literals that share a store's name but are not paths in a
 	// project's runtime directory, keyed by file and literal.
 	exempt := map[string]string{
-		`internal/devmbundle/bundle.go "snapshots/manifest"`: "guest-side bundle entry under /opt/devm",
-		`internal/schema/schema.go "snapshots"`:              "devm.yaml top-level key",
+		`internal/devmbundle/bundle.go "snapshots/manifest"`:       "guest-side bundle entry under /opt/devm",
+		`internal/schema/schema.go "snapshots"`:                    "devm.yaml top-level key",
+		`internal/schema/schema.go "volumes"`:                      "devm.yaml top-level key, error-message kind, and a reserved name under the daemon's Application Support root",
+		`internal/client/volume.go "/project/volumes"`:             "daemon API route",
+		`internal/operator/server.go "/project/volumes"`:           "daemon API route",
+		`internal/operator/relay_handlers.go "project/volumes"`:    "daemon API route",
+		`internal/client/volume.go "/project/volumes/rm"`:          "daemon API route",
+		`internal/operator/server.go "/project/volumes/rm"`:        "daemon API route",
+		`internal/operator/relay_handlers.go "project/volumes/rm"`: "daemon API route",
+		`internal/host/project_ops.go "volumes"`:                   "the start's volumes stage, named in its errors",
 	}
 	root := filepath.Join("..", "..")
 	fset := token.NewFileSet()

@@ -1,7 +1,8 @@
 """Prove workspace is hydrated by the time top-level startup: runs.
 
-startup: reads a file placed via mutagen. Runs on every boot — cold-start
-AND `devm stop; devm start` cycle both succeed.
+startup: reads a file from the cloned repo. Runs on every boot —
+cold-start AND `devm stop; devm start` cycle both succeed, so the
+repo's volume is mounted before startup: on both.
 """
 from __future__ import annotations
 import subprocess

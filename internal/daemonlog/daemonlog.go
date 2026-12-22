@@ -10,7 +10,7 @@
 // `devm logs` reads the store, filtered by `--project` and `--source`.
 //
 // Records from anything other than the daemon itself (a child's
-// output, a sync session) carry their own source: [Source] gives a
+// output) carry their own source: [Source] gives a
 // logger for one, and [LineWriter] makes each line written to it a
 // record.
 //

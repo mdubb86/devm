@@ -25,9 +25,9 @@ meta-installer:
 putting the flags first errors with 'Missing required argument:
 source'.)
 
-That drops two skills under ~/.claude/skills/: a small discovery
-stub (devm) and a reference card (using-devm). Claude Code
-auto-activates them when working with devm.yaml, then the stub
+That drops one skill under ~/.claude/skills/: a small discovery
+stub (devm). Claude Code auto-activates it when working with
+devm.yaml, then the stub
 calls 'devm skills list' / 'devm skills get <name>' to fetch the
 workflow content from this binary (so it stays version-locked).
 
